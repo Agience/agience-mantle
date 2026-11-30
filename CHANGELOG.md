@@ -5,6 +5,17 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-11-29
+
+### Added
+- An artifact update takes an `If-Match` version. When the artifact has changed since that version was read, the update writes nothing and answers 412 with the current `ETag`.
+- Artifact reads and writes answer the artifact's version as an `ETag`, and the MCP `update_artifact` tool takes `if_match` and its reads return the version.
+
+### Fixed
+- An artifact update sent without an `If-Match` version takes no lock of its own, so it never holds the store's write lock while Origin co-signs a change of reach.
+- `seal_titles --unseal` tries each key once and asks each way of opening it once. Rows under a key that will not unwrap on this node stay sealed and are counted.
+- `seal_titles --unseal` logs its progress, reports the rows left sealed and the time taken, and exits 0 when the only rows left are under a key that will not unwrap on this node.
+
 ## [0.3.1] - 2026-11-18
 
 ### Added
@@ -110,7 +121,7 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 ## [0.1.25] - 2026-11-12
 
 ### Fixed
-- The admin seed route (`POST /system/seed`) also provisions the platform operators on the calling admin's own credential, and grants them to every account, as the operator, only when this call creates them. A later call converges them and grants nothing, so a withheld grant stays withheld. On a fresh node, Mantle's startup ran before Origin answered and found no operator, so no account had operators. Its command-line migration holds no credential, and under custody gets no key. A failure here is listed in the response's `errors` and never fails the seed (John, 2026-11-11: the home node is seeded through the admin route, with no job grant).
+- The admin seed route (`POST /system/seed`) also provisions the platform operators on the calling admin's own credential, and grants them to every account, as the operator, only when this call creates them. A later call converges them and grants nothing, so a withheld grant stays withheld. On a fresh node, Mantle's startup ran before Origin answered and found no operator, so no account had operators. Its command-line migration holds no credential, and under custody gets no key. A failure here is listed in the response's `errors` and never fails the seed (the home node is seeded through the admin route, with no job grant).
 - The seed command (`mantle.system.manage_seed`) loads the platform encryption key first, as the server does at startup. Without it every sealed field was refused, and a fresh store's seeded servers and operators were left without their forms and wiring.
 
 ## [0.1.24] - 2026-11-11
@@ -120,19 +131,19 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 - A run that links a collection answers from the notes it holds (BUG-052). Sage lists a linked collection's children, and a narrowed Sage delegation was refused that route, so the collection read as empty and the run had no evidence. Sage may now list children. Each child is still decided by the caller's access and, on a run, by the job's reach.
 
 ### Changed
-- The home node holds test custody while it is the test gate (John, 2026-11-11): with `AGIENCE_PLANE=home`, an issuer under `home.agience.ai`, no peers (`EMBER_PEERS`) and its own keys folder, `custody_plane` lets it hold custody over its own keys, so runs, timers and their approvals can be accepted there before promote. Every other plane but production is still refused, and production's own rule is unchanged.
+- The home node holds test custody while it is the test gate: with `AGIENCE_PLANE=home`, an issuer under `home.agience.ai`, no peers (`EMBER_PEERS`) and its own keys folder, `custody_plane` lets it hold custody over its own keys, so runs, timers and their approvals can be accepted there before promote. Every other plane but production is still refused, and production's own rule is unchanged.
 
 ## [0.1.23] - 2026-11-11
 
 ### Fixed
 - A list of artifacts answers when a body in it can't be read (BUG-059): `/artifacts/visible` dropped the unreadable body and then decrypted the same row again, strictly, in `_normalize_artifact_doc`, so the page failed with a 500 after all. A list page now stays non-strict throughout, and a single read still refuses. On staging, which holds none of production's bodies, every typed listing failed, so the pickers read "No results".
 - A note filed in a collection links as a workflow step's evidence (BUG-062). The link loaded the artifact strictly, so a body the caller holds no key to (Lumen's Add step runs on the persona's delegation) failed the call with a 500. A link writes an edge and needs no body, so it reads the artifact without refusing over it. A container's children list is non-strict, as every list is.
-- A run that links a collection reads the notes it holds (John, 2026-11-11, BUG-052). A job delegation opens the key of an artifact its grant lists, or of one held under a listed artifact along edges that conduct a read, the walk access already decides a job's reach by. Writes still go to the drop key.
+- A run that links a collection reads the notes it holds (BUG-052). A job delegation opens the key of an artifact its grant lists, or of one held under a listed artifact along edges that conduct a read, the walk access already decides a job's reach by. Writes still go to the drop key.
 
 ## [0.1.22] - 2026-11-10
 
 ### Changed
-- The operators the platform seeds are readable platform configuration (John, 2026-11-10, BUG-057): their input form, wiring and description are kept in the open, and their title alone is sealed. A reader that can't open the title is shown the title of the operator's definition in the platform's catalog. A row sealed before this moves into the open on its next write. A person's own operator is unchanged and stays sealed, since its wiring may name a private server. On the release candidate, which holds none of production's keys, the seeder converges a copied operator it can't seal with nothing sealed, instead of failing, so staging shows every operator's form.
+- The operators the platform seeds are readable platform configuration (BUG-057): their input form, wiring and description are kept in the open, and their title alone is sealed. A reader that can't open the title is shown the title of the operator's definition in the platform's catalogue. A row sealed before this moves into the open on its next write. A person's own operator is unchanged and stays sealed, since its wiring may name a private server. On the release candidate, which holds none of production's keys, the seeder converges a copied operator it can't seal with nothing sealed, instead of failing, so staging shows every operator's form.
 - "Answer from my notes" and "Read an item" take a note, a text file, a PDF, a collection or a workspace (BUG-052): the field names those types, so the picker offers single items as well as collections.
 
 ### Fixed
@@ -141,7 +152,7 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 ## [0.1.21] - 2026-11-10
 
 ### Changed
-- "Answer from my notes" is served by Sage's grounded `ask` and answers from the item linked to it (John, 2026-11-10, BUG-052): inside a workflow a run's grant reaches what it lists and never a search across everything, and Lumen could not reach Sage for its retrieval (one hop). It takes `question` and `evidence`; a step made earlier with `input` still runs. An operator may now declare its own argument mapping.
+- "Answer from my notes" is served by Sage's grounded `ask` and answers from the item linked to it (BUG-052): inside a workflow a run's grant reaches what it lists and never a search across everything, and Lumen could not reach Sage for its retrieval (one hop). It takes `question` and `evidence`; a step made earlier with `input` still runs. An operator may now declare its own argument mapping.
 
 ## [0.1.20] - 2026-11-10
 
@@ -164,7 +175,7 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 ## [0.1.17] - 2026-11-10
 
 ### Changed
-- A timer's job delegation asks Origin for its owner's content key to read an artifact its job grant lists by id, and for nothing else (John, 2026-11-10): the timer's settings and its target are read whole on it, where before every sealed field was missing. Its writes still go to the drop key, and every other narrowed delegation still asks for no key.
+- A timer's job delegation asks Origin for its owner's content key to read an artifact its job grant lists by id, and for nothing else: the timer's settings and its target are read whole on it, where before every sealed field was missing. Its writes still go to the drop key, and every other narrowed delegation still asks for no key.
 
 ## [0.1.16] - 2026-11-10
 
@@ -174,10 +185,10 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 ## [0.1.15] - 2026-11-10
 
 ### Fixed
-- An edit never puts an artifact back in a container it was removed from (BUG-034). Every write re-placed the row's home membership when its edge was missing, so an artifact removed from its home and still held elsewhere came back there on its next edit (through the edit itself, and through the prior version's snapshot). A row now places a membership only when it is new to its lineage's collection, or names a new one; the home (`collection_id`, its creation edge at Origin) is kept for authority (John, 2026-11-10).
+- An edit never puts an artifact back in a container it was removed from (BUG-034). Every write re-placed the row's home membership when its edge was missing, so an artifact removed from its home and still held elsewhere came back there on its next edit (through the edit itself, and through the prior version's snapshot). A row now places a membership only when it is new to its lineage's collection, or names a new one; the home (`collection_id`, its creation edge at Origin) is kept for authority.
 
 ### Changed
-- The personas the app now calls directly (FR-006) are narrow audiences here too (`DEFAULT_NARROW_AUDIENCES`): each `persona:<name>` scope reaches the platform operators' verdict alone. A persona's own server delegation reaches what its code calls: Aria, Astra and Ophan the operators' verdict, Seraph an artifact and a container's children. Seraph's archive is the person's, never its own delegation's: no write (John, 2026-11-10).
+- The personas the app now calls directly (FR-006) are narrow audiences here too (`DEFAULT_NARROW_AUDIENCES`): each `persona:<name>` scope reaches the platform operators' verdict alone. A persona's own server delegation reaches what its code calls: Aria, Astra and Ophan the operators' verdict, Seraph an artifact and a container's children. Seraph's archive is the person's, never its own delegation's: no write.
 
 ## [0.1.14] - 2026-11-10
 
@@ -355,7 +366,7 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 - A credential's `allowed_endpoints` are stored decoded until stable; a path that decodes to a traversal, a backslash or a control character is refused.
 
 ### Changed (review 11)
-- Ember makes no grant: an Ember delegation, whatever its scope, is refused at `POST /grants`, and `ember:share` reaches no route. Sharing happens only in the person's own session (John, 2026-11-02).
+- Ember makes no grant: an Ember delegation, whatever its scope, is refused at `POST /grants`, and `ember:share` reaches no route. Sharing happens only in the person's own session.
 - A narrowed delegation is recognised from Origin's claims, not from its actor's name: a delegation addressed to itself as a narrow audience (`MANTLE_NARROW_AUDIENCES`, default Ember and the personas `iris`, `lumen`, `sage`, `crystal`) or to a page's own origin, or one carrying any scope that is not a platform purpose. A scope counts only for its own audience; an audience or scope Mantle does not know reaches nothing; a malformed `MANTLE_NARROW_AUDIENCES` treats every delegation as narrowed (fails closed). A persona's narrowed delegation reaches no Mantle route, and no narrowed delegation opens a key.
 - An Ember delegation creates only plain memories (`text/markdown`, `text/plain`) in the caller's own memory collection: never a collection, a credential or another typed artifact.
 - Tokens issued before Origin's published sign-in bound for their person, or everyone's, are refused (`prism.trust.not_before`), and that person's Origin verdicts are forgotten when the bound moves.
@@ -366,7 +377,7 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 - Ember opens no person's key: on an Ember delegation no content key, master or collection, is asked for (`content_crypto`), whatever the person's grants. A memory Ember writes is sealed to its collection's drop key, written without Read, and indexed by no one until the person reads it.
 - A person's memory collection for Ember is made at their sign-in, on their own token (`user_provisioning._ensure_ember_memory`), which gives it its key and its drop key; an Ember delegation never creates it, and writes only into it.
 - An Ember delegation's read check is a verdict (`GET /grants/my-access`), never content; its share is one Read grant on one artifact (never a container or collection) to one named person (never the commons), expiring within 7 days (`grants_router.EMBER_SHARE_MAX_DAYS`). A persona page's narrowed delegation reaches no Mantle route; none needs one.
-- A credential names the endpoints its secret may be sent to (`allowed_endpoints`, https URLs, fixed when it is written by its writer, who holds Admin on it by creation): they are sealed to each persona with the secret, stored beside it (`credential_endpoints`) and returned by `POST /artifacts/{id}/use`; no later edit moves them. `/use` no longer carries the unused per-card readers of secret names.
+- A credential names the endpoints its secret may be sent to (`allowed_endpoints`, https URLs, fixed when it is written by its writer, who holds Admin on it by creation): they are sealed to each persona with the secret, stored beside it (`credential_endpoints`) and returned by `POST /artifacts/{id}/use`; no later edit moves them. `/use` no longer carries the unused per-artifact readers of secret names.
 - The acting principal carries a delegation's scope.
 
 ### Added (review 10)
@@ -418,14 +429,14 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 - The cutover pass gives each rewrite its own object-store key, removes object-store copies no version names, and re-files postings for heads only.
 - `add_artifact_to_collection` never makes a second creation edge nor demotes one; target-collection links are secondary containment; an identity upsert into another container is refused.
 - The held-reach listing asks once per resource (`held_reach_change.resource_id`).
-- A person's card is their own root: first sign-in creates it as the person, on their own credential, with their own creation grant, in one Origin-issued batch (`workspace_service.create_container`), placed in no collection and granted to no one else. The People directory is no longer created or written by provisioning, a card is no longer moved into it, and no owner grant on an old card is widened. A member whose old card holds `person_artifact_id` gets their own card at an id of its own (`own_card_id`). A sign-in no longer creates the Authorities collection.
+- A person's artifact is their own root: first sign-in creates it as the person, on their own credential, with their own creation grant, in one Origin-issued batch (`workspace_service.create_container`), placed in no collection and granted to no one else. The People directory is no longer created or written by provisioning, an artifact is no longer moved into it, and no owner grant on an old artifact is widened. A member whose old artifact holds `person_artifact_id` gets their own artifact at an id of its own (`own_card_id`). A sign-in no longer creates the Authorities collection.
 - `GET /system/users` lists Origin's own person records (`OriginShareCustodian.platform_users`, on the caller's own credential), each with this node's admin verdict; Origin decides who may list. A node with no Origin configured answers 503. The People directory is not read.
-- `mantle.system.people_to_signups [--dry-run]` makes the old People directory the platform's sign-up collection: it renames it and revokes each member's grants on their old card, as the platform's system principal. It deletes nothing and is resumable and idempotent.
+- `mantle.system.people_to_signups [--dry-run]` makes the old People directory the platform's sign-up collection: it renames it and revokes each member's grants on their old artifact, as the platform's system principal. It deletes nothing and is resumable and idempotent.
 - A container's root and a key's root, submitted to Origin outside a store transaction, are confirmed once their write has landed (`reach_journal.confirm_submitted`).
 - `split_master_keys` activates each key's share at Origin once the split key reads back, so it is no longer replaceable.
 - The root `conftest.py` keeps every test off the checkout's `.data/`: an open there is refused where it happens (so it fails under xdist too), compared case-insensitively.
 - Batches are Origin's: the first receipt of an operation names the batch the rest of it carries.
-- A shared credential is sealed to its personas when written (`persona_sealed`); the use route hands the persona its sealed copy and reads the card as the persona, so no key is opened as the caller.
+- A shared credential is sealed to its personas when written (`persona_sealed`); the use route hands the persona its sealed copy and reads the artifact as the persona, so no key is opened as the caller.
 - Under threshold custody a cached key is used for a requester only after Origin's verdict for them, memoized 30 seconds.
 - The ledger feed is read every 15 seconds and the operator's revocations and edge removals are applied here.
 - Removing a member from a container takes Evict or Admin.
@@ -441,7 +452,7 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 - A combined master key stays in the oracle's cache for at most five minutes (`MANTLE_MASTER_KEY_CACHE_TTL`, 300 seconds by default and at most), after which the store, and under threshold custody Origin, is asked again.
 
 ### Changed
-- A shared credential's use (`POST /artifacts/{id}/use`) takes two ordinary grants: the caller's Invoke on the credential (and on the card), and the persona's own Read on its credential, granted by the collection's Admin when the credential is shared with it. Mantle checks both by grant, reads the card and the credential as stored for their type and id only, acts as no persona, mints no delegation for one and opens no key; it hands the persona the copy sealed to its key, which the persona opens itself. There is no `persona.use` job.
+- A shared credential's use (`POST /artifacts/{id}/use`) takes two ordinary grants: the caller's Invoke on the credential (and on the artifact), and the persona's own Read on its credential, granted by the collection's Admin when the credential is shared with it. Mantle checks both by grant, reads the artifact and the credential as stored for their type and id only, acts as no persona, mints no delegation for one and opens no key; it hands the persona the copy sealed to its key, which the persona opens itself. There is no `persona.use` job.
 - A narrowed delegation (Origin's token exchange: Ember, or a persona page) reaches on every route only what its scopes list: `ember:memory` `POST /artifacts`, `ember:read` `GET /artifacts/{id}`, `ember:share` `POST /grants`, `persona` reads (`GET /artifacts/{id}`, its children and content, `POST /artifacts/recall`). A narrowed delegation with no or an unknown scope reaches nothing.
 - A container's root is co-signed before its row is written, so a root Origin refuses leaves no row; Origin's verdict on a read is remembered per credential, so a narrowed delegation never rides on a verdict its subject's own token earned.
 - Every background delegation names its job (the acting block's scope), and a block naming none is refused under threshold custody: the ledger's retries run as `ledger.retry`, the rekey pass as `platform.rekey`, the content-tier tool as `platform.content-tier`.
@@ -451,7 +462,7 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 - The BLAS negative control runs its child with every thread cap removed, so it passes in a suite run under `OMP_NUM_THREADS=1`.
 - The feed's cursor stops before an entry it fails to apply.
 - A failed confirmation of an entry submitted outside a store transaction is recorded in `authority_confirm_due`.
-- `people_to_signups` names the member by the card's derived id, and also revokes the grants the member issued on their old card and closes its invites.
+- `people_to_signups` names the member by the artifact's derived id, and also revokes the grants the member issued on their old artifact and closes its invites.
 - The rekey pass checks an artifact's own versions before it removes an object-store copy a stale count says no row names.
 - The test guard also refuses sqlite `file:` URIs, paths through junctions and symlinks, subprocesses aimed at the store, and opens in child Python processes.
 - The vertex store writes one creation edge per member, ever. An artifact first placed in a collection gets `is_origin`. An existing artifact that names a new collection (a move) is placed there as secondary containment, so a move never re-roots it. An existing membership is left as it is, so a later put no longer resets its `propagate` mask to unrestricted.
@@ -494,7 +505,7 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 ## [0.1.8] - 2026-10-30
 
 ### Changed
-- Every context key an artifact carries, and its top-level `name` and `description`, are sealed under the body's key, as the title was. Structure is the named exception (`doc_boundary.STRUCTURAL_CONTEXT_KEYS`): `content_type`, `content_key`, `content_cas_ref`, the card-key bindings `stream` and `inbound`, and the upload bookkeeping `upload`, `processing` and `storage`. Issuers, type definitions, anchors, crosswalks and subscriptions keep their context readable, because it is read before anyone signs in, but their title is still sealed. A sealed blob written before this (title only) still opens.
+- Every context key an artifact carries, and its top-level `name` and `description`, are sealed under the body's key, as the title was. Structure is the named exception (`doc_boundary.STRUCTURAL_CONTEXT_KEYS`): `content_type`, `content_key`, `content_cas_ref`, the artifact-key bindings `stream` and `inbound`, and the upload bookkeeping `upload`, `processing` and `storage`. Issuers, type definitions, anchors, crosswalks and subscriptions keep their context readable, because it is read before anyone signs in, but their title is still sealed. A sealed blob written before this (title only) still opens.
 - The change feed carries the structure alone: no sealed field, in either form, and no `name` or `description`. A subscriber reads them back through the authorized path.
 - Recall logs its counts, never the query text.
 - A new description or tag set makes a version, as a new title does. What the server records about the bytes (digest, size, `addressing`, the mint) is sealed too, but a completed upload does not fork its artifact.
@@ -555,10 +566,10 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 ### Added
 - A title is part of an artifact's content: the store seals it under the content's key (`context.sealed`) on every write and restores it on every read the key oracle serves; a reader it will not serve gets the context without the title, never the ciphertext. The change feed carries no title in either form. `python -m mantle.system.seal_titles` seals titles stored before, as each row's creator, idempotently. `--unseal` is its reverse, which the release runs before rolling back to a Mantle that does not read sealed titles; a title the key oracle will not open stays sealed rather than emptied. Titles were plain text in the artifact row and the event log.
 - The platform system principal uses the platform mail secrets and never reads them: `invoke` on the authorizer and its two credentials, `read` only on the operator and the authorizer. A `platform.email.send` token reaches exactly the platform authorizer (`GET`) and the release of its two credentials (`POST .../use`), by their derived ids. It allowed only `POST .../op/invoke`, a route Mantle does not serve, so it reached nothing.
-- `POST /artifacts/{id}/use` releases a credential's secret for one use: only to a persona that proved who it is (a delegation whose `act.iss` is the persona itself), only `for` a card that names the secret and is served by that persona (an LLM connection for Lumen; an authorizer or a person's MCP server for Iris), only to someone holding `invoke` on the card and the secret (not `read`), and only sealed to the persona's enrolled key, bound to the secret and the card. The answer, the edge and any log carry ciphertext. The content key is demanded under `invoke`; each release is in the card's and the secret's access logs.
+- `POST /artifacts/{id}/use` releases a credential's secret for one use: only to a persona that proved who it is (a delegation whose `act.iss` is the persona itself), only `for` an artifact that names the secret and is served by that persona (an LLM connection for Lumen; an authorizer or a person's MCP server for Iris), only to someone holding `invoke` on the artifact and the secret (not `read`), and only sealed to the persona's enrolled key, bound to the secret and the artifact. The answer, the edge and any log carry ciphertext. The content key is demanded under `invoke`; each release is in the artifact's and the secret's access logs.
 - `GET /artifacts/{id}/children?state=archived` lists a container's archived members, homed there or linked in, behind the same per-member authorization as the live listing. `state=live` is the default.
 - `POST /artifacts/batch` takes `include_archived` (default `false`) to return archived artifacts too, for a caller showing them on purpose such as a recall of the `archived` segment.
-- An artifact on the children listing and on `POST /artifacts/batch` carries `container_ids`: every container holding it, workspaces included, since a workspace is a collection is an artifact. `committed_collection_ids` still leaves workspaces out, for the sharing checks. `POST /artifacts/batch` carried no memberships at all, so a card opened from search said it was in no collection.
+- An artifact on the children listing and on `POST /artifacts/batch` carries `container_ids`: every container holding it, workspaces included, since a workspace is a collection is an artifact. `committed_collection_ids` still leaves workspaces out, for the sharing checks. `POST /artifacts/batch` carried no memberships at all, so an artifact opened from search said it was in no collection.
 - A type's `offer` lineage ends at the root type `*/*`, and an Agience or `+json` data type skips `application/*`, as Crystal resolves it.
 - `mantle.services.email_service` sends Mantle's mail: invitations to a workspace or collection, through the Gmail API (`EMAIL_PROVIDER=gmail`, `PLATFORM_EMAIL_ADDRESS`, `GMAIL_OAUTH_*`, display name `PLATFORM_EMAIL_NAME`) or written to `EMAIL_OUTBOX_DIR` (`EMAIL_PROVIDER=outbox`). Invitations used to send nothing: the invite path imported a mail service Mantle did not have. The invitation names the inviter and the resource's title.
 - A content type's `type.json` may declare an `offer`: lists of paths (`title`, `context.headline`, `lemmas.0`, `lemmas.1:`) for `title`, `description` and `tags`. The indexer reads the nearest declaration for each through the type's `inherits` and its major wildcard (`text/*`), then the default it used before (top-level `title`, a structured context's `title`, `name`; `description`, a structured context's `description`; no tags).
@@ -570,10 +581,10 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 - `GET /artifacts/platform-operators` names the platform's own operators the caller may read, by id and slug, derived on the node, so an operator someone shares cannot pass for the platform's by what it says about itself.
 - A typed link: `POST /artifacts` with `source_artifact_id` takes a `relationship`, which says what the linked artifact is to the one it hangs from and confers nothing. `GET /artifacts/{id}/children?links=*` (or a relationship's name, matching its `name.` sub-names) lists an artifact's links, each shown only to a reader who may read it; without `links`, links are not listed as members.
 - `DELETE /artifacts/{id}/links/{relationship}` removes an artifact's typed links of that name and the names under it, and nothing else: no member is detached and nothing linked is archived, since a link is not a home. It needs `evict` on the artifact. Removing a link through the member route could archive what it named.
-- A `contributor` role: read and add, and change nothing anyone else made. The only role that could add, `editor`, also rewrote and deleted another member's card, so a shared collection could not keep each contribution's author.
+- A `contributor` role: read and add, and change nothing anyone else made. The only role that could add, `editor`, also rewrote and deleted another member's artifact, so a shared collection could not keep each contribution's author.
 
 ### Changed
-- A grant key also updates what its grants let it update, and the version is its issuer's. A timer records each run on its own card with its key.
+- A grant key also updates what its grants let it update, and the version is its issuer's. A timer records each run on its own artifact with its key.
 - A grant key creates inside a container its grants let it add to; what it creates belongs to the person who issued the key, and the mint context names the key. A key still creates nothing top-level and reaches nothing its grants do not. Every create by a key answered 401 whatever its permissions, so an agent holding `can_create` on a collection could not record anything in it.
 - A container's archived listing (`children?state=archived`) leaves out artifacts in Trash; they are listed in Trash instead.
 - Archiving an artifact that is already archived answers 200 with the artifact instead of 404. Any other change to an archived artifact is still refused until it is restored.
@@ -588,8 +599,8 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 - Each version names the version it was made from (`parent_id`), so a lineage is a DAG a reconcile operator can join; no row records `superseded_by` any more, since a version may have more than one successor. A change of title keeps the version it replaced, as a change of body does: the title is part of the content (declared on the root type and inherited), and was overwritten in place with no trace. `revise()` treats the same content revised again as the version that already holds it.
 
 ### Fixed
-- A card shared on its own, short of its collection, opens for the person it was shared with. Content keys are checked per collection, so the key oracle refused a reader who reached the card but not its collection: `/grants/my-access` said allowed and `GET /artifacts/{id}` answered 404. A key request now names the artifact being decrypted, and a grant reaching that artifact is enough for its key, by the same walk `check_access` makes; the key stays in Mantle, and the card's siblings stay closed.
-- The maker of a card in someone else's collection edits and deletes it, as the owner's grant minted at its creation says. The update path asked for `update` on the container instead, by direct grant only: a contributor could not fix a typo in their own idea, and an editor of the collection could rewrite anyone's card. Authorization is now the routes' `check_access` on the artifact alone.
+- An artifact shared on its own, short of its collection, opens for the person it was shared with. Content keys are checked per collection, so the key oracle refused a reader who reached the artifact but not its collection: `/grants/my-access` said allowed and `GET /artifacts/{id}` answered 404. A key request now names the artifact being decrypted, and a grant reaching that artifact is enough for its key, by the same walk `check_access` makes; the key stays in Mantle, and the artifact's siblings stay closed.
+- The maker of an artifact in someone else's collection edits and deletes it, as the owner's grant minted at its creation says. The update path asked for `update` on the container instead, by direct grant only: a contributor could not fix a typo in their own idea, and an editor of the collection could rewrite anyone's artifact. Authorization is now the routes' `check_access` on the artifact alone.
 
 ### Removed
 - Commits: `GET /artifacts/{id}/commits`, the Commit and CommitItem entities and the two unreferenced service paths that wrote them. An artifact's changes are its versions. Stores that hold commit rows keep them hidden from artifact queries.

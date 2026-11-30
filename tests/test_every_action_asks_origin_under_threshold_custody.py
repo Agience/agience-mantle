@@ -76,7 +76,7 @@ def test_every_action_is_asked_not_only_read(db, monkeypatch):
     assert [a for _r, a, _c in origin.asked] == ["invoke", "read"]
 
 
-def test_an_allow_is_remembered_per_requester_for_thirty_seconds(db, monkeypatch):
+def test_an_allow_is_remembered_per_requester_for_five_minutes(db, monkeypatch):
     import time
 
     monkeypatch.setenv("MANTLE_MASTER_KEY_CUSTODY", "threshold")
@@ -87,10 +87,18 @@ def test_an_allow_is_remembered_per_requester_for_thirty_seconds(db, monkeypatch
     _as("al", origin, db)
     assert len(origin.asked) == 2                              # per requester
     now = time.monotonic()
-    monkeypatch.setattr(time, "monotonic", lambda: now + authority_ledger.VERDICT_TTL_S + 1)
+    monkeypatch.setattr(time, "monotonic", lambda: now + 299)
+    _as("bob", origin, db)
+    assert len(origin.asked) == 2                              # still held at 299 s
+    monkeypatch.setattr(time, "monotonic", lambda: now + 301)
     _as("bob", origin, db)
     assert len(origin.asked) == 3                              # asked again once it lapses
-    assert authority_ledger.VERDICT_TTL_S <= 30
+    assert authority_ledger.VERDICT_TTL_S == 300
+
+
+def test_a_key_verdict_is_held_as_long_as_an_allowed_action():
+    from mantle.search.mantle.threshold_custody import ThresholdMasterKeyStore
+    assert ThresholdMasterKeyStore.VERDICT_TTL_S == authority_ledger.VERDICT_TTL_S == 300
 
 
 def test_a_refusal_is_not_remembered(db, monkeypatch):

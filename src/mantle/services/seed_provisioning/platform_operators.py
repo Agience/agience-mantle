@@ -283,6 +283,12 @@ def _as_operator(operator: str):
     return acting_as(operator, principal_type="user", scope="platform.operators-provisioning")
 
 
+def _carries_credential() -> bool:
+    """The acting principal carries a credential of its own that Origin can verify."""
+    from mantle.services.acting_principal import current_acting_principal
+    return getattr(current_acting_principal(), "credential", None) is not None
+
+
 def ensure_platform_operators(db: Database) -> bool:
     """Create or converge the collection and its operators. False when not yet possible."""
     from mantle.db.backend import add_artifact_to_collection as db_add_edge
@@ -296,10 +302,17 @@ def ensure_platform_operators(db: Database) -> bool:
         return False
     with _as_operator(operator):
         coll = known[_COLLECTION_SLUG]
+        rooted = ""
         # Made as any creator makes a container: the root and the creator's own grant in one batch,
         # which Origin co-signs. The release candidate, a copy of production that cannot seal under
         # its keys, converges the row in the open (BUG-057).
         if not _exists(db, coll) and not _on_rc():
+            if _to_origin() and not _carries_credential():
+                # Origin co-signs the root only on the operator's own credential: with none (startup),
+                # a row written here would be unknown to Origin and refuse every creation edge from
+                # it (B-978). The seed route, on the operator's request, creates it.
+                logger.info("platform_operators: the collection needs the operator's credential — will retry")
+                return False
             from mantle.services import workspace_service
             workspace_service.create_container(
                 db, operator, content_type=COLLECTION_CT, name="Platform operators",
@@ -311,23 +324,37 @@ def ensure_platform_operators(db: Database) -> bool:
                     description="Operators the platform provides; each is granted to every account.",
                     context={"content_type": COLLECTION_CT, "title": "Platform operators"},
                     content="", owner=operator)
+            if not _on_rc() and _to_origin():
+                rooted = _root_at_origin(db, operator, coll) if _carries_credential() else \
+                    "not rooted: this call carries no operator credential"
         register_id(_COLLECTION_SLUG, coll)
+
+        def edge(member):
+            # Its creation edge in the collection, which the operator owns at Origin. A refusal
+            # says how the collection was rooted on this call, so the seed's error names it.
+            try:
+                db_add_edge(db, coll, member, origin=True)
+            except Exception as exc:
+                from mantle.db import reach_journal as rj
+                if isinstance(exc, rj.ReachChangeRefused) and rooted:
+                    raise rj.ReachChangeRefused(f"{exc} (the operators collection: {rooted})") from exc
+                raise
+
         for op in OPERATORS:
             op_id = known[op["slug"]]
             existed = _ensure(db, op_id, content_type=OPERATOR_CT, name=op["title"],
                               description=op["description"], context=_context(op),
                               content="", owner=operator)
             register_id(op["slug"], op_id)
-            if not existed:
-                # Its creation edge in the collection, which the operator owns at Origin.
-                db_add_edge(db, coll, op_id, origin=True)
+            if not existed or _no_edge(db, coll, op_id):
+                edge(op_id)
         search_id = known[PLATFORM_SEARCH["slug"]]
         existed = _ensure(db, search_id, content_type=SEARCH_CT, name=PLATFORM_SEARCH["title"],
                           description=PLATFORM_SEARCH["description"], context=_search_context(),
                           content="", owner=operator)
         register_id(PLATFORM_SEARCH["slug"], search_id)
-        if not existed:
-            db_add_edge(db, coll, search_id, origin=True)
+        if not existed or _no_edge(db, coll, search_id):
+            edge(search_id)
         ensure_definitions_grant(db, operator, coll)
         if not _on_rc():
             from mantle.services.role_presets import ensure_roles
@@ -431,6 +458,56 @@ def apply_remote(db: Database) -> int:
         return 0
 
 
+def _no_edge(db: Database, coll: str, member: str) -> bool:
+    """The member is in the store and not linked into the collection."""
+    from mantle.db import lattice_api as la
+    return la._find_membership(db, coll, member) is None
+
+
+def _to_origin() -> bool:
+    """This store's changes to reach go to an authority (Origin), whose client may be wrapped (a
+    seed plan's check), so it is asked of the journal, as every edge is."""
+    from mantle.db import reach_journal
+    return reach_journal.installed()
+
+
+def _root_at_origin(db: Database, operator: str, coll: str) -> str:
+    """Root an operators collection this store already holds at Origin, with the operator's full
+    grant on it, in one batch: the root by the operator now, as `create_container` roots a new one.
+    A collection written before Origin co-signed this store's reach (an earlier start with no
+    credential) is otherwise unknown to Origin's replica, and Origin refuses every creation edge
+    from it (B-978). Origin answers both unchanged once it holds them, and appends nothing."""
+    from datetime import datetime, timezone
+
+    from mantle.db import reach_journal as rj
+    from mantle.db.backend import (get_active_grants_for_principal_resource,
+                                       upsert_user_collection_grant)
+
+    try:
+        with rj.batch():
+            with rj.proof(created_by=str(operator), created_at=datetime.now(timezone.utc).isoformat()):
+                root = rj.root_entry(coll)
+                receipt = rj.submit(root)
+            rj.confirm_submitted(root, receipt, db)
+            answer = "rooted at Origin" if receipt else "its root sent, with no receipt (Origin holds it, or nothing was sent)"
+            _grant, changed = upsert_user_collection_grant(
+                db, user_id=operator, collection_id=coll, granted_by=operator,
+                can_create=True, can_read=True, can_update=True, can_delete=True, can_evict=True,
+                can_invoke=True, can_add=True, can_share=True, can_admin=True)
+            if not changed:
+                # Unchanged here, so the store sends nothing: restate it to Origin in this batch.
+                for g in get_active_grants_for_principal_resource(db, grantee_id=operator,
+                                                                  resource_id=coll):
+                    if g.grantee_type == "user":
+                        entry = rj.grant_entry(g)
+                        rj.confirm_submitted(entry, rj.submit(entry), db)
+    except rj.ReachChangeRefused as exc:
+        logger.warning("platform_operators: Origin did not root %s for the operator (%s)", coll, exc)
+        return f"Origin refused its root: {exc}"
+    logger.info("platform_operators: %s: %s", coll, answer)
+    return answer
+
+
 def _exists(db: Database, artifact_id: str) -> bool:
     """The artifact is in the store, whether or not this caller may open it."""
     from mantle.db import lattice_api as la
@@ -448,7 +525,8 @@ def _origin_grants() -> object:
 
 
 def grant_to_account(db: Database, user_id: str, skip: frozenset = frozenset()) -> int:
-    """Grant `user_id` read and invoke on each public operator, and read on the platform Search.
+    """Grant `user_id` read and invoke on each public operator and on the platform Search, whose
+    `invoke` op is what a search runs.
     Idempotent; returns how many.
 
     Where Origin keeps the ledger, Mantle names the person and Origin makes what "New accounts
@@ -481,7 +559,7 @@ def grant_to_account(db: Database, user_id: str, skip: frozenset = frozenset()) 
     search_id = known.get(PLATFORM_SEARCH["slug"])
     if search_id and (str(user_id), search_id) not in skip and _exists(db, search_id):
         upsert_user_collection_grant(db, user_id=user_id, collection_id=search_id,
-                                     granted_by=operator, can_read=True,
+                                     granted_by=operator, can_read=True, can_invoke=True,
                                      name=f"Platform Search: {PLATFORM_SEARCH['title']}")
         n += 1
     return n
@@ -535,6 +613,20 @@ def _is_unsealable_here(exc: BaseException) -> bool:
     return False
 
 
+def _left_to_the_seed(db: Database) -> bool:
+    """A store whose changes to reach go to Origin, with no operators collection yet: this pass
+    carries no operator credential, so a collection it wrote would be unknown to Origin's replica
+    and refuse every creation edge from it (B-978). The seed route creates it on the operator's
+    request, which Origin co-signs; this pass then converges it."""
+    from mantle.services.authority_ledger import mode
+    coll = ids().get(_COLLECTION_SLUG)
+    if not coll or _on_rc() or mode() == "off" or _exists(db, coll):
+        return False
+    logger.info("platform operators: no collection yet; the seed route creates it on the "
+                "operator's request, which Origin co-signs")
+    return True
+
+
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")             # type: ignore[attr-defined]
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
@@ -555,6 +647,8 @@ def main() -> int:
     platform_settings.load_all(db)
     config.set_settings_provider(platform_settings.get)
     config.load_settings_from_db()
+    if _left_to_the_seed(db):
+        return 0
     with system_acting_context(scope="platform.operators-seed"):
         try:
             provisioned = ensure_platform_operators(db)

@@ -41,8 +41,8 @@ async def test_tools_list_advertises_schemas(client):
     r = await client.post("/mcp", json=_rpc("tools/list"))
     tools = r.json()["result"]["tools"]
     names = {t["name"] for t in tools}
-    assert names == {"list_artifacts", "get_artifact", "get_children",
-                     "create_artifact", "update_artifact", "delete_artifact", "recall"}
+    assert names == {"list_artifacts", "get_artifact", "get_children", "create_artifact",
+                     "update_artifact", "delete_artifact", "list_links", "remove_links", "recall"}
     for t in tools:
         assert t["inputSchema"]["type"] == "object"
         # additionalProperties:false is what makes a client's argument typo an error rather than a
@@ -128,6 +128,23 @@ async def test_delete_artifact_forwards_cascade_true(client):
 
     assert r.status_code == 200
     assert handler.call_args.kwargs["cascade"] is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("given, passed", [(None, "live"), ("live", "live"), ("archived", "archived")])
+async def test_get_children_forwards_state(client, given, passed):
+    with patch("mantle.routers.artifacts_router.list_children") as handler:
+        async def _ok(**kwargs):
+            return {"items": [], "has_more": False}
+        handler.side_effect = _ok
+        args = {"artifact_id": "box-1"}
+        if given:
+            args["state"] = given
+        r = await client.post("/mcp", json=_rpc("tools/call", {"name": "get_children", "arguments": args}))
+
+    assert r.status_code == 200
+    assert handler.call_args.kwargs["state"] == passed
+    assert handler.call_args.kwargs["auth"].principal_id == "user-123"
 
 
 @pytest.mark.anyio

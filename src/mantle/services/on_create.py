@@ -602,6 +602,46 @@ def _apply_stamps(entity: Any, stamps: Dict[str, dict], ctx: Dict[str, Any],
             ctx[field] = stored[field]
 
 
+def guard_types(db: Any, entity: Any, *, update: bool = False) -> None:
+    """Refuse a write its type's declared fields refuse (`type_offers.context_problems`), naming
+    each field. On an update an ``immutable`` field left out keeps its stored value."""
+    from mantle.services import type_offers
+    ct = _type_of(entity)
+    if not type_offers.is_typed(ct):
+        return
+    ctx, as_string = _ctx_of(getattr(entity, "context", None))
+    stored = None
+    if update:
+        _, stored = _stored_context(db, getattr(entity, "id", None))
+        for field, rule in type_offers.typed_fields(ct).items():
+            if rule.get("immutable") and stored and field not in ctx and not _blank(stored.get(field)):
+                ctx[field] = stored[field]
+    problems = type_offers.context_problems(ct, ctx, stored)
+    if problems:
+        raise CreateRefused(422, "; ".join(problems))
+    _put_ctx(entity, ctx, as_string)
+
+
+def _live_type(db: Any, root_id: str) -> str:
+    from mantle.db import lattice_api
+    for doc in reversed(lattice_api._versions(db, root_id) or []):
+        if lattice_api.state_of(doc) != "archived":
+            return str(doc.get("content_type") or "")
+    raw = db.artifacts.get_artifact(root_id) or {}
+    return str(raw.get("content_type") or "")
+
+
+def guard_edge(db: Any, src: str, dst: str, label: Optional[str]) -> None:
+    """Refuse a ``label`` link from ``src`` to ``dst`` that ``src``'s type does not allow
+    (`type_offers.edge_problem`). Containment is never checked here."""
+    from mantle.services import type_offers
+    if not label or not type_offers.declares_edges():
+        return
+    problem = type_offers.edge_problem(_live_type(db, src), label, _live_type(db, dst))
+    if problem:
+        raise CreateRefused(422, problem)
+
+
 def guard_update(db: Any, entity: Any) -> None:
     """Keep the ruled fields as they were set: carry a left-out value forward, refuse a change.
     Stamp the ``on_update`` fields whose ``when`` field the update changes."""

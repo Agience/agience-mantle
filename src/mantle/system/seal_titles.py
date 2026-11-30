@@ -108,9 +108,10 @@ def _grant_the_platform_its_collections(db, rows: list) -> int:
                and ensure_platform_principal_grant(db, str(d.get("id"))))
 
 
-def _acting_as_each(holders: list):
-    """Each way to act for a row, in order: every holder as a person, then as a service, then the
-    platform's own principal. The platform's own rows (operators, its collections, type definitions)
+def _ways(holders: list):
+    """Each way to act for a row, in order, as `(way, enter)`: every holder as a person, then as a
+    service, then the platform's own principal. `way` names it, so a pass can remember what one way
+    was told about a key. The platform's own rows (operators, its collections, type definitions)
     belong to service principals or to no one, and the key service opens them for those, not for a
     person of the same id. 2026-10-30, on the release candidate: the rollback pass, acting only as a
     person, could open 199 of 242 rows; 347 rows with no owner were left in plain text. The same
@@ -118,9 +119,15 @@ def _acting_as_each(holders: list):
     from mantle.services.acting_principal import acting_as
     from mantle.services.system_identity import system_acting_context
     for holder in holders:
-        yield lambda h=holder: acting_as(h, principal_type="user")
-        yield lambda h=holder: acting_as(h, principal_type="service")
-    yield lambda: system_acting_context(scope="platform.seal")
+        yield (holder, "user"), (lambda h=holder: acting_as(h, principal_type="user"))
+        yield (holder, "service"), (lambda h=holder: acting_as(h, principal_type="service"))
+    yield ("", "platform"), (lambda: system_acting_context(scope="platform.seal"))
+
+
+def _acting_as_each(holders: list):
+    """`_ways` without their names."""
+    for _, enter in _ways(holders):
+        yield enter
 
 
 def seal_stored_titles(db, *, dry_run: bool = False) -> dict:
@@ -178,12 +185,101 @@ def seal_stored_titles(db, *, dry_run: bool = False) -> dict:
     return counts
 
 
+#: How often, in seconds, `unseal_stored_titles` logs how far it has got.
+PROGRESS_S = 30.0
+
+
+def _row_key(doc: dict) -> str:
+    """The id of the key a row's sealed fields open under: its collection's key, or the master key
+    of the principal the blob names (its root's when it names none). "" when the row carries no
+    encrypted blob or names no key."""
+    import base64
+
+    from mantle.db.doc_boundary import SEALED, content_key_principal, content_key_scope
+    from mantle.search.mantle.oracle import collection_key_id
+    from mantle.services import content_crypto
+
+    raw = doc.get("context")
+    try:
+        ctx = raw if isinstance(raw, dict) else json.loads(raw or "{}")
+        sealed = ctx.get(SEALED) or {}
+        blob = base64.b64decode(sealed.get("blob") or "")
+    except (TypeError, ValueError, AttributeError):
+        return ""
+    if not content_crypto.is_encrypted(blob):
+        return ""
+    if content_crypto.is_collection_keyed(blob) or content_crypto.is_drop(blob):
+        scope = content_key_scope(doc)
+        return collection_key_id(scope) if scope else ""
+    return str(sealed.get("p") or content_key_principal(doc) or "")
+
+
+def _row_key_unwraps(key_id: str, memo: dict) -> bool:
+    """Whether this node can unwrap the key `key_id`, asked of the key store once for the whole
+    pass. False only when the key is stored and will not unwrap (a store copied under another
+    node's KEK). Every other case is True and goes the ordinary way."""
+    from mantle.search.mantle.custody import MasterKeyUnavailable
+    from mantle.search.mantle.oracle import LatticeMasterKeyStore
+
+    if key_id not in memo:
+        if "store" not in memo:
+            from mantle.search.mantle.wiring import _build_oracle
+            store = getattr(_build_oracle(), "_store", None)
+            memo["store"] = store if isinstance(store, LatticeMasterKeyStore) else None
+        memo[key_id] = True
+        if memo["store"] is not None:
+            try:
+                memo["store"].get(key_id)
+            except MasterKeyUnavailable:
+                memo[key_id] = False
+    return memo[key_id]
+
+
+def _opens(raw: dict) -> str:
+    """Open a row's sealed fields in place, as the acting principal. "opened"; "key" when the key
+    fails (it will not unwrap, or the blob does not authenticate under it), which no other actor
+    changes, because the key a row opens under is the row's and not the actor's; "actor" when this
+    actor may not hold the key."""
+    from cryptography.exceptions import InvalidTag
+
+    from mantle.db.doc_boundary import SEALED, _context_dict, _open, unseal_content_fields
+    from mantle.search.mantle.custody import MasterKeyUnavailable
+
+    ctx, _ = _context_dict(raw)
+    sealed = (ctx or {}).get(SEALED) or {}
+    try:
+        _open(sealed.get("p"), sealed.get("blob"), raw)
+    except (InvalidTag, MasterKeyUnavailable):
+        return "key"
+    except Exception:  # noqa: BLE001 — a refusal for this actor (GrantDenied, NoActingPrincipal)
+        return "actor"
+    unseal_content_fields(raw)
+    return "actor" if _still_sealed(raw) else "opened"
+
+
 def unseal_stored_titles(db, *, dry_run: bool = False) -> dict:
     """The reverse, run before a rollback to a Mantle that does not read sealed titles: each sealed
     title put back in plain text, read as the row's creator and written to the row as it is, past
-    the write boundary that would seal it again. Returns the counts."""
+    the write boundary that would seal it again. Returns the counts.
+
+    A key that will not open a row (it will not unwrap here, or the row's blob does not
+    authenticate under it) opens no row under it for any actor, so it is tried once for the whole
+    pass and every row under it is counted `left_sealed`, not tried again. A store copied from
+    another node holds such keys by construction, and they are not a fault of this node. A row no
+    actor may open is `denied`. 2026-11-29, on the release candidate: each row was tried as every
+    holder and the platform, each try failed on the same key, and the pass ran past its 30-minute
+    limit.
+
+    The key a row opens under is fixed by its scope (`_row_key`), so what one way of acting is told
+    about a key holds for every row under it: a way the key service refused for a key is not asked
+    again for that key, a way that cannot be assumed is not tried again, and the way that last
+    opened a key is tried first for its next row. The grant walks and key-service calls are per key
+    and way, not per row. A progress line with the counts is logged every `PROGRESS_S` seconds, so a
+    pass stopped early still says how far it got."""
+    import time
+
     from mantle.db import node_seal
-    from mantle.db.doc_boundary import SEALED, unseal_content_fields
+    from mantle.db.doc_boundary import SEALED
 
     def sealed(doc: dict) -> bool:
         if doc.get(node_seal.SEALED):
@@ -195,39 +291,73 @@ def unseal_stored_titles(db, *, dry_run: bool = False) -> dict:
             return False
         return isinstance(ctx, dict) and SEALED in ctx
 
+    started = time.monotonic()
     todo = [d for d in db.artifacts.list_artifacts() if isinstance(d, dict) and sealed(d)]
-    counts = {"sealed": len(todo), "unsealed": 0, "denied": 0, "ownerless": 0}
+    counts = {"sealed": len(todo), "unsealed": 0, "left_sealed": 0, "denied": 0, "ownerless": 0}
     if dry_run:
         return counts
     roots: dict = {}
-    for doc in todo:
+    keys: dict = {}
+    failed: set = set()
+    refused: dict = {}          # key id -> the ways the key service refused it to
+    opened_by: dict = {}        # key id -> the way that last opened a row under it
+    unassumable: set = set()    # ways that could not be taken on at all
+    beat = started
+    for done, doc in enumerate(todo):
+        if time.monotonic() - beat >= PROGRESS_S:
+            beat = time.monotonic()
+            logger.info("  %d of %d rows, %.0f s: %s", done, len(todo), beat - started, counts)
+        rid = str(doc.get("id"))[:8]
         if doc.get(node_seal.SEALED):
             raw = dict(doc)
             node_seal.unseal_fields(raw)
             if raw.get(node_seal.SEALED):         # sealed under another node's key; left sealed
-                counts["denied"] += 1
-                logger.info("  cannot unseal grant %s — leaving it sealed", str(doc.get("id"))[:8])
+                counts["left_sealed"] += 1
+                logger.info("  grant %s is sealed under another node's key — leaving it sealed", rid)
                 continue
             db.artifacts.put_artifact(raw)
             counts["unsealed"] += 1
             continue
+        key_id = _row_key(doc)
+        if key_id and (key_id in failed or not _row_key_unwraps(key_id, keys)):
+            failed.add(key_id)
+            counts["left_sealed"] += 1
+            logger.info("  the key of %s will not open it here — leaving it sealed", rid)
+            continue
         holders = _holders(db, doc, roots)
         if not holders:
             counts["ownerless"] += 1
-        for acting in _acting_as_each(holders):
+        outcome = "actor"
+        no = refused.setdefault(key_id, set()) if key_id else set()
+        ways = [w for w in _ways(holders) if w[0] not in no and w[0] not in unassumable]
+        ways.sort(key=lambda w: w[0] != opened_by.get(key_id))
+        for way, acting in ways:
             raw = dict(doc)
             try:
                 with acting():
-                    unseal_content_fields(raw)
+                    outcome = _opens(raw)
             except Exception:  # noqa: BLE001 — an actor that cannot be assumed; the next way
+                unassumable.add(way)
+                outcome = "actor"
                 continue
-            if not _still_sealed(raw):
+            if outcome == "opened":
                 db.artifacts.put_artifact(raw)
                 counts["unsealed"] += 1
+                if key_id:
+                    opened_by[key_id] = way
                 break
-        else:
+            if outcome == "key":
+                break
+            no.add(way)
+        if outcome == "key":
+            if key_id:
+                failed.add(key_id)
+            counts["left_sealed"] += 1
+            logger.info("  the key of %s will not open it here — leaving it sealed", rid)
+        elif outcome != "opened":
             counts["denied"] += 1      # the oracle would open it for neither; left sealed, not emptied
-            logger.info("  cannot unseal %s — leaving it sealed", str(doc.get("id"))[:8])
+            logger.info("  cannot unseal %s — leaving it sealed", rid)
+    counts["seconds"] = round(time.monotonic() - started, 1)
     return counts
 
 

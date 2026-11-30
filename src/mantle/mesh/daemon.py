@@ -12,7 +12,9 @@ irrelevant; because a leaf is the authoritative state of its key-range, any box 
 by pulling differing leaves, and a wiped/new box rebuilds by the same operation. Content is already
 S3-authoritative (cas/), so a box that has the graph can read any content on demand.
 
-The daemon does two jobs on a loop:
+The daemon does two jobs per round, and starts the next round on a change (`rounds.py`): a write
+on this node, or a peer's published tree moving. With no change the next round starts after
+`interval`, which is the repair path.
 
   1. SYNC — op.mesh.reconcile: publish my tree incrementally + pull only the leaves that differ.
      Memory-bounded, idempotent, order-independent. Consumers converge to the whole graph; shard
@@ -26,6 +28,7 @@ The daemon does two jobs on a loop:
      always ingesting — guaranteed because ingest-role boxes never stop.
 
 Config (env, so it's data not code; adaptive sizing comes from resource.py):
+  EMBER_NODE_ID  = this box's mesh id; required, with content.key in the keys volume
   EMBER_ROLE     = "ingest" | "full"
   EMBER_PURPOSE  = "tests" | "compress" | ""        (for full boxes)
 """
@@ -37,6 +40,8 @@ import sys
 import time
 
 from prism import envelope as resource
+
+from . import rounds
 
 
 def invoke_loud(store, operator_id: str, args: dict, rec: dict) -> dict:
@@ -77,14 +82,24 @@ def run(store, *, interval: float = 30.0):
 
     Every operator call goes through `invoke_loud`, never `genesis.invoke` directly: an
     `{"error": ...}` envelope is a failure and this loop must not print a clean record over one."""
+    from .identity import MeshIdentityError, require
+    try:
+        node = require(store.keys_dir)
+    except MeshIdentityError as e:
+        print("[mantle.mesh.daemon] refusing to start: %s" % e, file=sys.stderr, flush=True)
+        raise SystemExit(2)
     role = os.getenv("EMBER_ROLE", "ingest")
     purpose = os.getenv("EMBER_PURPOSE", "")
-    print(json.dumps({"mesh_daemon": "up", "transport": "s3", "sync": "merkle", "role": role,
+    print(json.dumps({"mesh_daemon": "up", "node": node, "transport": "s3", "sync": "merkle",
+                      "role": role,
                       "purpose": purpose,
                       "limits": resource.snapshot(
                           str(store.keys_dir) if store.keys_dir else ".")}), flush=True)
+    waiter = rounds.Waiter(store, interval=interval)
+    woke = "start"
     while True:
-        rec = {"mesh": True, "ts": time.time(), "role": role}
+        rec = {"mesh": True, "ts": time.time(), "role": role, "woke": woke}
+        waiter.before()
         # 1. SYNC — the one path: Merkle anti-entropy over S3 (op.mesh.reconcile). Publish my tree
         #    incrementally (only changed leaves) and pull ONLY the leaves that differ from each peer —
         #    vertices AND edges. Bulk catch-up and steady state are the same operation: a fresh node
@@ -127,4 +142,7 @@ def run(store, *, interval: float = 30.0):
         except Exception as e:
             rec["policy_err"] = str(e)[:100]
         print(json.dumps(rec), flush=True)
-        time.sleep(interval)
+        # 3. WAIT for a reason to run again: a local write, a peer's moved summary, or `interval`.
+        #    The timed round is the repair path; a change only makes the next round sooner.
+        waiter.after()
+        woke = waiter.wait()

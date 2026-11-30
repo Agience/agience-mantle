@@ -47,11 +47,14 @@ def test_children_and_links_fill_their_page_through_the_one_helper():
 
 
 def test_the_page_is_taken_before_the_members_are_authorized():
-    """The whole ruling in one assertion: the slice must precede the authorization call."""
+    """The whole ruling in one assertion: a page's worth of rows is taken off the walk
+    (`_take(rows, limit)`) before the authorization call."""
     node = _fill_src()
     slice_line = auth_line = None
     for sub in ast.walk(node):
-        if isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Slice):
+        if (isinstance(sub, ast.Call) and getattr(sub.func, "id", "") == "offload_sync"
+                and len(sub.args) == 3 and getattr(sub.args[0], "id", "") == "_take"
+                and "limit" in ast.unparse(sub.args[2])):
             if slice_line is None or sub.lineno < slice_line:
                 slice_line = sub.lineno
         if (isinstance(sub, ast.Call) and getattr(sub.func, "id", "") == "offload_sync"
@@ -113,3 +116,23 @@ def test_the_published_description_says_total_is_null_and_how_to_page():
     assert "COST SCALES WITH THE CONTAINER" not in d, (
         "the superseded cost claim is back in the published contract")
     assert "has_more" in d, "the description does not tell a caller how to page without `total`"
+
+
+def test_a_full_page_authorizes_one_row_past_it_and_no_more():
+    """`has_more` needs one readable row past the page, so a page of readable members authorizes
+    `limit + 1` of them. Under threshold custody each one is an Origin round trip, so a second
+    chunk of `limit` rows to find that one row doubles what a page costs."""
+    import asyncio
+    from unittest.mock import patch
+
+    seen = []
+
+    def readable(chunk, auth, store_db):
+        seen.extend(chunk)
+        return list(chunk)
+
+    rows = [{"id": "m-%d" % i} for i in range(500)]
+    with patch.object(artifacts_router, "_readable_members", readable):
+        page, more = asyncio.run(artifacts_router._fill_readable_page(rows, 0, 100, None, None))
+    assert len(page) == 100 and more
+    assert len(seen) == 101, len(seen)

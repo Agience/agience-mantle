@@ -596,10 +596,22 @@ async def publish_event(event: Event) -> None:
     the one that carries a body. Being the single way in is exactly what lets this be the single
     place the rule is enforced — see :func:`redact_content`.
     """
+    # The log append takes the store's write lock, so it runs in a worker thread: a writer that
+    # holds that lock waits only its own thread, never the loop every route is served from.
+    await asyncio.to_thread(_address_and_log, event)
+    await _distribute(event)
+
+
+def _address_and_log(event: Event) -> None:
+    """Redact, address and log one event. Blocking: never called on the event loop."""
     event.payload = redact_content(event.payload)
     if not event.containers:
         event.containers = containers_of(event)
     _append_to_log(event)
+
+
+async def _distribute(event: Event) -> None:
+    """The back-plane, then the local fan-out, of an event already addressed and logged."""
     _to_backplane(event)
     await _fanout(event)
 
@@ -607,12 +619,26 @@ async def publish_event(event: Event) -> None:
 def publish_event_sync(event: Event) -> None:
     """Thread-safe `publish_event` for synchronous callers.
 
-    Schedules the coroutine on the stored event loop; a no-op if the loop is not yet available
-    (early bootstrap). Sync callers are the write path, which must never block on the bus.
+    A no-op if the loop is not yet available (early bootstrap). Off the loop, the event is
+    addressed and logged in the calling thread, and only its distribution is scheduled on the
+    loop. On the loop, the whole publish is scheduled, and the log append goes to a thread.
     """
     if _loop is None or _loop.is_closed():
         return
-    asyncio.run_coroutine_threadsafe(publish_event(event), _loop)
+    try:
+        on_loop = asyncio.get_running_loop() is _loop
+    except RuntimeError:
+        on_loop = False
+    if on_loop:
+        asyncio.run_coroutine_threadsafe(publish_event(event), _loop)
+        return
+    try:
+        _address_and_log(event)
+    except Exception:
+        # A failed emit never breaks the write that made it.
+        logger.warning("event %s could not be addressed and logged", event.name, exc_info=True)
+        return
+    asyncio.run_coroutine_threadsafe(_distribute(event), _loop)
 
 
 def _extract_artifact_fields(data: Dict[str, Any]) -> tuple[Optional[str], Optional[str]]:

@@ -53,9 +53,21 @@ def test_a_persona_server_never_grants_or_deletes(name, method, path):
     ("sage", "POST", "/artifacts/recall"), ("crystal", "GET", "/artifacts/a-1/children"),
     # BUG-052 (2026-11-11): Sage answers from what a linked collection holds.
     ("sage", "GET", "/artifacts/a-1/children"),
+    # FR-044: Astra's write_document reads the artifact and its text, then PATCHes it.
+    ("astra", "GET", "/artifacts/a-1"), ("astra", "GET", "/artifacts/a-1/content-url"),
+    ("astra", "PATCH", "/artifacts/a-1"), ("astra", "POST", "/artifacts"),
 ])
 def test_a_persona_server_reaches_the_routes_its_persona_calls(name, method, path):
     md.enforce_narrowed_bounds(_server(name), _req(method, path))
+
+
+@pytest.mark.parametrize("method,path", [("POST", "/grants"), ("DELETE", "/artifacts/a-1"),
+                                         ("GET", "/artifacts/a-1/children"),
+                                         ("GET", "/artifacts/visible")])
+def test_astra_writes_a_document_and_reaches_nothing_else(method, path):
+    with pytest.raises(HTTPException) as refused:
+        md.enforce_narrowed_bounds(_server("astra"), _req(method, path))
+    assert refused.value.status_code == 403
 
 
 def test_a_persona_server_reaches_only_its_own_list():

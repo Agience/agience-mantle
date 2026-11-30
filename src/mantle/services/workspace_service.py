@@ -1286,26 +1286,33 @@ def _decoded_path(path: str) -> Optional[str]:
     return path
 
 
-def _reads(db: Database, user_id: str, container_id: str) -> bool:
-    """Does `user_id` reach `container_id` for Read? Only then is a content key theirs."""
+def _reach(db: Database, user_id: str, container_id: str) -> dict:
+    """`{action: bool}` for every owner action and Read: what `user_id` reaches on
+    `container_id` by the light-cone walk, read once for a create."""
+    from mantle.attenuation import ACTIONS
     from mantle.search.mantle.oracle import LightConeGrantVerifier
 
-    return LightConeGrantVerifier(db, ttl_s=0)._reaches(str(user_id), "user", str(container_id),
-                                                         "read")
+    return LightConeGrantVerifier(db, ttl_s=0).reaches_each(
+        str(user_id), "user", str(container_id), ("read", *(a for a in ACTIONS if a != "read")))
 
 
-def _holds_owners_rights(db: Database, user_id: str, container_id: str) -> bool:
+def _reads(db: Database, user_id: str, container_id: str, reach: Optional[dict] = None) -> bool:
+    """Does `user_id` reach `container_id` for Read? Only then is a content key theirs."""
+    return (reach if reach is not None else _reach(db, user_id, container_id))["read"]
+
+
+def _holds_owners_rights(db: Database, user_id: str, container_id: str,
+                         reach: Optional[dict] = None) -> bool:
     """Does `user_id` already reach every action an owner grant carries on `container_id`, by the
     light-cone walk? Only then does their creation carry a full owner grant; any other creator gets
     update alone (`create_workspace_artifact`). The same test Origin applies to a member's creator
     (reach plus update), so Mantle asks for no grant Origin refuses."""
     from mantle.attenuation import ACTIONS
-    from mantle.search.mantle.oracle import LightConeGrantVerifier
 
     if not container_id:
         return True
-    verifier = LightConeGrantVerifier(db, ttl_s=0)
-    return all(verifier._reaches(str(user_id), "user", str(container_id), a) for a in ACTIONS)
+    reach = reach if reach is not None else _reach(db, user_id, container_id)
+    return all(reach[a] for a in ACTIONS)
 
 
 def _key_before(db: Database, container_id: str, before_id: Optional[str]) -> str:
@@ -1418,8 +1425,9 @@ def create_workspace_artifact(
     root = root_id or artifact_id
     from mantle.services.acting_principal import current_acting_principal as _acting_now
     _now_acting = _acting_now()
+    _reach_now = _reach(db, user_id, workspace_id)
     dropped = (bool(getattr(_now_acting, "narrowed", None))
-               or not _reads(db, user_id, workspace_id))
+               or not _reads(db, user_id, workspace_id, _reach_now))
 
     # Store content in the CAS; update context with content_key.
     resolved_content = content
@@ -1472,7 +1480,7 @@ def create_workspace_artifact(
     # (John, 2026-11-01). Any other creator (an inbox's create-only sender, a `contributor`) gets
     # update and nothing more: whoever creates an artifact may change it (BUG-118). What they can
     # read still comes from the container, so a create-only sender opens nothing.
-    owner = _holds_owners_rights(db, user_id, workspace_id)
+    owner = _holds_owners_rights(db, user_id, workspace_id, _reach_now)
     rights = (dict(can_create=True, can_read=True, can_update=True, can_delete=True,
                    can_evict=True, can_invoke=True, can_add=True, can_share=True, can_admin=True)
               if owner else dict(can_read=False, can_update=True))

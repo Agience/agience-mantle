@@ -84,6 +84,10 @@ See `.dev/features/mantle-mvp.md` § Layer 1.
 from __future__ import annotations
 
 import logging
+import threading
+import time
+import weakref
+from collections import OrderedDict
 from types import MappingProxyType
 from typing import (
     AbstractSet,
@@ -91,6 +95,7 @@ from typing import (
     Callable,
     Dict,
     FrozenSet,
+    Iterable,
     List,
     Mapping,
     NamedTuple,
@@ -100,8 +105,13 @@ from typing import (
     Tuple,
 )
 
-from mantle.attenuation import ACTIONS, Mask
+from mantle.attenuation import ACTIONS, Mask, propagates
+from mantle.db import reach_journal as _journal
+from mantle.db import seq as _seq
 from mantle.db import backend as db_store
+from mantle.db import schema as _schema
+from mantle.db.edge import EdgesTruncated
+from mantle.db.seq import LatticeConn
 from mantle.db.constants import state_of
 from mantle.entities.grant import mask_of
 from mantle.services import context_service
@@ -141,8 +151,88 @@ def ledger_grantee_type(principal_type: Optional[str]) -> str:
     return principal_type if principal_type in _LEDGER_KEY_TYPES else PRINCIPAL_GRANT_TYPE
 
 
+#: Cones held per store, least recently used first out. A cone is a principal's whole reach, so
+#: the bound is on how many are held; each one is as large as what that principal can see.
+CONE_CACHE_SIZE = 256
+
+_cones: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_cones_lock = threading.Lock()
+
+#: One walk of a cone at a time: requests that find the same cone stale wait for the walk under
+#: way and read what it held, rather than each walking it again on its own core. Striped by key.
+_walks = tuple(threading.RLock() for _ in range(64))
+
+
+class _Cone:
+    """One resolved cone: the id set, its sorted list (made on first ask), the reach generation
+    it was read at, the earliest expiry among the grants it was read from, what its deny grants
+    took out, and the grant seeds it was walked from (allow, deny). `ids` is None for a cone too
+    large to materialise, so the next ask raises at once instead of walking again."""
+
+    __slots__ = ("gen", "until", "ids", "ordered", "denied", "seeds", "shadowed")
+
+    def __init__(self, gen: int, until: float, ids: Optional[FrozenSet[str]],
+                 denied: FrozenSet[str] = frozenset(),
+                 seeds: Optional[Tuple[FrozenSet[str], FrozenSet[str]]] = None) -> None:
+        self.gen, self.until, self.ids, self.ordered = gen, until, ids, None
+        self.denied, self.seeds = denied, seeds
+        #: Whether the shadow check has taken this cone; a cone is one generation's read.
+        self.shadowed = False
+
+
+def _seed_sets(grants: Sequence[Any], action: str) -> Tuple[FrozenSet[str], FrozenSet[str]]:
+    """The resources *grants* seed the cone from for *action*, and those they deny it: the bit
+    and the effect read as one mask (`allows`) for the first, `carries` on a deny for the second,
+    since a deny grant's bits name the actions it denies."""
+    masked = [(g.resource_id, mask_of(g)) for g in grants if g.resource_id]
+    return (frozenset(rid for rid, m in masked if m.allows(action)),
+            frozenset(rid for rid, m in masked if m.is_deny and m.carries(action)))
+
+
+def reach_generation(db: Any) -> Optional[int]:
+    """The store's reach generation (`schema.c_reach_gen`), or None when *db* is not a lattice
+    store, in which case nothing is cached. Every grant write and every containment or context
+    edge written moves it, in the writing transaction, so a cone read at one generation is the
+    cone until the counter moves, in this process or any other on the same file."""
+    conn = getattr(db, "conn", None)
+    if not isinstance(conn, LatticeConn):
+        return None
+    r = conn.read().execute("SELECT n FROM counter WHERE name = ?",
+                            (_schema.c_reach_gen(),)).fetchone()
+    return int(r[0]) if r else 0
+
+
+def _earliest_expiry(grants: Sequence[Any]) -> float:
+    """The first moment one of *grants* expires, as epoch seconds; infinity when none expires.
+    Read the way `lattice_api._unexpired` reads it, and an expiry that does not parse is now."""
+    from datetime import datetime, timezone
+    until = float("inf")
+    for g in grants:
+        exp = getattr(g, "expires_at", None)
+        if not exp:
+            continue
+        try:
+            e = datetime.fromisoformat(str(exp).strip().replace("Z", "+00:00"))
+        except (ValueError, AttributeError, TypeError):
+            return 0.0
+        if e.tzinfo is None:
+            e = e.replace(tzinfo=timezone.utc)
+        until = min(until, e.timestamp())
+    return until
+
+
 class LightConeResolver:
-    """BFS over origin containment and context edges, with `propagate` masks."""
+    """BFS over origin containment and context edges, with `propagate` masks.
+
+    A resolved cone is held per store, keyed on the principal, its kind and the action. When the
+    reach generation moves, the held cone reads the logged steps since its own generation
+    (`schema.reach_change`) and is carried over them: a step outside the cone keeps it, a context
+    edge keeps it (the cone is what containment reaches), an origin edge added or opened under it
+    extends it from the new child, and a grant to this principal or a relabel rereads the
+    principal's grants and extends it from any new seed. A cone loses members only by a walk:
+    an edge removed or narrowed above a member, a seed gone, or a deny that changed. One of its
+    grants expiring walks it again too. A grant-key principal is resolved each time: its bundle
+    is read through the root grant."""
 
     def __init__(self, db, *, max_depth: Optional[int] = None,
                  max_nodes: Optional[int] = None) -> None:
@@ -153,6 +243,15 @@ class LightConeResolver:
         single query as expensive as it liked.
         """
         self._db = db
+        self._last: Dict[tuple, _Cone] = {}
+        #: How each cone was last read: ("held", "carried" or "rebuilt", the reach generation),
+        #: per principal.
+        self._how: Dict[tuple, Tuple[str, Optional[int]]] = {}
+        self._until = float("inf")
+        self._denied: FrozenSet[str] = frozenset()
+        self._seeds: Optional[Tuple[FrozenSet[str], FrozenSet[str]]] = None
+        #: Why the last cone could not be carried, for the walk's log line.
+        self._why = ""
         self._max_depth = (context_service.DEFAULT_MAX_DEPTH if max_depth is None
                            else int(max_depth))
         self._max_nodes = (context_service.DEFAULT_MAX_NODES if max_nodes is None
@@ -165,7 +264,234 @@ class LightConeResolver:
         *,
         principal_type: str = "user",
     ) -> Set[str]:
-        """Return artifact IDs the principal can reach for ``action``.
+        """Return artifact IDs the principal can reach for ``action``: the held cone when its
+        generation is current, else :meth:`resolve_uncached`. The set is the caller's own."""
+        return set(self._cone(principal_id, action, principal_type).ids)
+
+    def sorted_cone(
+        self,
+        principal_id: str,
+        action: str = "read",
+        *,
+        principal_type: str = "user",
+    ) -> Tuple[str, ...]:
+        """The cone :meth:`resolve` returns, in id order, sorted once per generation."""
+        return self._ordered(self._cone(principal_id, action, principal_type))
+
+    def sorted_last(self, principal_id: str, action: str = "read", *,
+                    principal_type: str = "user") -> Optional[Tuple[str, ...]]:
+        """The cone this resolver last returned for the principal and action, in id order, with
+        no read of the store; None when it has returned none. A page over the set :meth:`resolve`
+        handed back sorts it once per generation rather than once per request."""
+        c = self._last.get((principal_id, principal_type, action))
+        return None if c is None else self._ordered(c)
+
+    def read_of(self, principal_id: str, action: str = "read", *,
+                principal_type: str = "user") -> Optional[Tuple[str, Optional[int]]]:
+        """How this resolver last read the cone of the principal and action: "held" when it was
+        the cone held at the current reach generation, "carried" when the held cone was carried
+        over the reach writes since it was read, "rebuilt" when it was resolved from the store, with the generation it was read at (None for a grant-key principal, which is never
+        held). None when it has read none."""
+        return self._how.get((principal_id, principal_type, action))
+
+    def visible_of(self, principal_id: str, targets: Iterable[str], action: str = "read", *,
+                   principal_type: str = "user") -> Set[str]:
+        """The members of *targets* in the principal's cone for *action*: the same answer as
+        `resolve(...) & targets`, read from the held cone when one is current, else walked from
+        both ends (`diamond.Visible`), so the cost follows the targets rather than the cone."""
+        wanted = {t for t in targets if t}
+        if action not in ACTIONS or not wanted:
+            return set()
+        gen = None if principal_type == "grant_key" else reach_generation(self._db)
+        if gen is not None:
+            key = (principal_id, principal_type, action, self._max_depth, self._max_nodes)
+            try:
+                c = self._from_held(self._db.conn, key, gen, principal_id, action,
+                                    principal_type, carry=False)
+            except EdgesTruncated:
+                c = None
+            if c is not None:
+                _shadow(self, self._db.conn, key, c, principal_id, action, principal_type)
+                return wanted & c.ids
+        from mantle.search.mantle.diamond import Visible
+        allow, deny = _seed_sets(self._grants_for(principal_id, principal_type), action)
+        if not allow:
+            return set()
+        return Visible(self._db, allow, deny, action).of(wanted)
+
+    @staticmethod
+    def _ordered(c: _Cone) -> Tuple[str, ...]:
+        if c.ordered is None:
+            c.ordered = tuple(sorted(c.ids))
+        return c.ordered
+
+    def _cone(self, principal_id: str, action: str, principal_type: str) -> _Cone:
+        gen = None if principal_type == "grant_key" else reach_generation(self._db)
+        key = (principal_id, principal_type, action, self._max_depth, self._max_nodes)
+        conn = self._db.conn if gen is not None else None
+        if conn is None:
+            return self._walk(None, key, gen, principal_id, action, principal_type)
+        # Outside the stripe a reader only takes a held cone. Carrying and walking run under it, so
+        # readers of one cone that arrive together after a write do that work once: the first
+        # holds the cone at the new generation and the rest find it held.
+        c = self._from_held(conn, key, gen, principal_id, action, principal_type, carry=False)
+        if c is None:
+            with _walks[hash(key) % len(_walks)]:
+                gen = reach_generation(self._db)
+                c = self._from_held(conn, key, gen, principal_id, action, principal_type)
+                if c is None:
+                    return self._walk(conn, key, gen, principal_id, action, principal_type)
+        _shadow(self, conn, key, c, principal_id, action, principal_type)
+        return c
+
+    def _from_held(self, conn: Any, key: tuple, gen: int, principal_id: str, action: str,
+                   principal_type: str, carry: bool = True) -> Optional[_Cone]:
+        """The held cone at *gen* or later, or carried to *gen* when *carry*, or None when it has
+        to be walked. A cone held at a later generation than the reader's answers that reader:
+        it is the store as it stood after every step the reader could have seen."""
+        self._why = "no cone held"
+        with _cones_lock:
+            held = _cones.get(conn)
+            c = held.get(key) if held is not None else None
+            if c is not None and c.gen >= gen and time.time() < c.until:
+                held.move_to_end(key)
+                self._how[(principal_id, principal_type, action)] = ("held", c.gen)
+                if c.ids is None:
+                    raise EdgesTruncated("the light cone of %s is too large to materialise"
+                                         % principal_id)
+                self._last[(principal_id, principal_type, action)] = c
+                return c
+        if c is None or c.ids is None or not carry:
+            return None
+        if time.time() >= c.until:
+            self._why = "a grant expired"
+            return None
+        carried = self._carry(c, gen, principal_id, action, principal_type)
+        if carried is None:
+            return None
+        self._how[(principal_id, principal_type, action)] = ("carried", gen)
+        self._hold(conn, key, carried)
+        self._last[(principal_id, principal_type, action)] = carried
+        return carried
+
+    def _walk(self, conn: Any, key: tuple, gen: Optional[int], principal_id: str, action: str,
+              principal_type: str) -> _Cone:
+        """The cone walked from the store at *gen*, held when the store keeps a generation."""
+        if conn is not None:
+            logger.info("light cone %s walked at gen %s: %s", action, gen, self._why)
+        self._until = float("inf")
+        self._denied = frozenset()
+        self._seeds = None
+        self._how[(principal_id, principal_type, action)] = ("rebuilt", gen)
+        try:
+            c = _Cone(gen, 0.0, frozenset(self.resolve_uncached(
+                principal_id, action, principal_type=principal_type)))
+            c.until, c.denied, c.seeds = self._until, self._denied, self._seeds
+        except EdgesTruncated:
+            if conn is not None:
+                self._hold(conn, key, _Cone(gen, self._until, None))
+            raise
+        if conn is not None:
+            self._hold(conn, key, c)
+        self._last[(principal_id, principal_type, action)] = c
+        return c
+
+    def _carry(self, c: _Cone, gen: int, principal_id: str, action: str,
+               principal_type: str = "user") -> Optional[_Cone]:
+        """*c* carried from its generation to *gen* over the logged steps between them, or None
+        when the cone has to be walked again (`_why` says which step).
+
+        The cone is `granted - denied`, where each side is its seeds plus their origin
+        descendants through containment edges that propagate *action*; context edges take no part
+        in either. A step whose source is in neither side changes neither walk. An origin edge
+        added or changed so that it propagates *action* under the cone adds its child and the
+        child's descendants, less what deny already took out; deny itself is unchanged, since the
+        source is not in it. An edge under the cone that no longer propagates (removed, or changed
+        to stop) takes nothing out unless its child is in the cone. A grant naming this principal,
+        or a relabel, rereads the principal's grants: the same deny seeds and every allow seed
+        still there carry the cone, extended from each new seed. Anything else that touches
+        either side, or a gap in the log, is a walk again."""
+        if gen < c.gen or gen - c.gen > _seq.REACH_LOG_KEEP:
+            self._why = "the reach log does not reach back %s steps" % (gen - c.gen)
+            return None
+        rows = self._db.conn.read().execute(
+            "SELECT kind, src, dst, mask, origin FROM reach_change WHERE gen > ? AND gen <= ? "
+            "ORDER BY gen", (c.gen, gen)).fetchall()
+        if len(rows) != gen - c.gen:
+            self._why = "a gap in the reach log"
+            return None
+        ids, grown, regrant = c.ids, set(), False
+        try:
+            for kind, src, dst, mask, origin in rows:
+                if kind in ("grant", "relabel"):
+                    regrant = regrant or kind == "relabel" or principal_id in (src, dst)
+                    continue
+                if kind == "context":
+                    continue
+                if kind not in ("add", "change", "remove"):
+                    self._why = "a %s step" % kind
+                    return None
+                if src in c.denied:
+                    self._why = "an edge %s under a deny" % kind
+                    return None
+                if src not in ids and src not in grown:
+                    continue
+                if not (origin and dst and propagates(_journal.propagate_of(mask), action)):
+                    if kind != "add" and dst and (dst in ids or dst in grown):
+                        self._why = "an edge %s above a member" % (
+                            "removed" if kind == "remove" else "narrowed")
+                        return None
+                    continue
+                if dst in ids or dst in grown:
+                    continue
+                grown.add(dst)
+                grown.update(db_store.list_origin_descendants(self._db, [dst], action))
+            until, seeds = c.until, c.seeds
+            if regrant:
+                if seeds is None:
+                    self._why = "a grant step on a cone without its seeds"
+                    return None
+                grants = self._grants_for(principal_id, principal_type)
+                allow, deny = _seed_sets(grants, action)
+                if deny != seeds[1] or not allow >= seeds[0]:
+                    self._why = "a grant to this principal ended or a deny changed"
+                    return None
+                new = allow - seeds[0]
+                if new:
+                    grown.update(new)
+                    grown.update(db_store.list_origin_descendants(self._db, sorted(new), action))
+                until, seeds = _earliest_expiry(grants), (allow, deny)
+        except EdgesTruncated:
+            self._why = "a carried child too large to read"
+            return None
+        grown -= c.denied
+        out = _Cone(gen, until, ids | frozenset(grown) if grown else ids, c.denied, seeds)
+        if not grown:
+            out.ordered = c.ordered
+        return out
+
+    @staticmethod
+    def _hold(conn: Any, key: tuple, c: _Cone) -> None:
+        with _cones_lock:
+            held = _cones.get(conn)
+            if held is None:
+                held = _cones[conn] = OrderedDict()
+            was = held.get(key)
+            if was is not None and was.gen is not None and c.gen is not None and was.gen > c.gen:
+                return                   # a later cone is already held; an earlier one never replaces it
+            held[key] = c
+            held.move_to_end(key)
+            while len(held) > CONE_CACHE_SIZE:
+                held.popitem(last=False)
+
+    def resolve_uncached(
+        self,
+        principal_id: str,
+        action: str = "read",
+        *,
+        principal_type: str = "user",
+    ) -> Set[str]:
+        """Return artifact IDs the principal can reach for ``action``, read from the store.
 
         Three-step traversal:
 
@@ -208,12 +534,14 @@ class LightConeResolver:
             return set()
 
         grants = self._grants_for(principal_id, principal_type)
+        self._until = _earliest_expiry(grants)
         # `mask_of(g).allows(action)` is the whole authorization question in one call: the
         # bit AND the effect. The bare flag check this replaced let a `deny`-effect grant
         # seed the cone — for key issuance (`oracle.LightConeGrantVerifier`) and for
         # search-result decryption alike.
-        masked = [(g.resource_id, mask_of(g)) for g in grants if g.resource_id]
-        granted_ids = [rid for rid, m in masked if m.allows(action)]
+        allow, deny = _seed_sets(grants, action)
+        self._seeds = (allow, deny)
+        granted_ids = sorted(allow)
 
         # Absorbing a deny is not the same as subtracting one. `allows()` keeps a deny grant from
         # seeding the cone, which covers a deny standing alone; a deny sitting beside an allow on
@@ -234,7 +562,7 @@ class LightConeResolver:
         # `carries`, not `allows`, for the deny pile: a deny grant's bits name the actions it
         # denies, so `allows()` is false for every one of them by construction. `db/access.py`
         # states the same rule where it sorts the two piles.
-        denied_ids = [rid for rid, m in masked if m.is_deny and m.carries(action)]
+        denied_ids = sorted(deny)
 
         if not granted_ids:
             return set()
@@ -251,6 +579,7 @@ class LightConeResolver:
             denied: Set[str] = set(denied_ids)
             denied.update(db_store.list_origin_descendants(self._db, denied_ids, action))
             granted -= denied
+            self._denied = frozenset(denied)
 
         # The context lattice, seeded from everything containment already authorized — the
         # two are one structure, so a context edge hanging off a descendant is as real as one
@@ -306,6 +635,87 @@ class LightConeResolver:
             grantee_id=principal_id,
             grantee_type=ledger_grantee_type(principal_type),
         )
+
+
+#: The walk the shadow check reads, as the class defines it: a fresh cone from the store.
+_resolve_fresh = LightConeResolver.resolve_uncached
+
+#: The shadow check. A cone served from what is held, as held or carried, is walked again from
+#: the store on one background thread and the two sets are compared, once per cone per
+#: generation. A check that finds the thread busy is left to a later read of the same cone; one
+#: whose generation moved while it walked is dropped, since it compared two stores. A mismatch is
+#: logged and counted, and the held cone is dropped, so the next read walks it.
+_shadow_lock = threading.Lock()
+_shadow_thread: Optional[threading.Thread] = None
+_shadow_counts: Dict[str, int] = {"checked": 0, "mismatched": 0, "busy": 0, "moved": 0,
+                                  "failed": 0}
+
+
+def shadow_counts() -> Dict[str, int]:
+    """The shadow check's counts in this process: cones checked, mismatched, left because a
+    check was under way, dropped because the store moved, and failed."""
+    with _shadow_lock:
+        return dict(_shadow_counts)
+
+
+def shadow_settle(timeout: float = 30.0) -> None:
+    """Wait for the shadow check under way, if any."""
+    t = _shadow_thread
+    if t is not None:
+        t.join(timeout)
+
+
+def _count(name: str) -> None:
+    with _shadow_lock:
+        _shadow_counts[name] += 1
+
+
+def _shadow(resolver: LightConeResolver, conn: Any, key: tuple, c: _Cone, principal_id: str,
+            action: str, principal_type: str) -> None:
+    global _shadow_thread
+    if c.shadowed or c.ids is None:
+        return
+    with _shadow_lock:
+        if _shadow_thread is not None and _shadow_thread.is_alive():
+            _shadow_counts["busy"] += 1
+            return
+        c.shadowed = True
+        _shadow_thread = threading.Thread(
+            target=_shadow_check, name="light-cone-shadow", daemon=True,
+            args=(resolver._db, resolver._max_depth, resolver._max_nodes, conn, key, c,
+                  principal_id, action, principal_type))
+        _shadow_thread.start()
+
+
+def _shadow_check(db: Any, max_depth: int, max_nodes: int, conn: Any, key: tuple, c: _Cone,
+                  principal_id: str, action: str, principal_type: str) -> None:
+    try:
+        if reach_generation(db) != c.gen:
+            _count("moved")
+            return
+        fresh = frozenset(_resolve_fresh(
+            LightConeResolver(db, max_depth=max_depth, max_nodes=max_nodes),
+            principal_id, action, principal_type=principal_type))
+        if reach_generation(db) != c.gen:
+            _count("moved")
+            return
+    except Exception:
+        logger.debug("light cone shadow check failed", exc_info=True)
+        _count("failed")
+        return
+    if fresh == c.ids:
+        _count("checked")
+        return
+    logger.warning("light cone %s shadow mismatch at gen %s: held %d, fresh %d, %d only held, "
+                   "%d only fresh", action, c.gen, len(c.ids), len(fresh), len(c.ids - fresh),
+                   len(fresh - c.ids))
+    with _shadow_lock:
+        _shadow_counts["checked"] += 1
+        _shadow_counts["mismatched"] += 1
+    with _cones_lock:
+        held = _cones.get(conn)
+        if held is not None and held.get(key) is c:
+            del held[key]
 
 
 # ---------------------------------------------------------------------------

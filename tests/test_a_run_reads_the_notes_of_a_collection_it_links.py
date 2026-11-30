@@ -10,7 +10,7 @@ import json
 
 from mantle.routers import artifacts_router as artifacts
 from mantle.services import dependencies as D
-from mantle.services.acting_principal import acting_from_auth, set_acting_principal
+from mantle.services.acting_principal import acting_from_auth, reset_acting_principal, set_acting_principal
 
 from . import test_a_card_shared_alone_opens_for_its_reader as _card
 from .test_a_card_shared_alone_opens_for_its_reader import _create, _req
@@ -51,4 +51,4 @@ async def test_a_run_lists_the_collection_and_reads_its_note(db, monkeypatch):
         body = read if isinstance(read, dict) else json.loads(read.body)
         assert "42" in (body.get("content") or ""), body
     finally:
-        set_acting_principal(None) if token is None else None
+        reset_acting_principal(token)

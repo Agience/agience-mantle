@@ -95,6 +95,7 @@ from mantle.routers.system_router import router as system_router  # noqa: E402
 from mantle.routers.type_definitions_router import router as type_definitions_router  # noqa: E402
 from mantle.routers.mcp_router import mcp_router  # noqa: E402
 from mantle.routers.credentials_router import router as credentials_router  # noqa: E402
+from mantle.routers.home_enrol_router import router as home_enrol_router  # noqa: E402
 from mantle.routers.oci_router import router as oci_router  # noqa: E402
 from mantle.routers.git_router import router as git_router  # noqa: E402
 # beacon_router, internal_personas_router, and stream_router are not mounted here — they are not
@@ -169,15 +170,32 @@ def _installed_version() -> str:
         return ""
 
 
+def _build_stamp() -> dict:
+    """The commit and build time the release wrote into the wheel (setup.py), or {} for a build
+    that carries none."""
+    try:
+        stamp = json.loads(Path(__file__).with_name("_build_info.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return stamp if isinstance(stamp, dict) else {}
+
+
 def _load_build_info():
+    stamp = _build_stamp()
+    info = None
     for candidate in [BUILD_INFO_PATH, str(Path(__file__).resolve().parent.parent / "build_info.json")]:
         try:
             info = json.loads(Path(candidate).read_text(encoding="utf-8"))
         except Exception:
             continue
         info["components"] = _parse_components(info.get("components") or "")
-        return info
-    return {"version": _installed_version(), "build_time": "", "components": {}}
+        break
+    if info is None:
+        info = {"version": _installed_version(), "build_time": "", "components": {}}
+    for key in ("commit", "build_time"):
+        if not info.get(key) and stamp.get(key):
+            info[key] = str(stamp[key])
+    return info
 
 BUILD_INFO = _load_build_info()
 
@@ -480,6 +498,9 @@ async def lifespan(app: FastAPI):
     # refuses that combination at boot rather than letting the change feed lose events silently.
     from mantle.events import event_bus
     event_bus.set_event_loop(asyncio.get_event_loop())
+    # A loop that stops answering exits the process with every thread's stack (loop_watchdog).
+    from mantle.services import loop_watchdog
+    _watchdog = loop_watchdog.start(asyncio.get_event_loop())
     event_bus.set_event_log(event_bus.open_event_log(store_db))
     event_bus.set_backplane(event_backplane.backplane_from_env())
     event_backplane.require_backplane_for_workers(
@@ -568,6 +589,7 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    _watchdog.stop()
     # Cleanup on shutdown
     # May be None if the watcher failed to start (see above) — shutdown must not
     # raise AttributeError on the way out and mask the real startup failure.
@@ -848,8 +870,35 @@ from mantle.db.doc_boundary import ContentEncryptionError as _FieldSealRefused  
 from mantle.services.content_service import ContentEncryptionError as _BodySealRefused  # noqa: E402
 
 
+def _refused_reach_status(exc: Exception) -> "int | None":
+    """The status of a change to reach that was not written: Origin's own 4xx when it answered and
+    refused (403 when it gave none), 409 when what the change depended on moved meanwhile (safe to
+    run again), 503 when Origin could not be asked. None for any other error."""
+    from mantle.clients.origin_key_share_client import AuthorityRefused
+    from mantle.db.reach_journal import ReachChangeRefused
+    from mantle.db.seq import ReachChangeConflict
+
+    if not isinstance(exc, ReachChangeRefused):
+        return None
+    if isinstance(exc, ReachChangeConflict):
+        return 409
+    cause = exc.__cause__
+    if isinstance(cause, AuthorityRefused):
+        status = int(getattr(cause, "status", 0) or 0)
+        return status if 400 <= status < 500 else 403
+    if cause is not None:
+        return 503
+    return 403
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_logger(request: Request, exc: Exception):
+    refused = _refused_reach_status(exc)
+    if refused is not None:
+        logger.warning("HTTP %s %s %s user=%s: %s", refused, request.method, request.url.path,
+                       getattr(request.state, "user_id", None), exc)
+        return JSONResponse(status_code=refused, content={"detail": str(exc)},
+                            headers=_cors_for(request))
     logger.exception(
         "HTTP 500 %s %s user=%s ws=%s artifact=%s error=%s",
         request.method,
@@ -1124,6 +1173,12 @@ class _WebSocketRateLimit:
 
 app.add_middleware(_WebSocketRateLimit)
 
+# The offload's thread lane for each request, from its path: /mcp runs its store calls on a bulk lane of its own,
+# so machine traffic never holds the threads a person's reads need (`services.thread_lanes`).
+from mantle.services.thread_lanes import ThreadLanes  # noqa: E402
+
+app.add_middleware(ThreadLanes)
+
 # CORS is added last, so it is the outermost of these: every answer the middlewares above give
 # (a 429, a refusal, an error a route raises) leaves through it and carries the web app's
 # Access-Control-Allow-Origin. Only an unhandled exception is answered outside it, by the
@@ -1156,6 +1211,7 @@ app.include_router(system_router)
 app.include_router(type_definitions_router)
 app.include_router(mcp_router)
 app.include_router(credentials_router)
+app.include_router(home_enrol_router)
 # `/v2` — the OCI distribution surface, read-only and by digest. The registry IS the lattice: an
 # image is a collection, a blob is content, and the address is the same number. This is what closes
 # `deploy/release.sh` stage 4's warning about itself ("the sovereign copy lands with the /v2 router;
@@ -1336,6 +1392,7 @@ def check_backend_status():
 def version():
     return {
         "version": BUILD_INFO.get("version") or "",
+        "commit": BUILD_INFO.get("commit") or "",
         "build_time": BUILD_INFO.get("build_time") or "",
         # Every repo that went into this image, not only mantle's. `/version` is the cheap read;
         # `/.well-known/agience-source` is the same facts joined to where the source can be had.

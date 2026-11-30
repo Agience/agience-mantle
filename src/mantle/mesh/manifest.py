@@ -14,6 +14,7 @@ per-artifact envelope encryption. Verification needs only the authority's public
 from __future__ import annotations
 
 import hashlib
+import hmac
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List
 
@@ -26,8 +27,21 @@ from prism.canonical import canonical_string as _jcs_string
 
 
 def item_hash(content: bytes) -> str:
-    """sha256 of an item's (encrypted) content bytes — the content address."""
+    """sha256 of an item's (encrypted) content bytes — the integrity hash every reader checks."""
     return hashlib.sha256(content).hexdigest()
+
+
+def entry_address(owner_key: bytes, content: bytes) -> str:
+    """An entry's address within a shard: HMAC-SHA256 of its content under its owner's key.
+
+    A plain content hash leaks equality: anyone holding the same file can test whether you hold
+    it. Keyed by owner, one owner's copy of a file has the same address on every shard, and two
+    owners' copies have unrelated addresses. The key stays with its owner and is never written to
+    the entry; `item_hash` remains the address only where deduplication across owners is wanted on
+    purpose."""
+    if not owner_key:
+        raise ValueError("entry_address needs the owner's key")
+    return hmac.new(owner_key, content, hashlib.sha256).hexdigest()
 
 
 def content_root(item_hashes: List[str]) -> str:
@@ -60,6 +74,7 @@ class ShardItem:
     size: int
     origin: str = ""   # authority that ORIGINATED it ("self" => the signing authority); "" unknown
     channel: str = ""  # how THIS authority obtained it — a fact about acquisition, not a rank
+    address: str = ""  # entry_address under the owner's key; "" when the shard was built unkeyed
 
 
 @dataclass
@@ -95,7 +110,8 @@ class ShardManifest:
 
 def build_manifest(region_id: str, version: int, authority: str,
                    items: Dict[str, bytes],
-                   attest: Dict[str, dict] | None = None) -> ShardManifest:
+                   attest: Dict[str, dict] | None = None,
+                   address_key: bytes | None = None) -> ShardManifest:
     """Assemble an (unsigned) manifest from a shard's ``{artifact_id: content_bytes}``.
 
     ``attest`` is ``{artifact_id: {"origin": ..., "channel": ...}}`` — what THIS authority observed
@@ -103,6 +119,9 @@ def build_manifest(region_id: str, version: int, authority: str,
     about a node that does not know where the bytes came from, and is read as such by
     `prism.attestation`. It is not published as a weight, because this node measuring a weight
     every other node would measure identically is not an observation.
+
+    ``address_key`` is the owner's key: each item then carries its `entry_address`, and the key
+    itself goes nowhere in the manifest.
     """
     attest = attest or {}
     shard_items = []
@@ -110,7 +129,8 @@ def build_manifest(region_id: str, version: int, authority: str,
         a = attest.get(aid) or {}
         shard_items.append(ShardItem(id=aid, hash=item_hash(c), size=len(c),
                                      origin=str(a.get("origin") or ""),
-                                     channel=str(a.get("channel") or "")))
+                                     channel=str(a.get("channel") or ""),
+                                     address=entry_address(address_key, c) if address_key else ""))
     return ShardManifest(
         region_id=region_id,
         version=version,

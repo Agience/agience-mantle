@@ -12,20 +12,22 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import HTTPException
 
-from mantle.config import AUTHORITY_ISSUER
+from mantle import config
 from mantle.services.dependencies import resolve_auth
 
 
 def _resolve(aud):
     import time
-    payload = {"iss": AUTHORITY_ISSUER, "sub": "user-123", "aud": aud, "iat": int(time.time())}
+    # The issuer is read when the test runs: other tests reload `mantle.config`, and the check
+    # compares against the live attribute.
+    payload = {"iss": config.AUTHORITY_ISSUER, "sub": "user-123", "aud": aud, "iat": int(time.time())}
     with patch("mantle.services.dependencies.verify_token", return_value=payload):
         return resolve_auth(token="jwt-token", store_db=MagicMock())
 
 
 def test_a_person_s_token_addressed_to_origin_is_refused():
     with pytest.raises(HTTPException) as refused:
-        _resolve(AUTHORITY_ISSUER)
+        _resolve(config.AUTHORITY_ISSUER)
     assert refused.value.status_code == 401
 
 

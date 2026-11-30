@@ -1,24 +1,10 @@
-"""An inbound grant is not applied while nothing on the sync path can verify it.
+"""An inbound grant is applied only when the origin signed it.
 
-The peering daemon has exactly one sync mechanism — its own comment reads "the one path … no
-second mechanism" — and it verifies nothing: `_apply_artifacts` filters inbound rows on `id` +
-content-type and upserts them, and `_is_replicated` returns True for grants. A grant published by
-anyone able to write to the plane becomes a grant in this lattice — write access to the directory
-would equal full lattice authority.
-
-Refusing at apply time, rather than dropping grants from `_is_replicated`: a type quietly removed
-from the replicated set is indistinguishable from a type nobody publishes, and the day signing
-lands nobody would know to put it back. Refusing here keeps the intent (grants replicate) and
-states the precondition (when they can be verified), counts every refusal, and logs.
-
-Safe to make strict: no node declares `MANTLE_RUN_MESH` or `MESH_ROLE` across either peer tier —
-the mesh runs nowhere — so this closes the hole before it opens. The same change once peering is
-live would be a behaviour change to a running system.
-
-This is not the end of trust: the verifier is deliberately not wired here. `mesh/node.py::
-sync_from` takes an `authority_pub` and raises on tamper, but it belongs to the shard/region
-subsystem and is not an alternative wiring of this daemon. Until that work lands, "verify what it
-applies" can only mean "refuse what it cannot verify".
+A grant decides what a principal may do, so `_apply_artifacts` applies an inbound grant only when
+it carries a valid signature by the mesh authority key (`mesh/authority.py`). These tests cover the
+refusal side: what counts as authority, the split, the count and the cursor guard. Grants stay in
+the replicated set; applying one has a precondition. The signed path end to end is in
+`test_a_signed_grant_crosses_the_mesh.py`.
 """
 from __future__ import annotations
 
@@ -104,10 +90,7 @@ def test_the_short_write_guard_still_measures_the_WRITTEN_rows():
 # ── the reason it is refused, not dropped ────────────────────────────────────────────────────────
 
 def test_grants_are_still_declared_replicated():
-    """The intent is preserved: grants remain in the replicated set; what changed is that
-    applying one now has a precondition. Dropping them from `_is_replicated` would erase the intent
+    """Grants remain in the replicated set; applying one has a precondition. Dropping them from `_is_replicated` would erase the intent
     along with the risk, and nothing would record that they are meant to travel."""
     assert sync._is_replicated(GRANT_CT), (
-        "grants were removed from the replicated set instead of gated at apply time — the "
-        "precondition is now invisible and nobody will know to restore replication when signing "
-        "lands")
+        "grants were removed from the replicated set instead of gated at apply time")

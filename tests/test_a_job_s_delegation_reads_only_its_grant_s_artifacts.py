@@ -75,6 +75,34 @@ async def test_it_reads_the_key_of_an_item_held_in_a_collection_its_grant_lists(
         cc._refuse_ember(run, may_create=True)
 
 
+async def test_a_child_with_a_second_parent_opens_under_a_reach_of_either_parent(tmp_path, monkeypatch):
+    """A child created in the listed workspace and later contained in another collection opens under a
+    reach of either one: the second parent adds a read edge and takes nothing from the creation edge."""
+    import json
+
+    from mantle.db import backend, lattice_api
+    from mantle.services import workspace_service as ws
+    from mantle.services.acting_principal import acting_as
+
+    from .test_a_typed_link_names_what_it_links import COLLECTION, _create
+    from .test_there_is_no_promotion_state import USER, real_node
+
+    db = real_node(tmp_path, monkeypatch)
+    monkeypatch.setattr(backend, "_HANDLE", db)
+    with acting_as(USER, principal_type="user"):
+        space = ws.create_container(db, USER, content_type="application/vnd.agience.workspace+json",
+                                    name="Acceptance space").id
+        other = ws.create_container(db, USER, content_type=COLLECTION, name="Second parent").id
+    child = await _create(db, container_id=space, context=json.dumps({"title": "Smoke note"}), content="42")
+    root = child.get("root_id") or child["id"]
+    lattice_api.add_artifact_to_collection(db, other, root)
+    for reach in ((space,), (other,)):
+        with cc.content_key_artifact(root):
+            cc._refuse_ember(_job(reach=reach))
+    with cc.content_key_artifact(root), pytest.raises(KeyCustodyDenied):
+        cc._refuse_ember(_job(reach=()))
+
+
 async def test_an_item_only_linked_or_behind_an_edge_that_drops_read_stays_shut(tmp_path, monkeypatch):
     """The reach is the creation light cone: a link into the listed collection confers nothing,
     and a creation edge whose mask does not carry read ends the walk."""

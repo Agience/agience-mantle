@@ -108,7 +108,8 @@ def test_the_filter_is_applied_before_paging_in_the_router() -> None:
     src = inspect.getsource(artifacts_router.list_visible)
     code = "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
     narrow = code.index("_ids_of_content_type")
-    page = code.index("sorted(authorized)[offset")
+    page = code.index("ordered[offset")
+    assert code.index("ordered = sorted(authorized)") < page
     assert narrow < page, (
         "the content_type narrowing happens AFTER the page is taken — that is the original defect: "
         "a caller gets whichever matches fall inside the first `limit` ids of everything it can read")
@@ -171,8 +172,11 @@ def _drive(store_db, authorized, content_type, limit=5, offset=0):
         def resolve(self, *a, **kw):
             return set(authorized)
 
+        def sorted_last(self, *a, **kw):
+            return None
+
     with patch("mantle.search.mantle.lightcone.LightConeResolver", _Resolver), \
-            patch.object(ar, "_hydrate_batch", side_effect=lambda db, ids: {i: docs[i] for i in ids}), \
+            patch.object(ar, "_hydrate_batch", side_effect=lambda db, ids, **kw: {i: docs[i] for i in ids}), \
             patch.object(ar, "_ids_of_content_type",
                          side_effect=lambda db, ct: {i: "" for i, c in authorized.items() if c == ct}):
         return asyncio.run(ar.list_visible(
@@ -233,3 +237,18 @@ def test_an_unfiltered_listing_still_pages_normally() -> None:
         "an unfiltered listing reports %r of %d — the intersection ran when it should not have"
         % (body["total"], len(cone)))
     assert body["has_more"] is True
+
+
+def test_the_typed_lookup_parses_no_doc_and_carries_created_time(lattice, monkeypatch):
+    """The typed candidate set is read from columns: a listing of a type with thousands of rows
+    must not decode every row's doc only to keep its id and time."""
+    import mantle.db.vertex as vertex
+    lattice.artifacts.put_artifact({"id": "h-1", "content_type": HOST,
+                                    "created_time": "2026-01-02T00:00:00Z"})
+    lattice.artifacts.put_artifact({"id": "h-0", "content_type": HOST, "state": "archived"})
+
+    def no_parse(*a, **k):
+        raise AssertionError("a doc was parsed")
+
+    monkeypatch.setattr(vertex.json, "loads", no_parse)
+    assert _ids_of_content_type(lattice, HOST) == {"h-1": "2026-01-02T00:00:00Z"}

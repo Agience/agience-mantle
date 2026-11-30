@@ -47,11 +47,23 @@ def _docs():
     ]
 
 
+def _walk(docs, pulled=None):
+    """A stand-in for `store.iter_collection_artifacts`: the members in order, lazily, with the
+    edge-label filter applied. *pulled* collects the id of each row the route takes."""
+    def walk(db, aid, *, relationship=None, **kw):
+        for d in docs():
+            if relationship is None or relationship(d.get("relationship")):
+                if pulled is not None:
+                    pulled.append(d["id"])
+                yield d
+    return walk
+
+
 @pytest.fixture()
 def route(monkeypatch):
     """The handler with its store and enrichment stubbed — authorization is the subject here."""
-    monkeypatch.setattr(artifacts_router.store, "list_collection_artifacts",
-                        lambda db, aid, **kw: _docs())
+    monkeypatch.setattr(artifacts_router.store, "iter_collection_artifacts", _walk(_docs))
+    monkeypatch.setattr(artifacts_router.store, "decrypt_listed", lambda d: None)
     monkeypatch.setattr(artifacts_router, "_normalize_artifact_doc", lambda d, **_: d)
     import mantle.services.collection_service as cser
     monkeypatch.setattr(cser, "attach_committed_collection_ids", lambda db, ents: None)
@@ -148,3 +160,26 @@ async def test_the_filter_runs_before_the_page_is_taken(monkeypatch, route):
     assert paged["total"] is None, "an authorized count must not be computed"
     assert len(paged["items"]) == 1, "the caller must still see exactly what it may read"
     assert paged["has_more"] is False, "one authorized member, page of one: last page"
+
+
+@pytest.mark.asyncio
+async def test_a_page_reads_and_decrypts_about_its_own_size(monkeypatch, route):
+    """The cost of a page follows the page, not the container: of 50 readable members a page of
+    two takes three rows off the walk (two for the page, one to learn `has_more`) and decrypts
+    only the two it returns."""
+    many = [{"id": "m-%02d" % n, "content_type": "text/plain", "collection_id": CONTAINER}
+            for n in range(50)]
+    pulled, opened = [], []
+    monkeypatch.setattr(artifacts_router.store, "iter_collection_artifacts",
+                        _walk(lambda: many, pulled))
+    monkeypatch.setattr(artifacts_router.store, "decrypt_listed", lambda d: opened.append(d["id"]))
+    with patch.object(artifacts_router, "check_access", lambda *a, **kw: True):
+        body = await route(
+            artifact_id=CONTAINER, request=MagicMock(), content_type=None,
+            workspace_id=None, limit=2, offset=10,
+            auth=MagicMock(), store_db=MagicMock(),
+        )
+    assert [c["id"] for c in body["items"]] == ["m-10", "m-11"]
+    assert body["has_more"] is True
+    assert pulled == ["m-%02d" % n for n in range(13)], "the walk ran past what the page needs"
+    assert opened == ["m-10", "m-11"], "only the returned rows are decrypted"

@@ -656,11 +656,12 @@ def test_a_deny_grant_reaches_nothing_through_the_context_lattice_either(db):
         assert LightConeResolver(db).resolve("alice", "read") == set()
 
     # The positive control: the same lattice, the same seed, an allow effect. It reaches its
-    # own resource and stops — the context chain below `org` adds nothing.
+    # own resource and stops — the context chain below `org` adds nothing. The grant read is
+    # patched rather than written, so the reach generation does not move: read uncached.
     allow = GrantEntity(resource_id="org", grantee_type="user", grantee_id="alice",
                         granted_by="test", effect=GrantEntity.EFFECT_ALLOW, can_read=True)
     with patch.object(db_store, "get_active_grants_for_grantee", return_value=[allow]):
-        assert LightConeResolver(db).resolve("alice", "read") == {"org"}
+        assert LightConeResolver(db).resolve_uncached("alice", "read") == {"org"}
 
 
 def test_the_resolver_threads_its_bound_into_the_context_walk(db):

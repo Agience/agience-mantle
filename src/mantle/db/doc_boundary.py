@@ -186,6 +186,9 @@ def _open(principal, blob_b64, doc: dict) -> dict:
     # grant is on their own card. 2026-10-30, on the release candidate: the seal pass could not
     # read back a single member profile as its member.
     with content_crypto.content_key_artifact(doc.get("root_id") or doc.get("id")):
+        # A narrowed delegation opens no key: asked first, as the body read asks it, so a listed
+        # row's sealed fields are refused once at debug rather than warned per key candidate.
+        content_crypto.refuse_a_narrowed_read()
         plain = content_crypto.decrypt_content(
             principal or content_key_principal(doc), base64.b64decode(blob_b64 or ""),
             collection_id=content_key_scope(doc), require_encrypted=True)
@@ -449,6 +452,14 @@ def encrypt_artifact_content(doc: dict) -> None:
             "content encryption unavailable; refusing to persist plaintext"
         ) from exc
 
+def unseal_artifact_fields(raw: dict) -> None:
+    """Restore an artifact doc's sealed fields for this reader, and leave its body as stored: what a
+    list asked for without bodies opens (`GET /artifacts/visible?bodies=false`)."""
+    from mantle.services.content_crypto import content_key_artifact
+    with content_key_artifact(raw.get("root_id") or raw.get("id")):
+        unseal_content_fields(raw)
+
+
 def decrypt_artifact_content(raw: dict, *, strict: bool = True) -> None:
     # The artifact is named to the key oracle, so a grant on it alone opens it (`KeyRequest`).
     from mantle.services.content_crypto import content_key_artifact
@@ -508,6 +519,18 @@ def _decrypt_body(raw: dict, *, strict: bool = True) -> None:
         for candidate in (raw.get(CONTENT_KEY_PRINCIPAL), scope, raw.get("created_by")):
             if candidate and candidate not in candidates:
                 candidates.append(candidate)
+        from mantle.services.content_crypto import refuse_a_narrowed_read
+        try:
+            refuse_a_narrowed_read()
+        except KeyCustodyDenied as exc:
+            # A narrowed delegation reads the artifact without its body: the refusal already
+            # logged its source at debug, so it is no failure to warn about here.
+            if strict:
+                raise ContentDecryptionError(
+                    f"artifact content is addressed at {ref} but this reader opens no key"
+                ) from exc
+            raw["content"] = ""
+            return
         try:
             from mantle.services.content_service import get_bytes_decrypted
             context = raw.get("context")
@@ -634,6 +657,11 @@ def emit_artifact_change(entity, event_name: str) -> None:
     future emit path can reach the bus with it still attached. A subscriber that needs the bytes
     reads them back through `decrypt_artifact_content`, where custody is checked.
     """
+    try:
+        from mantle.mesh import rounds
+        rounds.nudge()          # the mesh's next sync round starts now, not on its timer
+    except Exception:
+        logger.debug("mesh nudge failed (%s)", event_name, exc_info=True)
     try:
         from mantle.events import event_bus
         d = entity.to_dict() if hasattr(entity, "to_dict") else dict(entity)

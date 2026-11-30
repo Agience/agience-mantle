@@ -52,6 +52,10 @@ def _branch_kwargs():
         if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
                 and call.func.id == "offload_sync" and call.args):
             target = call.args[0]
+            # `_write_if_match(store_db, id, if_match, service, ...)` runs the service under the
+            # If-Match check; the service is its fourth argument.
+            if isinstance(target, ast.Name) and target.id == "_write_if_match" and len(call.args) > 4:
+                target = call.args[4]
             if isinstance(target, ast.Attribute) and target.attr in (
                     "update_workspace", "update_artifact"):
                 out[target.attr] = {k.arg for k in call.keywords if k.arg and k.arg not in _NOT_A_FIELD}

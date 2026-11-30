@@ -7,7 +7,7 @@ Three claims, each of which fails silently if it is only intended:
    already bodiless AND that they sit under the key redaction reads.
 2. `artifact_id` is None, which is what keeps one principal's query out of the event feed of
    everyone holding a grant on whatever it matched.
-3. The emit covers all seven tools, and covers them because there is ONE site rather than seven.
+3. The emit covers every tool, and covers them because there is ONE site rather than one per tool.
 """
 from __future__ import annotations
 
@@ -151,12 +151,12 @@ def test_recording_never_raises(captured, monkeypatch):
         store_db=None, principal_id="p1", tool="recall", query_text="q", hits=[])
 
 
-# ── 3. all seven tools, from one site ───────────────────────────────────────────────────
+# ── 3. every tool, from one site ─────────────────────────────────────────────────────
 
 def test_every_tool_is_covered_because_there_is_one_emit_site():
     """Coverage by construction, asserted as construction.
 
-    Seven per-tool emits would be seven places to forget one. The dispatch has a single success
+    Per-tool emits would be a place per tool to forget one. The dispatch has a single success
     path, so a single `_observe` on it covers every tool that will ever be added — and this test
     fails if someone adds a second success return that bypasses it."""
     body = _SRC.split("if method == \"tools/call\":", 1)[1]
@@ -174,7 +174,7 @@ def test_every_tool_is_covered_because_there_is_one_emit_site():
 
 def test_the_emit_names_every_declared_tool_by_covering_the_dispatch():
     """The funnel `_observe` sits on is the one every declared tool leaves through."""
-    assert len(mcp_router._TOOLS_BY_NAME) == 7, "tool count changed — re-check the funnel claim"
+    assert len(mcp_router._TOOLS_BY_NAME) == 9, "tool count changed — re-check the funnel claim"
     for tool in mcp_router._TOOLS_BY_NAME:
         assert f'name == "{tool}"' in _SRC or f"name == '{tool}'" in _SRC, \
             f"{tool} is declared but not dispatched in _call_tool"
@@ -192,6 +192,6 @@ def test_results_are_read_out_of_each_tools_own_shape(shape, expected):
 
 
 def test_only_recall_carries_a_question():
-    """The other six are addressed by id. An entry here that named one of them would put an
+    """The others are addressed by id. An entry here that named one of them would put an
     argument in the `query` field that was never a query."""
     assert mcp_router._QUERY_ARG == {"recall": "query_text"}

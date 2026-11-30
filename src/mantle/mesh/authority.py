@@ -1,0 +1,85 @@
+"""Signed authority rows on the mesh.
+
+A row that confers authority (a grant) decides what a principal may do, so a peer applies one
+only when the origin signed it. The origin holds the mesh authority key and signs each authority
+row as it publishes it; every peer holds the matching public key and verifies the row before it
+applies it. A row that is unsigned, signed by another key, or changed after signing is refused.
+
+The signature covers the row as it crosses the mesh: its JSON form, every field but the signature,
+in canonical order (`prism.canonical`). A revoke is the same grant row written again with its new
+state, so it is signed and verified like any grant and replaces the peer's copy in the same round.
+
+Configuration, one key pair for the mesh:
+
+* ``MANTLE_MESH_AUTHORITY_KEY`` on the origin: the path of a file holding the Ed25519 private key,
+  32 bytes as hex.
+* ``MANTLE_MESH_AUTHORITY_PUB`` on every peer: the public key, 32 bytes as hex.
+"""
+from __future__ import annotations
+
+import json
+import os
+from typing import Any, Dict, Optional
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from prism.canonical import canonical_json
+
+#: The field that carries the origin's signature on an authority row.
+SIG = "_authority_sig"
+
+#: Content types that confer authority.
+_AUTHORITY_TYPES = ("+grant+json", "grant+json", ".grant", "vnd.agience.grant")
+
+
+def confers_authority(content_type) -> bool:
+    ct = str(content_type or "").lower()
+    return any(marker in ct for marker in _AUTHORITY_TYPES)
+
+
+def signed_bytes(doc: Dict[str, Any]) -> bytes:
+    """The bytes a signature covers: the row's JSON form without its signature, canonical."""
+    body = json.loads(json.dumps({k: v for k, v in doc.items() if k != SIG}, default=str))
+    return canonical_json(body)
+
+
+def signing_key() -> Optional[Ed25519PrivateKey]:
+    """The mesh authority key, on the node that holds it; None elsewhere."""
+    path = (os.getenv("MANTLE_MESH_AUTHORITY_KEY") or "").strip()
+    if not path:
+        return None
+    with open(path, "r", encoding="utf-8") as fh:
+        return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(fh.read().strip()))
+
+
+def verify_key() -> Optional[Ed25519PublicKey]:
+    """The mesh authority public key every peer verifies against; None when none is configured."""
+    raw = (os.getenv("MANTLE_MESH_AUTHORITY_PUB") or "").strip()
+    if not raw:
+        return None
+    return Ed25519PublicKey.from_public_bytes(bytes.fromhex(raw))
+
+
+def sign_row(doc: Dict[str, Any], key: Optional[Ed25519PrivateKey]) -> Dict[str, Any]:
+    """``doc`` as published: an authority row signed with ``key``, any other row unchanged.
+
+    The row is first put in its JSON form, the form a peer receives, so the bytes signed here are
+    the bytes the peer verifies. An authority row with no key is published unsigned, and every peer
+    refuses it."""
+    if key is None or not confers_authority(doc.get("content_type")):
+        return doc
+    row = json.loads(json.dumps({k: v for k, v in doc.items() if k != SIG}, default=str))
+    row[SIG] = key.sign(canonical_json(row)).hex()
+    return row
+
+
+def verifies(doc: Dict[str, Any], pub: Optional[Ed25519PublicKey]) -> bool:
+    """Whether ``doc`` carries a valid signature by ``pub`` over its current content."""
+    sig = doc.get(SIG)
+    if pub is None or not isinstance(sig, str):
+        return False
+    try:
+        pub.verify(bytes.fromhex(sig), signed_bytes(doc))
+    except (InvalidSignature, ValueError):
+        return False
+    return True

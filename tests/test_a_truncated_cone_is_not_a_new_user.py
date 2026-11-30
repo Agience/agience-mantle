@@ -79,6 +79,9 @@ def empty_cone(monkeypatch):
         def resolve(self, *a, **kw):
             return set()
 
+        def sorted_last(self, *a, **kw):
+            return None
+
     def _provision(*a, **kw):
         calls["provision"] += 1
         return None
@@ -101,3 +104,38 @@ async def test_a_genuinely_empty_cone_still_provisions(client, empty_cone):
     assert empty_cone["provision"] == 1, (
         "a real first login (empty cone, no truncation) must still provision; got %d call(s)"
         % empty_cone["provision"])
+
+
+@pytest.mark.asyncio
+async def test_a_typed_list_over_a_truncated_cone_reads_the_cone_at_its_candidates(client,
+                                                                                  monkeypatch):
+    """A typed listing names its candidates, so a cone too large to hold is read at them
+    (`visible_of`) and the page carries an exact total, with no scan of the whole store."""
+    import mantle.routers.artifacts_router as ar
+    import mantle.search.mantle.lightcone as lc
+
+    asked = {}
+
+    class _TruncatingWithTargets:
+        def __init__(self, *a, **kw):
+            pass
+
+        def resolve(self, *a, **kw):
+            raise EdgesTruncated("cone too large to materialise")
+
+        def visible_of(self, principal_id, targets, action="read", **kw):
+            asked["targets"], asked["action"] = set(targets), action
+            return {"t-1", "t-3"} & set(targets)
+
+    def _no_scan(*a, **kw):
+        raise AssertionError("the typed path scanned the store")
+
+    monkeypatch.setattr(lc, "LightConeResolver", _TruncatingWithTargets)
+    monkeypatch.setattr(lc, "authorized_page", _no_scan)
+    monkeypatch.setattr(ar, "_ids_of_content_type",
+                        lambda db, t: {"t-1": "1", "t-2": "2", "t-3": "3"})
+    r = await client.get("/artifacts/visible",
+                         params={"content_type": "application/x-test", "action": "update"})
+    assert r.status_code == 200, r.text
+    assert asked == {"targets": {"t-1", "t-2", "t-3"}, "action": "update"}
+    assert r.json()["total"] == 2

@@ -14,13 +14,13 @@ from .anchor_routing import (
 )
 from .directory import ProviderInfo, RegionDirectory, attribution_of, pull_regions
 from .manifest import (
-    ShardItem, ShardManifest, build_manifest, content_root, item_hash, sign_manifest,
+    ShardItem, ShardManifest, build_manifest, content_root, entry_address, item_hash, sign_manifest,
     verify_manifest,
 )
 from .node import MeshNode, ShardVerifyError
 
 __all__ = [
-    "ShardManifest", "ShardItem", "build_manifest", "content_root", "item_hash",
+    "ShardManifest", "ShardItem", "build_manifest", "content_root", "entry_address", "item_hash",
     "sign_manifest", "verify_manifest", "MeshNode", "ShardVerifyError",
     "cell_region", "parse_cell_key", "route_query_regions", "route_write_region",
     "RegionDirectory", "ProviderInfo", "attribution_of", "pull_regions",

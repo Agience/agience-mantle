@@ -47,7 +47,8 @@ async def _list(db, artifact_id, user=USER, **kw):
     with acting_as(user, principal_type="user"):
         return await artifacts.list_children(artifact_id=artifact_id, request=_req(), store_db=db,
                                              auth=_auth(user), content_type=None, workspace_id=None,
-                                             state="live", limit=100, offset=0, links=kw.get("links"))
+                                             state="live", limit=100, offset=0, links=kw.get("links"),
+                                             with_links=kw.get("with_links", False))
 
 
 async def _setup(db):
@@ -89,6 +90,26 @@ async def test_a_link_grants_nothing_and_shows_only_what_the_reader_may_read(db)
     assert _ids(seen) == set(), "reading the workflow does not reach what it links"
 
 
+async def test_a_page_carries_the_links_each_member_holds_and_only_readable_ends(db):
+    """`with_links` gives each member the typed links it holds, in one read for the page. An end
+    on the page is named; an end the reader may not read is left out; members are unchanged."""
+    space, accounts, flow, note = await _setup(db)
+    await _create(db, container_id=flow["id"], source_artifact_id=note["id"], relationship="blocks")
+    await _create(db, container_id=flow["id"], source_artifact_id=accounts, relationship="input")
+    hidden = await _create(db, user=OTHER, context=json.dumps({"title": "not shared"}), content="z")
+    from mantle.db import lattice_api as la
+    with acting_as(USER, principal_type="user"):
+        la.add_artifact_to_collection(db, note["id"], hidden["id"], relationship="relates")
+    page = await _list(db, space, with_links=True)
+    links = {(i.get("root_id") or i["id"]): i["links"] for i in page["items"]}
+    assert sorted(links[flow["id"]], key=lambda d: d["relationship"]) == [
+        {"relationship": "blocks", "id": note["id"]}, {"relationship": "input", "id": accounts}]
+    assert links[note["id"]] == [], "a link to what the reader may not read is not shown"
+    plain = await _list(db, space)
+    assert all("links" not in i for i in plain["items"]), "links only when asked"
+    assert {(i.get("root_id") or i["id"]) for i in plain["items"]} == set(links)
+
+
 async def test_a_relationship_without_a_link_is_refused(db):
     space, _, _, _ = await _setup(db)
     with pytest.raises(HTTPException) as e:
@@ -108,6 +129,31 @@ async def test_removing_a_steps_links_leaves_members_and_the_linked_artifact_alo
     assert _ids(await _list(db, flow["id"])) == {(note["id"], None)}, "the member stays"
     from mantle.db import backend as store
     assert store.get_artifact(db, accounts).state == "live", "the linked artifact is not archived"
+
+
+async def test_mcp_writes_lists_and_removes_typed_links_through_the_same_handlers(db):
+    """The MCP tools reach the REST handlers: a link from one note to another, made with
+    create_artifact, is listed by list_links both ways, is not a member, and remove_links takes it
+    away."""
+    from mantle.routers import mcp_router as mcp
+    space, _, _, note = await _setup(db)
+    other = await _create(db, container_id=space, context=json.dumps({"title": "another note"}), content="y")
+
+    async def call(name, **args):
+        assert mcp._schema_violation(name, args) is None, (name, args)
+        with acting_as(USER, principal_type="user"):
+            return await mcp._call_tool(name, args, auth=_auth(), store_db=db, request=_req())
+
+    linked = await call("create_artifact", container_id=note["id"], source_artifact_id=other["id"],
+                        relationship="blocks")
+    assert (linked.get("root_id") or linked["id"]) == other["id"]
+    assert _ids(await call("list_links", artifact_id=note["id"], direction="out")) == {(other["id"], "blocks")}
+    assert _ids(await call("get_children", artifact_id=note["id"])) == set(), "a link is not a member"
+    back = await call("list_links", artifact_id=other["id"], direction="in")
+    assert [(i.get("root_id") or i["id"], i["relationship"], i["direction"]) for i in back["items"]] == [
+        (note["id"], "blocks", "in")]
+    assert (await call("remove_links", artifact_id=note["id"], relationship="blocks"))["removed"] == 1
+    assert _ids(await call("list_links", artifact_id=note["id"], direction="out")) == set()
 
 
 async def test_removing_links_needs_evict_on_the_artifact(db):

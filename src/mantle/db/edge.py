@@ -183,6 +183,7 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
     def _add_one(self, cur: sqlite3.Cursor, e: Any, stamp_rev: bool) -> int:
         src, dst, label, props = self._unpack(e)
         key = K.edge_key(src, dst, label)
+        self.leaves = _seq.recorded_leaves(cur, self.leaves)
         leaf = K.leaf_of(key.hex(), self.leaves)
 
         # One read of the prior row — used for version comparison, accounting, and the merkle XOR-out.
@@ -244,6 +245,13 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
             _journal.record(_journal.edge_entry(src, dst, origin=bool(norm_io),
                                                 propagate=props.get("propagate")),
                             f"edge:{src} {dst}")
+        if label in (_journal.CONTAINS, CONTEXT_LABEL) and (
+                old is None or bool(old["is_origin"]) != bool(norm_io)
+                or _journal.propagate_of(old["propagate"])
+                != _journal.propagate_of(props.get("propagate"))):
+            _seq.reach_moved(cur, "context" if label == CONTEXT_LABEL
+                             else "add" if old is None else "change",
+                             src, dst, mask=props.get("propagate"), origin=bool(norm_io))
 
         # ── incremental merkle: the same leaf_digest vertices use, so one tree covers both ──
         # An edge is an identity fact, so its contribution is edge_hash(edge_key, content) —
@@ -303,6 +311,7 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
                 "FROM edge WHERE edge_key = ?", (key,)).fetchone()
             if prev is None:
                 return False
+            self.leaves = _seq.recorded_leaves(cur, self.leaves)
             return _retire_edge_row(cur, key, label, prev, leaves=self.leaves)
 
     @_seq.cosigned(lambda a: a[0].db)
@@ -326,6 +335,7 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
         extent and the proper-time vacate all happen here exactly once per row.
         """
         with self.db.write() as cur:
+            self.leaves = _seq.recorded_leaves(cur, self.leaves)
             return _retire_edges_touching(cur, node_id, leaves=self.leaves)
 
     # ── the context relation ─────────────────────────────────────────────────
@@ -531,6 +541,41 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
                 )
             rows = rows[:capped]
         return [self._row(r) for r in rows]
+
+    def edges_of_many(self, node_ids: Iterable[str], *, label: Optional[str] = None,
+                      direction: str = "out", limit: int = EDGES_OF_LIMIT,
+                      chunk: int = 500) -> Dict[str, List[Dict[str, Any]]]:
+        """`edges_of` for many nodes at once: one indexed `IN (...)` query per *chunk* ids
+        instead of one query per node. A breadth-first walk reads a whole frontier this way.
+
+        The answer per node is the one `edges_of` gives: every edge, ordered by `edge_key`, and
+        :class:`EdgesTruncated` for a node with more than *limit* edges. A node with no edges is
+        in the result with an empty list."""
+        key = "src" if direction == "out" else "dst"
+        ids = list(dict.fromkeys(n for n in node_ids if n))
+        out: Dict[str, List[Dict[str, Any]]] = {n: [] for n in ids}
+        capped = max(0, int(limit))
+        step = max(1, int(chunk))
+        for i in range(0, len(ids), step):
+            part = ids[i:i + step]
+            params: List[Any] = list(part)
+            clause = ""
+            if label:
+                clause = " AND label = ?"
+                params.append(label)
+            rows = self.db.read().execute(
+                "SELECT src, dst, label, force, propagate, is_origin, order_key, "
+                "_origin, _seq, props FROM edge WHERE %s IN (%s)%s ORDER BY %s, edge_key"
+                % (key, ",".join("?" * len(part)), clause, key), params).fetchall()
+            for r in rows:
+                bucket = out[r[key]]
+                if len(bucket) >= capped:
+                    raise EdgesTruncated(
+                        "%s has more than %d %sedge(s) %sbound; refusing to return a clipped list "
+                        "that a caller cannot tell from a complete one"
+                        % (r[key], capped, ("%s " % label) if label else "", direction))
+                bucket.append(self._row(r))
+        return out
 
     def dst_ids_by_label(self, label: str, *, limit: int = 1_000_000) -> List[str]:
         """Every id with an incoming edge of `label` — one query, not N."""
@@ -783,6 +828,9 @@ def _retire_edge_row(cur: Any, key: bytes, label: str, prev: Any, *, leaves: int
     cur.execute("DELETE FROM edge WHERE edge_key = ?", (key,))
     if cur.rowcount < 1:
         return False
+    if label in (_journal.CONTAINS, CONTEXT_LABEL):
+        _seq.reach_moved(cur, "context" if label == CONTEXT_LABEL else "remove",
+                         prev["src"], prev["dst"])
     if label == _journal.CONTAINS:
         _journal.record(_journal.unedge_entry(prev["src"], prev["dst"]),
                         f"edge:{prev['src']} {prev['dst']}")

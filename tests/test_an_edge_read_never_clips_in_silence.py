@@ -168,6 +168,9 @@ def test_the_light_cone_refuses_rather_than_under_reaching(tmp_path):
         def edges_of(self, *a, **kw):
             raise EdgesTruncated("forced")
 
+        def edges_of_many(self, *a, **kw):
+            raise EdgesTruncated("forced")
+
     db.graph = _Truncating()
     with pytest.raises(EdgesTruncated):
         lattice_api.list_origin_descendants(db, ["col-1"], "read")

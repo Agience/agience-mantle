@@ -273,7 +273,7 @@ def test_a_first_share_is_stored_only_on_a_credential(env):
 
 
 def test_a_cached_key_is_used_for_each_requester_only_on_their_own_verdict(env):
-    """Architecture §51: the verdict memo (30 s) bounds post-revocation validity. A key one
+    """Architecture §51: the verdict memo (five minutes) bounds post-revocation validity. A key one
     requester opened is not served warm to another until Origin has decided for that one, and
     a refusal for them stands while the key stays cached for the first."""
     from mantle.search.mantle import oracle as o

@@ -62,6 +62,9 @@ _OP_EXCLUDE = {                # operational state is per-box, never replicated 
     "application/vnd.agience.custody-scrub-due+json",
     # This box's record that a person's content is re-keyed (`services/owner_rekey.py`).
     "application/vnd.agience.owner-rekeyed+json",
+    # This box's record of an owner's enrolled home node and the recipient its lane is sealed to
+    # (`mesh/home_lane.py`). The lane itself is the only way an owner's private rows leave.
+    "application/vnd.agience.home-node+json",
 }
 
 #: The id prefixes of every key row (`oracle.LatticeMasterKeyStore._id`) and every per-box custody
@@ -341,12 +344,9 @@ def _own_bucket(plane) -> bool:
 
 
 def _node_id() -> str:
-    try:
-        from prism.envelope import node_id as nid
-        return nid()
-    except Exception:
-        import os
-        return os.getenv("EMBER_NODE_ID") or "node"
+    """This node's explicit mesh id (`identity.node_id`); never derived from the host name."""
+    from .identity import node_id
+    return node_id()
 
 
 
@@ -354,10 +354,8 @@ def _node_id() -> str:
 def _ignored_nodes() -> set:
     """Publisher ids to skip entirely (`EMBER_MESH_IGNORE`, comma-separated).
 
-    A process started without `EMBER_NODE_ID` publishes under its hostname, so the mesh can
-    accumulate phantom publishers that are really an existing node wearing a different name. Their
-    segments are byte-duplicates of the real node's, so every peer burns cycles re-applying data it
-    already has.
+    A phantom publisher is an existing node's stream under a different name. Its segments are
+    byte-duplicates of the real node's, so every peer burns cycles re-applying data it already has.
 
     Skipping is preferred over deleting the S3 segments: deletion is irreversible, and these streams
     may be the only copy of anything they contain that was written while the node was
@@ -430,6 +428,13 @@ def _proj(a: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in a.items() if not str(k).startswith("@")}
 
 
+def _published(a: Dict[str, Any], key) -> Dict[str, Any]:
+    """A row as it is published: projected, and signed when it confers authority and this node
+    holds the mesh authority key (`mesh/authority.py`)."""
+    from mantle.mesh.authority import sign_row
+    return sign_row(_proj(a), key)
+
+
 
 
 class MeshListingError(RuntimeError):
@@ -473,56 +478,50 @@ def _new_docs(store, batch: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any
     return new
 
 
-#: Content types that confer authority. An inbound row of one of these decides what a principal may
-#: do, so applying it unverified means write access to the mesh plane is lattice authority.
-_AUTHORITY_TYPES = ("+grant+json", "grant+json", ".grant", "vnd.agience.grant")
-
-
 def _confers_authority(content_type) -> bool:
-    ct = str(content_type or "").lower()
-    return any(marker in ct for marker in _AUTHORITY_TYPES)
+    """Whether a row of this type decides what a principal may do (`mesh/authority.py`)."""
+    from mantle.mesh.authority import confers_authority
+    return confers_authority(content_type)
 
 
 def _withhold_unverified_authority(batch, *, stats=None):
-    """Refuse inbound rows that confer authority while nothing verifies them. `(kept, refused)`.
+    """Split off the inbound authority rows the origin did not sign. `(kept, refused)`.
 
-    The peering daemon has exactly one sync mechanism — its own comment says "the one path …
-    no second mechanism" — and it verifies nothing: `_apply_artifacts` filters on `id` +
-    content-type and upserts, and `_is_replicated` returns True for grants. An inbound grant from
-    anyone who could write to the plane becomes a grant in this lattice, with no signature, no
-    principal and no authority checked — write access to the plane would equal full lattice
-    authority.
+    A grant decides what a principal may do, so a peer applies one only when it carries a valid
+    signature by the mesh authority key (`mesh/authority.py`): an applied grant is the origin's
+    grant, never one written by whoever could write to the plane. A grant that is unsigned, signed
+    by another key or changed after signing is refused, and so is every grant on a node with no
+    authority public key configured. Every other row passes.
 
-    This fails closed, and visibly, rather than quietly dropping grants out of `_is_replicated`. A
-    type silently removed from the replicated set is indistinguishable from one nobody publishes,
-    and the day signing lands nobody would know to put it back. Refusing at apply time keeps the
-    intent ("grants replicate") and states the precondition ("when they can be verified"), counts
-    every refusal into `stats`, and logs the first one per batch.
-
-    No node declares `MANTLE_RUN_MESH` or `MESH_ROLE` across either peer tier — the mesh runs
-    nowhere today — so this closes the hole before it opens rather than changing the behaviour of a
-    running system.
-
-    The verifier is not wired here: `mesh/node.py::sync_from` takes an `authority_pub` and raises on
-    tamper, but it belongs to the shard/region subsystem (`anchor_routing`, `directory`, `service`)
-    and is not an alternative wiring of this daemon — signing this path is work, not a config
-    choice. Until that work lands, "verify what it applies" can only mean "refuse what it cannot
-    verify".
-    """
+    Each refusal is counted into `stats["refused_unverified_authority"]` and each applied grant
+    into `stats["verified_authority"]`; the first refusal in a batch is logged."""
     if not batch:
         return batch, 0
-    kept, refused = [], []
+    from mantle.mesh import authority
+    pub = None
+    kept, refused, verified = [], [], 0
     for d in batch:
-        (refused if _confers_authority(d.get("content_type")) else kept).append(d)
+        if not _confers_authority(d.get("content_type")):
+            kept.append(d)
+            continue
+        if pub is None:
+            pub = authority.verify_key()
+        if authority.verifies(d, pub):
+            kept.append(d)
+            verified += 1
+        else:
+            refused.append(d)
+    if stats is not None and verified:
+        stats["verified_authority"] = stats.get("verified_authority", 0) + verified
     if refused:
         if stats is not None:
             stats["refused_unverified_authority"] = (
                 stats.get("refused_unverified_authority", 0) + len(refused))
         log.warning(
-            "mesh apply refused %d inbound authority row(s) — nothing on this path verifies a "
-            "grant's signature or issuing principal, so applying one would make write access to "
-            "the plane equal lattice authority (ruling 1, TRUST). First: id=%r type=%r",
-            len(refused), refused[0].get("id"), refused[0].get("content_type"))
+            "mesh apply refused %d inbound authority row(s) without a valid origin signature "
+            "(%s). First: id=%r type=%r", len(refused),
+            "no authority key configured" if pub is None else "unsigned or not the origin's",
+            refused[0].get("id"), refused[0].get("content_type"))
     return kept, len(refused)
 
 
@@ -1167,6 +1166,8 @@ def publish_merkle_incremental(store, *, leaves: int = 0,
     if not priv_exhaustive:
         return {"published": 0, "reason": "grant-gated-enumeration-unresolved",
                 "note": "refusing to build leaf objects that could leak withheld rows"}
+    from mantle.mesh.authority import signing_key
+    akey = signing_key()
     uploaded, truncated, incomplete = 0, False, False
     for li in changed:
         docs, v_exh = v.list_by_leaf(li)
@@ -1176,7 +1177,7 @@ def publish_merkle_incremental(store, *, leaves: int = 0,
             # that would advertise a root over rows we did not include. Hold this leaf for next round.
             incomplete = True
             continue
-        lines = [json.dumps(_proj(d), separators=(",", ":"))
+        lines = [json.dumps(_published(d, akey), separators=(",", ":"))
                  for d in docs if d and _is_replicated(d.get("content_type"))
                  and d.get("id") not in priv_set]
         # An edge publishes only if BOTH its endpoints do — see `_withheld_endpoints`. Without
@@ -1426,7 +1427,9 @@ def reconcile_via_s3(store, *, max_leaves: int = 256,
     half = (max_seconds / 2.0) if max_seconds else 0.0
     pub = publish_merkle_incremental(store, max_seconds=half)
     rec = reconcile_merkle(store, max_leaves=max_leaves, max_seconds=half)
-    return {"published_leaves": pub.get("uploaded", 0), "publish_reason": pub.get("reason"),
+    from mantle.mesh import home_lane
+    lane = home_lane.round_(store)
+    return {"home_lane": lane, "published_leaves": pub.get("uploaded", 0), "publish_reason": pub.get("reason"),
             "root": pub.get("root") or rec.get("root"),
             "applied": rec.get("applied", 0), "peers": rec.get("peers", {}),
             "leaves_fetched": rec.get("leaves_fetched", 0),

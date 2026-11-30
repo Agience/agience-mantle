@@ -31,6 +31,7 @@ Two consequences that catch people out, both load-bearing:
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -41,6 +42,8 @@ from . import reach_journal as _journal
 from . import schema as _schema
 
 _BUSY_TIMEOUT_MS = 30_000
+#: SQLite steps between a connection's progress-handler calls (`thread_lanes.sql_checkpoint`).
+_PROGRESS_STEPS = 2_000
 _BEGIN_RETRIES = 60
 _BEGIN_BACKOFF_S = 0.05
 
@@ -202,6 +205,9 @@ class LatticeConn:
             c.row_factory = sqlite3.Row
             _schema.apply_pragmas(c)
             c.execute("PRAGMA busy_timeout=%d" % _BUSY_TIMEOUT_MS)
+            # A bulk call's long statements give way to interactive calls (`services.thread_lanes`).
+            from mantle.services import thread_lanes
+            c.set_progress_handler(lambda: thread_lanes.sql_checkpoint(c), _PROGRESS_STEPS)
             self._local.c = c
             self._local.depth = 0
         return c
@@ -704,6 +710,26 @@ def bump(cur: sqlite3.Cursor, name: str, delta: int) -> None:
         "ON CONFLICT(name) DO UPDATE SET n = n + excluded.n", (name, int(delta)))
 
 
+#: Steps of the reach generation kept in `reach_change`. A cone held further back walks again.
+REACH_LOG_KEEP = 4096
+
+
+def reach_moved(cur: sqlite3.Cursor, kind: str, src: Optional[str] = None,
+                dst: Optional[str] = None, *, mask: Any = None, origin: bool = False) -> None:
+    """Move the reach generation one step and log what moved it, in the caller's write
+    transaction (`schema.reach_change` names the kinds). Rows older than `REACH_LOG_KEEP`
+    steps are dropped as the log passes each multiple of 256."""
+    bump(cur, _schema.c_reach_gen(), 1)
+    gen = int(cur.execute("SELECT n FROM counter WHERE name = ?",
+                          (_schema.c_reach_gen(),)).fetchone()[0])
+    cur.execute("INSERT OR REPLACE INTO reach_change(gen, kind, src, dst, mask, origin) "
+                "VALUES(?,?,?,?,?,?)",
+                (gen, kind, src, dst, mask if mask is None or isinstance(mask, str) else json.dumps(mask),
+                 1 if origin else 0))
+    if gen % 256 == 0:
+        cur.execute("DELETE FROM reach_change WHERE gen <= ?", (gen - REACH_LOG_KEEP,))
+
+
 def vacate(cur: sqlite3.Cursor, origin: Any, *, rows_delta: int = -1) -> None:
     """Record that one seq belonging to `origin` has been vacated.
 
@@ -804,6 +830,16 @@ def counter_of(db: LatticeConn, name: str) -> int:
 
 
 # ── incremental merkle leaves ────────────────────────────────────────────────
+
+def recorded_leaves(cur: sqlite3.Cursor, current: int) -> int:
+    """The store's operating leaf count, read from `meta merkle.leaves` in the caller's transaction,
+    or `current` when none is recorded. Every process sharing a file stamps `_leaf` and XORs
+    `leaf_digest` at this one modulus: a reshard in one process (the mesh daemon) is seen by the
+    next write in another (the API), which would otherwise go on writing at the count it opened with
+    and land its rows in leaves the tree no longer reads."""
+    row = cur.execute("SELECT v FROM meta WHERE k = 'merkle.leaves'").fetchone()
+    return int(row[0]) if row and row[0] is not None else int(current)
+
 
 def xor_leaf(cur: sqlite3.Cursor, leaf: int, value: int) -> None:
     """XOR `value` into leaf `leaf`. XOR is its own inverse, so a row UPDATE is

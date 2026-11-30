@@ -177,7 +177,12 @@ def main() -> None:
                     help="this node's public base URL; adds self to the served directory")
     args = ap.parse_args()
 
-    node = MeshNode(args.node_id or f"node-{args.port}")
+    from .identity import MeshIdentityError, node_id
+    try:
+        nid = (args.node_id or "").strip() or node_id()
+    except MeshIdentityError as e:
+        raise SystemExit("refusing to start: %s (or pass --node-id)" % e)
+    node = MeshNode(nid)
 
     if args.seed:
         pub = _seed_demo(node)

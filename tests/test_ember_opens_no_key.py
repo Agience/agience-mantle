@@ -37,9 +37,9 @@ def test_an_ember_delegation_asks_for_no_key(db, monkeypatch):
     monkeypatch.setattr(real, "get_or_create_master_key",
                         lambda *a, **k: asked.append("mk") or b"k" * 32)
     with acting_as(USER, principal_type="user", actor=EMBER_ACTOR, narrowed=EMBER_ACTOR, source="request"):
-        with pytest.raises(KeyCustodyDenied, match="Ember"):
+        with pytest.raises(KeyCustodyDenied, match="narrowed delegation opens no key.*audience ember"):
             content_crypto._default_collection_key(USER, "c-1")
-        with pytest.raises(KeyCustodyDenied, match="Ember"):
+        with pytest.raises(KeyCustodyDenied, match="narrowed delegation opens no key.*audience ember"):
             content_crypto._default_master_key(USER, "c-1")
     assert asked == []
     with acting_as(USER, principal_type="user", source="request"):
@@ -70,3 +70,15 @@ def test_a_memory_ember_writes_is_a_drop_and_opens_nothing(db, monkeypatch):
     raw = db.artifacts.get_artifact(made.id)
     assert raw.get("content_dropped") is True
     assert "ships Friday" not in json.dumps(raw)
+
+
+def test_a_refusal_names_the_narrowed_source(db):
+    with acting_as(USER, principal_type="user", actor="https://page.invalid",
+                   narrowed="https://page.invalid", scope="openid", source="request"):
+        with content_crypto.content_key_artifact("a-1"):
+            with pytest.raises(KeyCustodyDenied) as got:
+                content_crypto._default_collection_key(USER, "c-1")
+    said = str(got.value)
+    for part in ("audience https://page.invalid", "actor https://page.invalid", "scope 'openid'",
+                 "no job reach", "artifact a-1"):
+        assert part in said

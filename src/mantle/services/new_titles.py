@@ -3,7 +3,8 @@
 A new empty artifact with no title is named after its type and numbered against the titles beside
 it ("Untitled Markdown", "Untitled Markdown 2", ...), and a new workspace against the person's
 other workspaces, so a list of new ones can be told apart. A save that blanks the title keeps a
-name: the first line of the content, else the title it had. A client shows the title it reads.
+name: the first line of the content, else the title it had, marked to take the first line the
+content brings later. A client shows the title it reads.
 """
 from __future__ import annotations
 
@@ -84,25 +85,58 @@ def with_title(context_str: Optional[str], title: str) -> str:
     return json.dumps(ctx)
 
 
-def title_from_content(content: Any, previous: str) -> str:
-    """The first line of the content, headings unmarked, else `previous`, else "Untitled"."""
+#: Marks a title kept only because the save that blanked it had no content line: the next save
+#: that brings a line and leaves that title as it is takes the line.
+TITLE_FOLLOWS_CONTENT = "title_follows_content"
+
+
+def first_line(content: Any) -> str:
+    """The first non-blank line of the content, headings unmarked and cut, else ""."""
     text = content if isinstance(content, str) else ""
     for line in text.splitlines():
         line = re.sub(r"^#+\s*", "", line).strip()
         if line:
             return line[:TITLE_FROM_CONTENT_MAX]
-    return previous.strip() or "Untitled"
+    return ""
+
+
+def title_from_content(content: Any, previous: str) -> str:
+    """The first line of the content, headings unmarked, else `previous`, else "Untitled"."""
+    return first_line(content) or previous.strip() or "Untitled"
 
 
 def title_on_save(context_str: Optional[str], content: Optional[str], stored: Dict[str, Any]) -> Optional[str]:
-    """`context_str` with a blank `title` replaced by one derived from the content (the one sent,
-    else the stored one) or the title it had. Any other context is returned as it came."""
+    """The context a save stores, its title settled.
+
+    A blank title takes the content's first line (the content sent, else the stored one). With no
+    line to take, it keeps the title it had and is marked to follow the content: a later save that
+    brings a line and leaves that title as it is takes the line, so the order the title and the
+    content land in does not matter. A save that names another title clears the mark. Any other
+    context is returned as it came.
+    """
+    stored_ctx = context_dict(stored.get("context")) or {}
+    waiting = bool(stored_ctx.get(TITLE_FOLLOWS_CONTENT))
     ctx = context_dict(context_str)
-    if not ctx or "title" not in ctx or str(ctx.get("title") or "").strip():
+    if context_str is None:
+        if not (waiting and first_line(content)):
+            return context_str
+        ctx = stored_ctx
+    if not ctx or "title" not in ctx:
         return context_str
-    body = content if content is not None else stored.get("content")
-    ctx = dict(ctx)
-    ctx["title"] = title_from_content(body, shown_title(stored))
+    title = str(ctx.get("title") or "").strip()
+    previous = shown_title(stored)
+    marked = waiting or bool(ctx.get(TITLE_FOLLOWS_CONTENT))
+    if title and not marked:
+        return context_str
+    ctx = {k: v for k, v in ctx.items() if k != TITLE_FOLLOWS_CONTENT}
+    if title and title != previous:
+        return json.dumps(ctx)
+    line = first_line(content if content is not None else stored.get("content"))
+    if line:
+        ctx["title"] = line
+    else:
+        ctx["title"] = title or previous or "Untitled"
+        ctx[TITLE_FOLLOWS_CONTENT] = True
     return json.dumps(ctx)
 
 

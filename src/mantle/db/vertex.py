@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from . import constants as K
 from . import reach_journal as _journal
@@ -270,7 +270,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         self._attribute_time(d, origin)     # a clock reading is a claim; name the claimant
 
         prev = cur.execute(
-            "SELECT ct, _seq, _origin, doc FROM vertex WHERE id = ?", (aid,)).fetchone()
+            "SELECT ct, _seq, _origin, _leaf, doc FROM vertex WHERE id = ?", (aid,)).fetchone()
 
         # `created_time` is first-write-wins: an existing row's value and its claimant carry
         # forward unchanged. That is what makes the §2.3 exemption hold — the field is admissible
@@ -301,6 +301,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                 and (prior_doc or {}).get("target_digest")):
             d["target_digest"] = prior_doc["target_digest"]
 
+        self.leaves = _seq.recorded_leaves(cur, self.leaves)
         leaf = K.leaf_of(aid, self.leaves)
         cols = self._columns(d)
         cur.execute(
@@ -317,8 +318,9 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
              json.dumps(d)))
 
         # ── incremental merkle: XOR out the old identity, XOR in the new ──
-        if prev is not None:
-            _seq.xor_leaf(cur, leaf, K.row_hash(aid, prev["_seq"]))
+        if prev is not None:     # out of the leaf it went into, which a reshard re-stamps with the row
+            old_leaf = int(prev["_leaf"]) if prev["_leaf"] is not None else leaf
+            _seq.xor_leaf(cur, old_leaf, K.row_hash(aid, prev["_seq"]))
         _seq.xor_leaf(cur, leaf, K.row_hash(aid, seq_val))
 
         # ── allocation accounting ──
@@ -338,6 +340,9 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         # doc it points at can never be observed disagreeing, and an update that changes `ct`
         # re-posts under the new type rather than leaving a stale discriminator behind.
         self._index_lists(cur, aid, d, cols["ct"], had_prev=prev is not None)
+        if d.get("content_type") == _journal.GRANT_CT:
+            _seq.reach_moved(cur, "grant", str(d.get("grantee_id") or ""),
+                             str((old_doc or {}).get("grantee_id") or ""))
         if is_grant:
             entry = _journal.grant_entry(d)
             if prior_doc is None or _journal.grant_entry(prior_doc) != entry:
@@ -827,6 +832,35 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                 by_root.setdefault(r["root_id"], []).append(json.loads(r["doc"]))
         return {rid: by_root[rid] for rid in roots if rid in by_root}
 
+    def newest_of_many(self, root_ids: Iterable[str],
+                       pick: Callable[[Iterator[Dict[str, Any]]], Optional[Dict[str, Any]]]
+                       ) -> Dict[str, Dict[str, Any]]:
+        """`{root_id: pick(docs)}`, where `docs` walks the root's lineage newest first in proper
+        time and parses each version only when `pick` reaches it.
+
+        The same read as `versions_of_many`, for a caller that wants one version per root: a pick
+        that stops at the newest version parses one doc per root, however long the lineage. A
+        root with no versions, or whose pick is None, is absent."""
+        roots = list(dict.fromkeys(str(r) for r in (root_ids or ()) if r))
+        out: Dict[str, Dict[str, Any]] = {}
+        if not roots:
+            return out
+        con = self.db.read()
+        for i in range(0, len(roots), IN_CHUNK):
+            chunk = roots[i:i + IN_CHUNK]
+            rows = con.execute(
+                "SELECT root_id, doc FROM vertex WHERE root_id IN (%s) "
+                "ORDER BY root_id, _origin DESC, _seq DESC"
+                % ",".join(["?"] * len(chunk)), chunk).fetchall()
+            by_root: Dict[str, List[str]] = {}
+            for r in rows:
+                by_root.setdefault(r["root_id"], []).append(r["doc"])
+            for rid, docs in by_root.items():
+                d = pick(json.loads(s) for s in docs)
+                if d is not None:
+                    out[rid] = d
+        return out
+
     def version_of(self, artifact_id: str) -> Optional[Tuple[Optional[str], Optional[int]]]:
         """`(_origin, _seq)` for one vertex, without hydrating the doc. `None` if
         absent. Feed both values to `constants.compare_version`.
@@ -857,6 +891,17 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         `exhaustive=False` means unverifiable, never approximate — see `edge.edge_mark`. Seeks
         `ix_e_src`/`ix_e_dst`; never a scan and never a `count(*)`."""
         return _edge.edge_mark(self.db, artifact_id, direction=direction, cap=cap)
+
+    def typed_heads(self, content_type: str) -> Dict[str, str]:
+        """Every live (not archived) id of one content type, mapped to its `created_time`.
+
+        Seeks `ix_v_ct` and reads two values per row; no doc is parsed. This is the candidate set
+        a typed listing intersects with the caller's reach, so its cost is per row of that type."""
+        rows = self.db.read().execute(
+            "SELECT id, COALESCE(created_time, json_extract(doc, '$.created_time')) AS t "
+            "FROM vertex WHERE ct = ? AND json_extract(doc, '$.state') IS NOT 'archived'",
+            (content_type,)).fetchall()
+        return {r["id"]: str(r["t"] or "") for r in rows if r["id"]}
 
     def list_artifacts(self, *, state: Optional[str] = None,
                        content_type: Optional[str] = None,
@@ -1015,6 +1060,8 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                         k = c.rowcount if c.rowcount is not None and c.rowcount >= 0 else 0
                         _seq.bump(cur, "state:" + old, -k)
                         _seq.bump(cur, "state:" + new, k)
+                        if k:
+                            _seq.reach_moved(cur, "relabel")
                         n += k
                         continue
                     rows = cur.execute(
@@ -1030,6 +1077,8 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                                                                 r["ct"]).items():
                             _seq.bump(cur, name, delta)
                         n += 1
+                    if rows:
+                        _seq.reach_moved(cur, "relabel")
             done += n
             batches += 1
             cursor = ids[-1]
@@ -1045,6 +1094,8 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                 return
             old = json.loads(r["doc"])
             cur.execute("DELETE FROM vertex WHERE id = ?", (artifact_id,))
+            if old.get("content_type") == _journal.GRANT_CT:
+                _seq.reach_moved(cur, "grant", str(old.get("grantee_id") or ""))
             if accounted and old.get("content_type") == _journal.GRANT_CT:
                 _journal.record(_journal.grant_entry(old, state="deleted"), f"grant:{artifact_id}")
             if accounted:
@@ -1065,6 +1116,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                 # consumes them through `graph.add_edges`, not as a property of the vertex. Taking
                 # them here would delete objects the eviction sweep never selected, and a later
                 # reach restores the vertex without them. See `evict_artifact`.
+                self.leaves = _seq.recorded_leaves(cur, self.leaves)
                 _edge.retire_edges_touching(self.db, artifact_id, leaves=self.leaves)
             _seq.xor_leaf(cur, int(r["_leaf"]), K.row_hash(artifact_id, r["_seq"]))
             _seq.bump(cur, _schema.c_vertex_total(), -1)
@@ -1361,6 +1413,25 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         rows = self.db.read().execute(
             "SELECT doc FROM vertex WHERE ct = ? AND json_extract(doc, '$.%s') = ? "
             "ORDER BY id LIMIT ?" % field, (content_type, value, int(limit))).fetchall()
+        return [json.loads(r["doc"]) for r in rows]
+
+    def list_by_doc_fields(self, *, content_type: str, fields: Dict[str, Any],
+                           limit: int = 1000) -> List[Dict[str, Any]]:
+        """Docs of one content type whose JSON fields all equal the given values.
+
+        Every predicate runs in SQL, so only matching rows are parsed. The planner seeks on
+        whichever field's expression index it prefers (`ix_v_resource`, `ix_v_grantee`), and
+        the rest are checked on the row. Field names are validated as identifiers, as in
+        `list_by_doc_field`."""
+        if not fields:
+            raise ValueError("list_by_doc_fields: no fields")
+        for f in fields:
+            if not f.replace("_", "").isalnum():
+                raise ValueError("list_by_doc_fields: field %r is not a plain identifier" % (f,))
+        where = " AND ".join("json_extract(doc, '$.%s') = ?" % f for f in fields)
+        rows = self.db.read().execute(
+            "SELECT doc FROM vertex WHERE ct = ? AND %s ORDER BY id LIMIT ?" % where,
+            (content_type, *fields.values(), int(limit))).fetchall()
         return [json.loads(r["doc"]) for r in rows]
 
     # ── the keyed arm: lemma / list-field lookup ─────────────────────────────
@@ -1788,8 +1859,10 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
     def merkle_leaves(self) -> List[int]:
         """The incrementally maintained leaf digests, read straight off `leaf_digest`.
         Never a rescan — `_scan_rows` is the rebuild path and is separate."""
+        cur = self.db.read()
+        self.leaves = _seq.recorded_leaves(cur, self.leaves)
         acc = [0] * self.leaves
-        for r in self.db.read().execute("SELECT leaf, digest FROM leaf_digest"):
+        for r in cur.execute("SELECT leaf, digest FROM leaf_digest"):
             leaf = int(r["leaf"])
             if 0 <= leaf < self.leaves:
                 acc[leaf] = int.from_bytes(r["digest"], "big")
@@ -1858,9 +1931,13 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
             #               `edge:label:*` counters cover every edge row. Same argument as
             #               `listkey:`. (The extents themselves carry the `edge:label:`
             #               prefix and are judged, three lines up.)
+            #   reach:      a generation, not a count. `reach:gen` moves on every grant and
+            #               reach-edge write so a held light cone knows when to read again;
+            #               no row corresponds to it.
             drift = {}
             for name in set(stored) | set(actual):
-                if name.startswith(("task:", "conflict:", "vacated:", "listkey:", "edgelabel:")):
+                if name.startswith(("task:", "conflict:", "vacated:", "listkey:", "edgelabel:",
+                                    "reach:")):
                     continue
                 s, a = stored.get(name, 0), actual.get(name, 0)
                 if s != a:

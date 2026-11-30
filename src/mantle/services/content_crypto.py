@@ -178,13 +178,46 @@ def _refuse_ember(actor, *, may_create: bool = False) -> None:
     its origin edges, as access decides it (`dependencies.within_job_reach`), and only to decrypt.
     Origin decides the release on the same rule (`share_credentials.bind_to_job_reach`). Its
     writes still go to the drop key."""
+    source = _narrowed_refusal(actor, may_create=may_create)
+    if source:
+        from mantle.services.acting_principal import KeyCustodyDenied
+        logger.warning("a narrowed delegation was refused a content key (%s)", source)
+        raise KeyCustodyDenied("a narrowed delegation opens no key: it writes to a drop key and "
+                               "reads verdicts only (%s)" % source)
+
+
+def _narrowed_refusal(actor, *, may_create: bool = False) -> str:
+    """Why `_refuse_ember` refuses *actor* a key, named so one refused read says which narrowed
+    token it was; empty when it does not refuse."""
     reach = getattr(actor, "job_reach", ()) or ()
     if reach and not may_create and _within_reach(_KEY_ARTIFACT.get(), reach):
-        return
-    if getattr(actor, "narrowed", None):
-        from mantle.services.acting_principal import KeyCustodyDenied
-        raise KeyCustodyDenied("an Ember delegation opens no key: Ember writes to a drop key and "
-                               "reads verdicts only")
+        return ""
+    narrowed = getattr(actor, "narrowed", None)
+    if not narrowed:
+        return ""
+    return "audience %s, actor %s, scope %r, %s, artifact %s" % (
+        narrowed, getattr(actor, "actor", None) or "-", getattr(actor, "scope", None),
+        "reach of %d" % len(reach) if reach else "no job reach", _KEY_ARTIFACT.get() or "-")
+
+
+def refuse_a_narrowed_read() -> None:
+    """Refuse a body read the key providers would refuse, before its bytes are fetched.
+
+    A narrowed delegation outside its job reach opens no key (`_refuse_ember`), and the providers
+    say so only after the body was read from the content tier, once for each key candidate. On a
+    list that is a store read per candidate per row, every one refused. The rule is the providers'
+    own, asked once for the artifact named by `content_key_artifact`. With no acting principal it
+    refuses nothing here: the providers refuse that themselves.
+
+    The refusal is the rule working, not a fault: a persona listing or checking access to
+    artifacts reads each one without its body, so it is logged at debug, once, with no traceback."""
+    from mantle.services.acting_principal import KeyCustodyDenied, current_acting_principal
+    actor = current_acting_principal()
+    source = _narrowed_refusal(actor) if actor is not None else ""
+    if source:
+        logger.debug("a narrowed delegation reads no body (%s)", source)
+        raise KeyCustodyDenied("a narrowed delegation opens no key: it writes to a drop key and "
+                               "reads verdicts only (%s)" % source)
 
 
 def _default_master_key(principal_id: str, collection_id: Optional[str] = None,

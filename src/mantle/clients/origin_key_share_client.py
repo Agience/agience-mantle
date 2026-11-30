@@ -288,6 +288,24 @@ class OriginShareCustodian:
             raise AuthorityRefused(resp.status_code, _detail(resp))
         return resp.json().get("allowed") is True
 
+    def reach_verdicts(self, resource_ids: list, action: str, *, credential: str) -> dict:
+        """`reach_verdict` for many resources and one action in one question: each id to True
+        when Origin's walk lets the credential's subject do `action` on it."""
+        if not credential:
+            raise CustodianUnavailable("no acting credential to show Origin")
+        path = "/internal/authority/reach-many"
+        body = {"resource_ids": [str(r) for r in resource_ids], "action": str(action)}
+        headers = {"Authorization": "Bearer " + self._token("POST", path, {
+            "body_sha256": entry_digest(body)}), ACTING_CREDENTIAL_HEADER: credential}
+        try:
+            resp = self._client.post(f"{self._base}{path}", headers=headers, json=body)
+        except httpx.HTTPError as exc:
+            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+        if resp.status_code != 200:
+            raise AuthorityRefused(resp.status_code, _detail(resp))
+        allowed = (resp.json() or {}).get("allowed") or {}
+        return {r: allowed.get(r) is True for r in body["resource_ids"]}
+
     def use_verdict(self, credential_id: str, card_id: str, nonce: str, *,
                     credential: str) -> str:
         """Origin's signed verdict that the persona whose delegation `credential` is may use

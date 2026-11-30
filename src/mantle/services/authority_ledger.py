@@ -786,8 +786,10 @@ def start_feed(db_factory, interval_s: float = FEED_INTERVAL_S,
 # -- Origin's verdict on every action, under threshold custody (M3) --------------------------------
 
 #: An allow from Origin is reused at most this long, per requester, resource and action
-#: (architecture §51's verdict memo, as for a key release).
-VERDICT_TTL_S = 30.0
+#: (architecture §51's verdict memo, as for a key release). Five minutes (John, 2026-11-24): a
+#: revoked grant may keep working that long, for one Origin call per five minutes, not per 30 s.
+#: A refusal is never remembered.
+VERDICT_TTL_S = 300.0
 _verdicts: dict = {}
 _verdicts_lock = threading.Lock()
 
@@ -842,16 +844,7 @@ def origin_allows(resource_id: str, action: str) -> bool:
 
     if not reach_journal.required():
         return True
-    from mantle.services.acting_principal import current_acting_principal
-
-    actor = current_acting_principal()
-    who = (actor.principal_id, actor.principal_type) if actor else ("", "")
-    # A verdict is the one Origin gave this credential: a narrowed delegation (an Ember one) never
-    # rides on a verdict its subject's own token earned, nor the other way round.
-    held_cred = getattr(getattr(actor, "credential", None), "token", "") if actor else ""
-    import hashlib as _hashlib
-    cred_ref = _hashlib.sha256(held_cred.encode()).hexdigest()[:16] if held_cred else ""
-    key = (who, cred_ref, str(resource_id), str(action))
+    key = _verdict_key(resource_id, action)
     with _verdicts_lock:
         held = _verdicts.get(key)
     if held is not None and held > _time.monotonic():
@@ -874,3 +867,68 @@ def origin_allows(resource_id: str, action: str) -> bool:
         with _verdicts_lock:
             _verdicts[key] = _time.monotonic() + VERDICT_TTL_S
     return allowed
+
+
+def _verdict_key(resource_id: str, action: str) -> tuple:
+    """The memo key of Origin's verdict for the acting caller: requester, credential, resource
+    and action."""
+    import hashlib as _hashlib
+
+    from mantle.services.acting_principal import current_acting_principal
+
+    actor = current_acting_principal()
+    who = (actor.principal_id, actor.principal_type) if actor else ("", "")
+    # A verdict is the one Origin gave this credential: a narrowed delegation (an Ember one) never
+    # rides on a verdict its subject's own token earned, nor the other way round.
+    held_cred = getattr(getattr(actor, "credential", None), "token", "") if actor else ""
+    cred_ref = _hashlib.sha256(held_cred.encode()).hexdigest()[:16] if held_cred else ""
+    return (who, cred_ref, str(resource_id), str(action))
+
+
+def prefetch_allows(resource_ids, action: str) -> None:
+    """Under threshold custody, ask Origin about many resources for one action in one question
+    and remember each allow, so the `origin_allows` that follows for each of them is answered
+    from the memo. A page of members costs one round trip, not one per member.
+
+    It decides nothing: a refusal is not remembered, and an Origin that cannot answer the batch
+    (one without the route, or unreachable) leaves each resource to its own `origin_allows`."""
+    import time as _time
+
+    if not reach_journal.required():
+        return
+    now = _time.monotonic()
+    wanted: dict = {}
+    with _verdicts_lock:
+        for rid in resource_ids:
+            if not rid:
+                continue
+            key = _verdict_key(rid, action)
+            held = _verdicts.get(key)
+            if held is None or held <= now:
+                wanted[str(rid)] = key
+    if not wanted:
+        return
+    custodian = getattr(reach_journal._authority, "custodian", None)
+    ask = getattr(custodian, "reach_verdicts", None)
+    if ask is None:
+        return
+    ids = list(wanted)
+    try:
+        from mantle.search.mantle.threshold_custody import acting_credential
+        credential = acting_credential(_system_id(), custodian)
+        verdicts = {}
+        for i in range(0, len(ids), PREFETCH_MAX):
+            verdicts.update(ask(ids[i:i + PREFETCH_MAX], str(action), credential=credential))
+    except Exception as exc:  # noqa: BLE001 — no batch verdict: each asks on its own
+        logger.info("Origin answered no batch verdict for %s on %d resources (%s); each asks "
+                    "alone", action, len(ids), exc)
+        return
+    until = _time.monotonic() + VERDICT_TTL_S
+    with _verdicts_lock:
+        for rid, key in wanted.items():
+            if verdicts.get(rid) is True:
+                _verdicts[key] = until
+
+
+#: The most resources one batch question names (Origin's `MAX_REACH_MANY`).
+PREFETCH_MAX = 500

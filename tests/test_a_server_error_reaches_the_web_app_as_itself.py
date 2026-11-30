@@ -60,6 +60,46 @@ async def test_a_refusal_to_seal_is_a_503_that_says_why(allowed, exc):
     assert resp.headers.get("access-control-allow-origin") == APP
 
 
+def _refused(cause):
+    from mantle.db.reach_journal import ReachChangeRefused
+
+    try:
+        try:
+            raise cause
+        except Exception as inner:
+            raise ReachChangeRefused(f"Origin did not co-sign this edge.add change: {inner}") from inner
+    except ReachChangeRefused as exc:
+        return exc
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, expected", [(403, 403), (409, 409), (500, 403)])
+async def test_a_change_origin_refused_answers_with_origin_s_reason(allowed, status, expected):
+    """A change to reach that Origin refused is not written, and says so: Origin's 4xx and its
+    reason, never a 500."""
+    from mantle.clients.origin_key_share_client import AuthorityRefused
+
+    exc = _refused(AuthorityRefused(status, "a persona's delegation does not make this change"))
+    resp = await main.unhandled_exception_logger(_request(APP), exc)
+    assert resp.status_code == expected
+    assert "persona's delegation" in json.loads(resp.body)["detail"]
+    assert resp.headers.get("access-control-allow-origin") == APP
+
+
+@pytest.mark.asyncio
+async def test_a_change_origin_could_not_be_asked_about_is_a_503(allowed):
+    resp = await main.unhandled_exception_logger(_request(APP), _refused(ConnectionError("timeout")))
+    assert resp.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_a_change_that_lost_a_race_is_a_409(allowed):
+    from mantle.db.seq import ReachChangeConflict
+
+    resp = await main.unhandled_exception_logger(_request(APP), ReachChangeConflict("moved"))
+    assert resp.status_code == 409
+
+
 @pytest.mark.asyncio
 async def test_a_429_carries_cors_for_an_allowed_origin(allowed, monkeypatch):
     """The rate limiter sits outside the CORS middleware too (2026-11-11, staging acceptance of

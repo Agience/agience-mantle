@@ -248,6 +248,21 @@ SUPPORT_DDL: List[str] = [
          n    INTEGER NOT NULL
        )""",
 
+    # What moved the reach generation: one row per step of `c_reach_gen`, written in the same
+    # transaction (`seq.reach_moved`). `kind` is add, change or remove for a containment edge,
+    # context for a context edge, grant for a grant (`src` and `dst` are its new and prior
+    # grantee) and relabel for a state relabel. A held light cone reads the rows since its own
+    # generation and keeps or extends itself rather than walking again. The last
+    # `seq.REACH_LOG_KEEP` rows are kept.
+    """CREATE TABLE IF NOT EXISTS reach_change (
+         gen    INTEGER PRIMARY KEY,
+         kind   TEXT NOT NULL,
+         src    TEXT,
+         dst    TEXT,
+         mask   TEXT,
+         origin INTEGER
+       )""",
+
     # Incremental merkle. `digest` is 8 raw bytes, not an INTEGER, because
     # row hashes are unsigned 64-bit and SQLite INTEGER is signed — storing them
     # as integers silently wraps half the key space negative and the XOR
@@ -642,6 +657,14 @@ def c_vertex_total() -> str:
 
 def c_edge_total() -> str:
     return "edge"
+
+
+def c_reach_gen() -> str:
+    """The reach generation: moved in the writing transaction by every grant write and every
+    containment or context edge added, changed or removed, each step logged in `reach_change`
+    (`seq.reach_moved`). A light cone computed at generation N is carried forward over the
+    logged steps (`search.mantle.lightcone`)."""
+    return "reach:gen"
 
 
 def c_edge_label(label: str) -> str:

@@ -330,10 +330,11 @@ def _list_visible(bearer_grant, action="read"):
     class _Resolver:
         def __init__(self, *a, **kw): pass
         def resolve(self, *a, **kw): return set()
+        def sorted_last(self, *a, **kw): return None
 
     with patch("mantle.search.mantle.lightcone.LightConeResolver", _Resolver), \
             patch.object(ar, "_hydrate_batch",
-                         side_effect=lambda db, ids: {i: {"id": i} for i in ids}):
+                         side_effect=lambda db, ids, **kw: {i: {"id": i} for i in ids}):
         body = asyncio.run(ar.list_visible(
             content_type=None, action=action, limit=100, offset=0, auth=auth, store_db=None))
     #: `/visible` returns `{items, total, has_more}` since 2026-08-25 (P-6/P-7). Asserted here so

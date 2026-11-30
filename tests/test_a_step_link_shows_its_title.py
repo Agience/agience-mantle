@@ -76,3 +76,29 @@ async def test_lumen_s_delegation_lists_the_step_links_without_their_sealed_titl
                                              state="live", limit=100, offset=0, links="*")
     titles = {i["relationship"]: _title(i) for i in page["items"]}
     assert titles == {"step1.collection_id": "", "step2.collection_id": ""}
+
+
+async def test_a_narrowed_list_of_sealed_rows_logs_no_warning(db, caplog):
+    """Each sealed row a narrowed delegation lists is refused its key once, at debug: no warning
+    per row per key candidate (B-507)."""
+    import logging
+
+    from mantle.services.acting_principal import acting_as
+    from .test_a_typed_link_names_what_it_links import COLLECTION, USER, _req
+    from mantle.routers import artifacts_router as artifacts
+    space, accounts, flow, _ = await _setup(db)
+    for n in range(3):
+        shelf = await _create(db, container_id=space, content_type=COLLECTION,
+                              context=json.dumps({"title": "Shelf %d" % n}))
+        await _create(db, container_id=flow["id"], source_artifact_id=shelf["id"],
+                      relationship="step%d.collection_id" % n)
+    caplog.set_level(logging.WARNING)
+    with acting_as(USER, principal_type="user", actor="agience-server-lumen", narrowed="lumen",
+                   scope="persona:lumen", source="request"):
+        page = await artifacts.list_children(artifact_id=flow["id"], request=_req(), store_db=db,
+                                             auth=_lumen(USER), content_type=None, workspace_id=None,
+                                             state="live", limit=100, offset=0, links="*")
+    assert len(page["items"]) == 3
+    refused = [r for r in caplog.records
+               if r.levelno >= logging.WARNING and "narrowed delegation was refused" in r.getMessage()]
+    assert refused == []

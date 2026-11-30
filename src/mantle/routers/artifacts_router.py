@@ -43,13 +43,16 @@
 # (see routers/events_router.py), not a per-container SSE endpoint.
 
 import hashlib
+import itertools
 import json
 import logging
 #: Imported at module scope: the helpers below read the environment at call time, and a
 #: function-local import would make every call pay for it while leaving a missing name to
 #: surface as a NameError inside whatever exception handler happened to surround the call.
 import os
-from typing import Annotated, Any, Dict, List, Literal, Optional, Set, Tuple, Union
+import time
+from typing import (Annotated, Any, Dict, Iterable, Iterator, List, Literal, Optional, Set, Tuple,
+                    Union)
 
 #: `ACTIONS` is imported at MODULE scope so the `action` parameter can publish its own enum.
 #: `attenuation` imports nothing but stdlib, so there is no cycle to defer around.
@@ -66,7 +69,7 @@ from mantle.services import new_titles
 
 from mantle.db.store import Database
 from mantle.search.beacon.density import dense_excerpt, dense_windows
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, Response, status
 from pydantic import (BaseModel, ConfigDict, Field, field_validator, model_serializer,
                       model_validator)
 from pydantic.functional_serializers import SerializerFunctionWrapHandler
@@ -133,6 +136,9 @@ logger = logging.getLogger(__name__)
 #: against its 600/min, so it bounds arrival rate and not per-call cost. `recall.size` and
 #: `candidate_budget` reach the search path through the same clamp.
 _MAX_PAGE = 10_000
+
+#: People whose Ember memory collection this process has already ensured (`list_visible`).
+_EMBER_CHECKED: Set[str] = set()
 
 #: Upload sizes are bounded by the CIPHER, not by a number chosen here. `PUT /artifacts/{id}/content`
 #: already answers 413 above this: AES-GCM accepts at most 2**31 - 1 bytes per message and that
@@ -330,14 +336,13 @@ _PATCH_LEAVE = (" Omitted — or `null`, which is the same request — leaves it
 class UpdateArtifactRequest(CountsUnknownFields):
     """Fields to change on an artifact. Every field is optional; omitted means "leave alone".
 
-    There is no concurrency control on this request: no `If-Match`, no version and no `updated_at`
-    precondition. Two callers updating the same artifact both succeed and the later write wins, so
-    a client that read, edited and wrote back has no way to learn that someone else's change was
-    overwritten in between.
+    Concurrency is an `If-Match` header carrying the `ETag` a read or an earlier update returned.
+    The check and the write are one transaction, so of two callers holding the same tag exactly
+    one succeeds; the other gets 412 and the current `ETag`, and nothing it sent is written.
+    Without the header the later write wins.
 
-    `PATCH /artifacts/{id}/children/order` is not the same guarantee. It takes an optional
-    `order_version` and refuses a stale one with 409, but that token is over the child order rather
-    than over the artifact's fields, so it does not help here.
+    `PATCH /artifacts/{id}/children/order` has its own token, `order_version`, over the child
+    order rather than over the artifact's fields.
     """
 
     context: Optional[Union[Dict[str, Any], str]] = Field(
@@ -828,21 +833,25 @@ def _find_archived_artifact(db: Database, artifact_id: str) -> Optional[dict]:
     return doc
 
 
-def _normalize_artifact_doc(doc: Dict[str, Any], *, strict: bool = True) -> Dict[str, Any]:
+def _normalize_artifact_doc(doc: Dict[str, Any], *, strict: bool = True,
+                            decrypt: bool = True) -> Dict[str, Any]:
     """Normalize an artifact document for API responses.
 
     Sets defaults for missing fields and strips the lattice internal keys. `strict` is the
     decrypt's: a list page passes False, so a body it could not read stays dropped rather than
     being tried again strictly and failing the page (BUG-059, 2026-11-10: on staging, which holds
-    none of production's bodies, every typed `/artifacts/visible` answered 500).
+    none of production's bodies, every typed `/artifacts/visible` answered 500). `decrypt=False`
+    is for a caller that has already decided the body (`_hydrate_batch`): a dropped body has its
+    address and no content, which a second decrypt would fetch and be refused again.
     """
     normalized = dict(doc)
 
     # Defense-in-depth: decrypt inline content for any raw-doc path that reaches an
     # API response through here. Idempotent (flag-gated) — a no-op on docs already
     # decrypted by from_store_doc / _find_artifact / list_collection_artifacts.
-    from mantle.db.backend import _decrypt_artifact_content as _decrypt_doc
-    _decrypt_doc(normalized, strict=strict)
+    if decrypt:
+        from mantle.db.backend import _decrypt_artifact_content as _decrypt_doc
+        _decrypt_doc(normalized, strict=strict)
 
     artifact_id = normalized.get("id") or normalized.get("_key")
     if artifact_id and not normalized.get("root_id"):
@@ -930,69 +939,73 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _hydrate_batch(db: Database, artifact_ids: List[str]) -> Dict[str, dict]:
+def _without_body(doc: dict) -> None:
+    """The doc with its sealed fields opened for this reader and no body read: an addressed body
+    stays at its address, and an inline encrypted one is dropped with its flag kept, so a write-back
+    cannot encrypt it twice."""
+    from mantle.db.doc_boundary import unseal_artifact_fields
+    unseal_artifact_fields(doc)
+    if doc.get("content_encrypted"):
+        doc["content"] = None
+    elif doc.get("content_ref"):
+        doc["content"] = ""
+
+
+def _hydrate_batch(db: Database, artifact_ids: List[str], *, bodies: bool = True) -> Dict[str, dict]:
     """Load a page of artifacts by id — ``{id: normalized doc}``.
 
-    Two passes, not one query. Pass one takes the cheap indexed ``_key`` read for every
-    DISTINCT id; pass two resolves only what pass one missed, through the root-id lineage
-    read — the half of:func:`_find_artifact` that costs a query per miss. So a page of
-    ``n`` ids costs ``n`` seeks plus one lineage read per miss, and a duplicated id is
-    read once.
+    Two reads for the whole page: the keyed read for every distinct id
+    (``backend.get_raw_artifacts``, one chunked ``WHERE id IN (...)``), then the lineage read
+    for the ids it missed (``backend.find_newest_by_roots``). A duplicated id is read once.
 
-    That is the shape every batch in this codebase has, and it is the store's shape, not
-    a shortcut: ``collection_service.get_collection_artifacts_batch`` states it outright
-    ("one lineage read per root... there is no cross-root query that answers it in one
-    pass"), and ``lattice_api.batch_get_collection_ids_for_roots`` — the keyed batch this
-    mirrors — is likewise one edge read per key with the *derived* work collapsed across
-    the set. There is no batched-by-id read to call: the ``db.store.ArtifactStore`` seam
-    publishes ``get_artifact(id)`` and nothing plural, so a ``WHERE id IN (...)`` would
-    have to be hand-rolled here against the vertex table. That is the probe-hand-rolling
-    the store layer forbids; the fix is a plural read ON the seam
-    (``ArtifactStore.get_many(ids)`` backed by a chunked ``SELECT id, doc FROM vertex
-    WHERE id IN (...)``), and this function collapses to one call the day it exists.
+    The bodies are opened inside one ``oracle.one_read()`` scope, so the caller's grants are
+    read once for the page rather than twice per artifact (the sealed fields and the body
+    each ask the oracle for a key). Every key is still checked against those grants.
 
-    What bounds the cost meanwhile is the CALLER: ``list_visible`` pages the authorized
-    set before calling here, so ``n`` is the page size (≤1000), not the caller's whole
-    grant reach.
+    ``list_visible`` pages the authorized set before calling here, so the page size
+    (at most 1000) bounds the work, not the caller's whole reach.
 
     Ids absent from the result did not resolve (or are archived); callers skip them.
+    `bodies=False` reads no body: each doc comes back as `_without_body` leaves it.
     """
     out: Dict[str, dict] = {}
     if not artifact_ids:
         return out
 
-    from mantle.db.backend import get_raw_artifact, find_newest_by_root
+    from mantle.db.backend import get_raw_artifacts, find_newest_by_roots
     from mantle.db.backend import _decrypt_artifact_content as _decrypt_doc
+    from mantle.search.mantle.oracle import one_read
     # A page of many: a body this caller cannot open is dropped from its row, as the boundary
     # does for every list, and the page answers (BUG-051, 2026-11-10: one artifact a persona's
     # delegation could not decrypt failed `/artifacts/visible` whole, 500, for every reader).
 
-    # Ids only, exactly as `_find_artifact` reads them: the keyed read, then the lineage
-    # read for whatever it missed. Deduplicated so a repeated id costs one seek.
-    resolved: Dict[str, str] = {aid: aid for aid in dict.fromkeys(artifact_ids)}
-
+    ids = list(dict.fromkeys(artifact_ids))
+    try:
+        found = get_raw_artifacts(db, ids) or {}
+    except Exception:
+        logger.warning("_hydrate_batch: keyed read failed for %d ids", len(ids), exc_info=True)
+        found = {}
+    docs: Dict[str, dict] = {}
     misses: List[str] = []
-    for aid, key in resolved.items():
-        try:
-            doc = get_raw_artifact(db, key)
-        except Exception:
-            logger.warning("_hydrate_batch: key lookup failed for %r", key, exc_info=True)
-            doc = None
+    for aid in ids:
+        doc = found.get(aid)
         if doc and doc.get("state") != "archived":
-            _decrypt_doc(doc, strict=False)
-            out[aid] = _normalize_artifact_doc(doc, strict=False)
+            docs[aid] = doc
         else:
             misses.append(aid)
-
-    for aid in misses:
+    if misses:
         try:
-            doc = find_newest_by_root(db, resolved[aid])
+            docs.update(find_newest_by_roots(db, misses) or {})
         except Exception:
-            logger.warning("_hydrate_batch: root_id scan failed for %r", aid, exc_info=True)
-            continue
-        if doc:
-            _decrypt_doc(doc, strict=False)
-            out[aid] = _normalize_artifact_doc(doc, strict=False)
+            logger.warning("_hydrate_batch: lineage read failed for %d ids", len(misses),
+                           exc_info=True)
+
+    with one_read():
+        for aid in ids:
+            doc = docs.get(aid)
+            if doc:
+                _decrypt_doc(doc, strict=False) if bodies else _without_body(doc)
+                out[aid] = _normalize_artifact_doc(doc, strict=False, decrypt=False)
     return out
 
 
@@ -1223,13 +1236,15 @@ def _without_seal(d: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _attach_allowed_actions(store_db: Database, auth: AuthContext, docs: List[dict]) -> None:
-    """Give each document the actions the caller may take on it, one grant memo per call."""
+    """Give each document the actions the caller may take on it, one grant and read memo per call."""
     memo: Dict[str, list] = {}
+    reads: Dict[str, dict] = {}
     for doc in docs:
         aid = doc.get("id")
         if not aid:
             continue
-        doc["allowed_actions"] = allowed_actions(auth, aid, store_db, grant_memo=memo)
+        doc["allowed_actions"] = allowed_actions(auth, aid, store_db, grant_memo=memo,
+                                                 read_memo=reads)
 
 
 def _artifact_body(doc: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1437,8 +1452,12 @@ def _ids_of_content_type(store_db, content_type: str) -> Dict[str, str]:
     on every real change.
 
     Each id maps to its `created_time`, read in the same pass, which is what `order=created`
-    sorts by without hydrating anything.
+    sorts by without hydrating anything. The lattice store answers from two columns without
+    parsing a doc; a store without `typed_heads` streams its docs.
     """
+    heads = getattr(store_db.artifacts, "typed_heads", None)
+    if heads is not None:
+        return heads(content_type)
     ids: Dict[str, str] = {}
     for doc in store_db.artifacts.list_artifacts(content_type=content_type):
         if doc.get("state") == "archived":
@@ -1518,6 +1537,12 @@ async def list_visible(
     ),
     limit: int = Query(100, ge=1, le=1000, description="Page size."),
     offset: int = Query(0, ge=0, description="How many authorized artifacts to skip."),
+    bodies: bool = Query(
+        True,
+        description="`false` lists each artifact without its stored body: no body is read or "
+                    "opened, and `content` comes back empty. For a caller that reads names and "
+                    "context only.",
+    ),
     auth: AuthContext = Depends(get_auth),
     store_db: Database = Depends(get_store_db),
 ):
@@ -1556,6 +1581,7 @@ async def list_visible(
     # check, never the whole set. It is the fallback rather than the default because it scans, so
     # it is fast exactly when `resolve` is slow (a dense cone) and slow when `resolve` is fast.
     truncated_cone = False
+    _t0 = time.perf_counter()
     try:
         read_authorized: Set[str] = (
             await offload_sync(resolver.resolve, auth.user_id, "read") if auth.user_id else set()
@@ -1594,19 +1620,35 @@ async def list_visible(
             logger.warning(
                 "First-login provisioning failed for user %s (non-fatal)", auth.user_id, exc_info=True
             )
-    elif auth.user_id and not truncated_cone:
+    elif auth.user_id and not truncated_cone and auth.user_id not in _EMBER_CHECKED:
         # A person who held grants before Ember's memory collection existed gets it at a later
-        # sign-in, on their own token (review 11).
+        # sign-in, on their own token (review 11). Asked once per person per process, on the
+        # first list call their own token makes, not on every GET.
         try:
+            from mantle.services.dependencies import is_narrowed
             from mantle.services.seed_provisioning.user_provisioning import ensure_ember_memory_for
-            if await offload_sync(ensure_ember_memory_for, store_db, auth, read_authorized):
+            made = await offload_sync(ensure_ember_memory_for, store_db, auth, read_authorized)
+            if not is_narrowed(auth) and getattr(auth, "principal_type", "user") == "user":
+                _EMBER_CHECKED.add(auth.user_id)
+            if made:
                 read_authorized = await offload_sync(resolver.resolve, auth.user_id, "read")
         except Exception:
             logger.warning("Ember's memory collection not made for %s (non-fatal)",
                            auth.user_id, exc_info=True)
 
-    if action == "read":
-        authorized: Set[str] = set(read_authorized)
+    #: How the read cone was read, for the timing line: held, carried or rebuilt, at a reach generation.
+    read_of = getattr(resolver, "read_of", None)
+    cone_how, cone_gen = (read_of(auth.user_id, "read") if read_of and auth.user_id else None) or ("none", None)
+    # A typed listing names its candidates, so where the cone is not already in hand (too large to
+    # hold, or a second action to resolve) it is read at the candidates only: `visible_of` walks
+    # down from the grants and up from the candidates and stops when either side closes.
+    visible_of = getattr(resolver, "visible_of", None)
+    by_target = bool(types and auth.user_id and visible_of is not None
+                     and (truncated_cone or action != "read"))
+    if by_target:
+        authorized: Set[str] = set()
+    elif action == "read":
+        authorized = set(read_authorized)
     else:
         authorized = (
             await offload_sync(resolver.resolve, auth.user_id, action) if auth.user_id else set()
@@ -1637,16 +1679,20 @@ async def list_visible(
     # Filtering first does not mean hydrating first. `vertex.list_artifacts(content_type=)` narrows
     # on the `ix_v_ct` index, so the candidate set is proportional to how many artifacts carry that
     # type rather than to how much the caller can see, and intersecting two id sets costs nothing.
+    _t1 = time.perf_counter()
     typed: Dict[str, str] = {}
     if types:
         for t in types:
             typed.update(await offload_sync(_ids_of_content_type, store_db, t))
+        if by_target:
+            authorized |= await offload_sync(visible_of, auth.user_id, set(typed), action)
         authorized = authorized & typed.keys()
-        if truncated_cone:
+        if truncated_cone and not by_target:
             # The cone was truncated, so `authorized` is empty and so is the intersection above.
-            # Fall back to the scanning pager and keep filtering per document: correct but slow,
-            # the same trade the truncation path makes everywhere else.
+            # Fall back to the scanning pager: correct but slow.
             authorized = set()
+    if by_target:
+        truncated_cone = False
 
     if truncated_cone and not types:
         # The set was never built, so there is nothing to sort: the page comes back already in id
@@ -1668,14 +1714,31 @@ async def list_visible(
         page = sorted(authorized, key=lambda a: (typed.get(a, ""), a))[offset:offset + limit]
         total = len(authorized)
     else:
-        page = sorted(authorized)[offset:offset + limit]
+        # The cone's own sorted list when `authorized` is that cone: sorted once per reach
+        # generation, not once per request. It is used only when it holds exactly `authorized`.
+        ordered = (resolver.sorted_last(auth.user_id, action)
+                   if auth.user_id and not types else None)
+        if (ordered is None or len(ordered) != len(authorized)
+                or not authorized.issuperset(ordered)):
+            ordered = sorted(authorized)
+        page = list(ordered[offset:offset + limit])
         #: The filtered count. The intersection above has already narrowed `authorized`, so this
         #: counts what matches rather than everything the caller can reach.
         total = len(authorized)
 
     # One hop for the whole page: `_hydrate_batch` is up to `limit` store reads, which is the
     # largest single block of blocking work in this router.
-    hydrated = await offload_sync(_hydrate_batch, store_db, page)
+    _t2 = time.perf_counter()
+    hydrated = await offload_sync(_hydrate_batch, store_db, page, bodies=bodies)
+    _t3 = time.perf_counter()
+    from mantle.search.mantle.lightcone import shadow_counts
+    shadow = shadow_counts()
+    logger.info("visible %s: cone %d %s at gen %s in %.0f ms, typed %d in %.0f ms, page %d hydrated in %.0f ms, "
+                "shadow checked %d mismatched %d",
+                ",".join(types) or "*", len(read_authorized), cone_how,
+                "-" if cone_gen is None else cone_gen, (_t1 - _t0) * 1000, len(typed),
+                (_t2 - _t1) * 1000, len(page), (_t3 - _t2) * 1000,
+                shadow["checked"], shadow["mismatched"])
 
     # A safety net rather than the filter: the narrowing happened before paging, above. It is kept
     # because the two answers come from different places — an id set from the `ix_v_ct` index, and
@@ -1713,7 +1776,8 @@ class PlatformOperatorsResponse(BaseModel):
     """Every operator the platform provides, and which of them the caller may invoke."""
     items: List[PlatformOperator]
     search: Optional[str] = Field(
-        None, description="The platform Search artifact: what a Chat runs when it links no Search.")
+        None, description=("The platform Search artifact: what a Chat runs when it links no Search. "
+                           "Named only to a caller who may invoke it; null otherwise."))
 
 
 @router.get(
@@ -1750,7 +1814,15 @@ async def list_platform_operators(
             may = False
         items.append({"id": op_id, "slug": op["slug"], "server": op["server"], "tool": op["tool"],
                       "may_invoke": may})
-    return {"items": items, "search": platform_ops.platform_search_id() or None}
+    # The Search is named only to a caller who may run it, so a client never invokes one it is
+    # refused (B-580: an account without the grant got a 404 on every search) and recalls instead.
+    search = platform_ops.platform_search_id() or None
+    if search:
+        try:
+            await offload_sync(check_access, auth, search, "invoke", store_db)
+        except HTTPException:
+            search = None
+    return {"items": items, "search": search}
 
 
 # ---------- POST /artifacts — Create ----------
@@ -1797,8 +1869,9 @@ async def create_artifact(
     if not auth.user_id and _key_issuer(auth, body.container_id) is None:
         raise HTTPException(status_code=401, detail="User identification required")
     # A delegation for Ember creates only in the caller's own memory collection (review 8, R3).
-    from mantle.services.dependencies import ember_create_allowed
+    from mantle.services.dependencies import ember_create_allowed, relay_write_allowed
     ember_create_allowed(auth, body.model_dump(exclude_none=True))
+    relay_write_allowed(auth, body.model_dump(exclude_none=True))
 
     # Mantle is the database layer — `create` is a plain insert; no operation
     # dispatch, no type resolution. content_type is an opaque label.
@@ -2465,6 +2538,7 @@ async def store_keys(auth: AuthContext = Depends(get_auth)):
 )
 async def read_artifact(
     artifact_id: Annotated[str, Path(description=_ARTIFACT_PARAM)],
+    response: Response = None,
     auth: AuthContext = Depends(get_auth),
     store_db: Database = Depends(get_store_db),
 ):
@@ -2539,6 +2613,8 @@ async def read_artifact(
     #: the same shape from a `GET` as from a `POST`.
     body = _artifact_detail_body(doc)
     await offload_sync(_attach_allowed_actions, store_db, auth, [body])
+    #: The version a `PATCH` names in `If-Match`, taken after any materialization above.
+    _set_etag(response, await offload_sync(store.version_tag, store_db, doc.get("id") or artifact_id))
     #: The whole document. `_artifact_body` guarantees the declared keys are present and drops
     #: nothing else the document carries. Returning it rather than a key literal means this
     #: route carries no statically documented envelope, which is the trade an open document
@@ -2657,6 +2733,12 @@ async def list_children(
                     "carries its `relationship`. Each linked artifact is shown only to a reader "
                     "who may read it.",
         deprecated=True),
+    with_links: bool = Query(
+        False,
+        description="Give each item `links`: the typed links it holds, each `{relationship, id}` "
+                    "with the id of the artifact at the other end. A link whose other end the "
+                    "reader may not read is left out. One read for the page, so a client that "
+                    "follows links across a collection lists it once."),
     store_db: Database = Depends(get_store_db),
     auth: AuthContext = Depends(get_auth),
 ):
@@ -2677,28 +2759,30 @@ async def list_children(
     """
     await offload_sync(check_access, auth, artifact_id, "read", store_db)
 
-    # An edge scan plus a lineage resolution per member — unbounded in the container's size,
-    # and it runs before the page is taken.
     archived = state == "archived"
-    if isinstance(links, str) and links:   # called directly, an unset Query is its default object
+    members = not (isinstance(links, str) and links)  # called directly, an unset Query is its default
+    if not members:
         # The typed links, through the one path `GET /{artifact_id}/links?direction=out` takes.
         listed = await offload_sync(store.list_links, store_db, artifact_id, direction="out",
                                     relationship=links, include_archived=archived)
     else:
-        # Members only (relationship == null is containment).
-        listed = [c for c in await offload_sync(store.list_collection_artifacts, store_db,
-                                                artifact_id, include_archived=archived)
-                  if not c.get("relationship")]
+        # Members only (relationship == null is containment), walked lazily in order: the page
+        # fill below reads lineages only as far as the page needs, and their bodies stay sealed
+        # until the page is known.
+        listed = store.iter_collection_artifacts(store_db, artifact_id, include_archived=archived,
+                                                 relationship=lambda r: not r, decrypt=False)
     # Archived, not trashed: an artifact in Trash is listed in its owner's Trash instead.
-    children = ([c for c in listed if c.get("state") == "archived" and not c.get("trashed_by")]
+    children = ((c for c in listed if c.get("state") == "archived" and not c.get("trashed_by"))
                 if archived else listed)
 
     # Optional content_type filter
-    if content_type:
-        children = [c for c in children if c.get("content_type") == content_type]
+    if isinstance(content_type, str) and content_type:
+        children = (c for c in children if c.get("content_type") == content_type)
 
     # Every member is authorized separately: `_fill_readable_page` says why the page is filled.
     children, has_more = await _fill_readable_page(children, offset, limit, auth, store_db)
+    if members:
+        await offload_sync(_decrypt_page, children)
 
     #: `total` is `null` here by design. The authorized count is only knowable by authorizing
     #: every member, which is the cost the per-page authorization above avoids, so reporting a
@@ -2714,11 +2798,31 @@ async def list_children(
     for child in children:
         _normalize_artifact_doc(child, strict=False)
     await offload_sync(_attach_allowed_actions, store_db, auth, children)
+    if with_links is True:  # called directly, an unset Query is its default
+        await offload_sync(_attach_out_links, store_db, auth, children)
 
     return _page(children, total=None, has_more=has_more)
 
 
 # ---------- PATCH /artifacts/{artifact_id} — Update ----------
+
+def _write_if_match(store_db: Database, artifact_id: str, header: Optional[str], fn, *args, **kw):
+    """Run the update `fn` in one transaction with the `If-Match` check on `artifact_id`, and
+    return `(entity, its ETag after the write)`. A tag that does not hold is 412, carrying the
+    current `ETag` so the caller can re-read and retry; nothing is written."""
+    try:
+        with store.if_match(store_db, artifact_id, header):
+            out = fn(*args, **kw)
+            return out, store.version_tag(store_db, getattr(out, "id", None) or artifact_id)
+    except store.VersionMismatch as e:
+        raise HTTPException(status_code=412, detail="The artifact changed since that version.",
+                            headers={"ETag": e.current} if e.current else None) from None
+
+
+def _set_etag(response: Optional[Response], tag: Optional[str]) -> None:
+    if tag and response is not None:
+        response.headers["ETag"] = tag
+
 
 @router.patch(
     "/{artifact_id}",
@@ -2728,15 +2832,20 @@ async def list_children(
         "describes has changed — the vector arm reindexes with the rest of the write."
     ),
 
-    responses=_errors(400, 401, 404, 413, 500,
+    responses=_errors(400, 401, 404, 412, 413, 500,
         ok=ArtifactResponse,
     ),
 )
 async def update_artifact(
     artifact_id: Annotated[str, Path(description=_ARTIFACT_PARAM)],
     body: UpdateArtifactRequest,
+    response: Response = None,
     auth: AuthContext = Depends(get_auth),
     store_db: Database = Depends(get_store_db),
+    if_match: Annotated[Optional[str], Header(
+        alias="If-Match",
+        description="Write only if the artifact is still at this `ETag` (from a read or an "
+                    "earlier update); 412 otherwise.")] = None,
 ):
     """Partially update an artifact or container.
 
@@ -2752,6 +2861,8 @@ async def update_artifact(
         # A timer writes what it runs; archiving or restoring is its owner's, never its own.
         raise HTTPException(status_code=403, detail="a timer's delegation does not archive or "
                             "restore")
+    from mantle.services.dependencies import relay_write_allowed
+    relay_write_allowed(auth, body.model_dump(exclude_none=True), artifact_id)
     await offload_sync(check_access, auth, artifact_id, "update", store_db)
 
     doc = await offload_sync(_find_artifact, store_db, artifact_id)
@@ -2798,7 +2909,8 @@ async def update_artifact(
         # answers 200 and does nothing, leaving deletion as the only way to retire a superseded
         # copy — and deleting destroys the record it was retiring.
         with on_create.creating_as(auth):
-            updated = await offload_sync(
+            updated, tag = await offload_sync(
+                _write_if_match, store_db, doc.get("id") or artifact_id, if_match,
                 workspace_service.update_workspace,
                 store_db,
                 owner_id,
@@ -2814,6 +2926,7 @@ async def update_artifact(
                 state=body.state,
             )
             issued = on_create.issued_tokens()
+        _set_etag(response, tag)
         body = _artifact_body(updated.to_dict())
         if issued:
             body["issued"] = issued
@@ -2830,7 +2943,8 @@ async def update_artifact(
     # (`title` in the lexical arm IS `name`), so a renamed member also stayed findable only under
     # its old name.
     with on_create.creating_as(auth):
-        updated = await offload_sync(
+        updated, tag = await offload_sync(
+            _write_if_match, store_db, doc.get("id") or artifact_id, if_match,
             workspace_service.update_artifact,
             store_db,
             owner_id,
@@ -2846,6 +2960,7 @@ async def update_artifact(
             auth=auth,
         )
         issued = on_create.issued_tokens()
+    _set_etag(response, tag)
     #: Through `_artifact_body`, because a raw `to_dict` omits unset fields and this route
     #: declares `ok=`: without it the response shape would vary with the data while the spec
     #: promises the declared keys are always present.
@@ -3692,17 +3807,20 @@ class BatchFetchRequest(CountsUnknownFields):
 
 # ---------- POST /artifacts/batch ----------
 
-async def _fill_readable_page(rows: list, offset: int, limit: int, auth: AuthContext,
+async def _fill_readable_page(rows: Iterable, offset: int, limit: int, auth: AuthContext,
                               store_db: Database) -> Tuple[list, bool]:
     """The page of `rows` the reader may read, from `offset`, and whether another readable row
     exists. One copy, for `children` and `/links`.
 
+    `rows` may be a lazy walk (`store.iter_collection_artifacts`): it is advanced off the event
+    loop, a page at a time, and no further than the page needs.
+
     Hidden rows are neither shown nor counted, so the route answers `total: null`."""
     # Every member is authorized separately: reading a container is not reading its members.
     #
-    # `check_access` above answers for `artifact_id` — the container — and nothing else. But
-    # `list_collection_artifacts` returns each member's WHOLE document and decrypts the body on the
-    # way out (`lattice_api.py:565-601`, decrypt at:593), and that decryption succeeds for anyone
+    # `check_access` above answers for `artifact_id` — the container — and nothing else. But the
+    # member walk returns each member's WHOLE document, and the decrypt the route runs on the page
+    # (`store.decrypt_listed`) succeeds for anyone
     # holding the collection, because `content_key_scope` keys a member by its COLLECTION
     # (`doc_boundary.py:111-113`) while the read gate is per artifact. Without this filter the
     # route hands back plaintext for members whose own gate refuses the same caller one call later:
@@ -3735,12 +3853,30 @@ async def _fill_readable_page(rows: list, offset: int, limit: int, auth: AuthCon
     # What keeps the remaining disclosure bounded is `total: null`. Page length is the only signal
     # and it is bounded by `limit` rather than by the container, so a caller learns at most "some
     # of these 100 were not yours", never "you cannot see 9,900 things".
-    page, cursor = [], offset
-    while len(page) <= limit and cursor < len(rows):
-        chunk = rows[cursor:cursor + limit]
-        cursor += len(chunk)
+    #
+    # Each chunk is only as long as the page still needs. A full first chunk leaves one row to
+    # find, and authorizing another `limit` rows to find it costs, under threshold custody, an
+    # Origin round trip for each.
+    rows = iter(rows)
+    await offload_sync(_take, rows, offset)
+    page: list = []
+    while len(page) <= limit:
+        chunk = await offload_sync(_take, rows, limit + 1 - len(page))
+        if not chunk:
+            break
         page.extend(await offload_sync(_readable_members, chunk, auth, store_db))
     return page[:limit], len(page) > limit
+
+
+def _take(rows: Iterator, n: int) -> list:
+    """The next `n` rows off `rows`. Sync, so a lazy walk's store reads run off the loop."""
+    return list(itertools.islice(rows, n))
+
+
+def _decrypt_page(rows: list) -> None:
+    """Open the bodies of the members on the page, and only those (`store.decrypt_listed`)."""
+    for row in rows:
+        store.decrypt_listed(row)
 
 
 def _readable_members(children: list, auth: AuthContext, store_db: Database) -> list:
@@ -3759,21 +3895,28 @@ def _readable_members(children: list, auth: AuthContext, store_db: Database) -> 
     One grant lookup per resource rather than per member. Every member's origin chain passes
     through the same container and the same ancestors, so without a memo the container's grant
     row is fetched once per member for a single page. `grant_memo` caches the per-resource grant
-    list for the length of this call.
+    list for the length of this call, and `read_memo` each node's document and inbound edges.
 
     The memo holds the lookup and never the verdict: deny-first, the flag test and the walk order
     still run per artifact, so a member carrying its own deny is refused under a container the
     caller may read. It is scoped to this one call, because a memo that outlived the request
     would serve a revoked grant to the next one.
     """
+    from mantle.services.authority_ledger import prefetch_allows
+
+    # Under threshold custody each member's read asks Origin; one batch question first answers
+    # the whole chunk, and `check_access` below still decides each member.
+    prefetch_allows([c.get("root_id") or c.get("id") for c in children], "read")
     keep = []
     grant_memo: dict = {}
+    read_memo: dict = {}
     for child in children:
         child_id = child.get("id")
         if not child_id:
             continue
         try:
-            check_access(auth, child_id, "read", store_db, grant_memo=grant_memo)
+            check_access(auth, child_id, "read", store_db, grant_memo=grant_memo,
+                         read_memo=read_memo)
         except HTTPException:
             continue
         keep.append(child)
@@ -3799,6 +3942,26 @@ def _attach_memberships(store_db: Database, auth: AuthContext, docs: list) -> No
     for doc in docs:
         doc["containers"] = [{"id": str(c), "name": names[str(c)]}
                              for c in doc.get("container_ids") or [] if str(c) in names]
+
+
+def _attach_out_links(store_db: Database, auth: AuthContext, docs: list) -> None:
+    """Give each document `links`: the typed links it holds (`out_links_many`), each
+    `{relationship, id}`. An other end on the page is already read; any other is checked for read,
+    one grant memo for the call, and left out when refused, so a link never names what its reader
+    may not read."""
+    key = {id(d): str(d.get("root_id") or d.get("id")) for d in docs}
+    held = store.out_links_many(store_db, key.values())
+    shown = set(key.values())
+    memo: dict = {}
+    seen: dict = {}
+    for doc in docs:
+        items = []
+        for name, dst in held.get(key[id(doc)]) or []:
+            if dst not in shown and dst not in seen:
+                seen[dst] = _visible(auth, dst, store_db, memo)
+            if dst in shown or seen[dst]:
+                items.append({"relationship": name, "id": dst})
+        doc["links"] = items
 
 
 def _fetch_authorized_docs(store_db: Database, auth: AuthContext, artifact_ids: List[str],

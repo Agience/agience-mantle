@@ -85,7 +85,7 @@ def test_declared_codes_are_ones_the_router_can_actually_raise(artifact_ops):
 
     A contract that over-declares is wrong in the other direction: it makes a client write handling
     for a response that cannot arrive, and it hides which codes are real."""
-    raisable = {"400", "401", "403", "404", "409", "413", "422", "500", "503"}
+    raisable = {"400", "401", "403", "404", "409", "412", "413", "422", "500", "503"}
     for (path, method), op in artifact_ops.items():
         declared = {c for c in op.get("responses", {}) if c.startswith(("4", "5"))}
         extra = declared - raisable

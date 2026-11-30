@@ -42,6 +42,8 @@ from __future__ import annotations
 
 import importlib.util
 import atexit
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -60,7 +62,7 @@ assert (_REPO / "pyproject.toml").is_file(), (
 
 #: What a build needs from the tree. `src/` is the package; the rest are files `pyproject.toml`
 #: names (`readme`) or that setuptools picks up for the dist-info licence directory.
-_BUILD_INPUTS = ("pyproject.toml", "README.md", "LICENSE", "NOTICE")
+_BUILD_INPUTS = ("pyproject.toml", "setup.py", "README.md", "LICENSE", "NOTICE")
 
 def _beside(dotted: str, filename: str) -> str:
     """The repo-relative path of `filename` sitting beside module `dotted`.
@@ -105,8 +107,8 @@ def _ignore(_dir: str, names: list) -> set:
             or n.endswith((".pyc", ".egg-info"))}
 
 
-@lru_cache(maxsize=1)
-def _wheel() -> Path:
+@lru_cache(maxsize=None)
+def _wheel(stamp: tuple = ()) -> Path:
     """Build one wheel for the whole module and return the path to it.
 
     Cached because the build is the expensive part and every test below asks about the same
@@ -134,6 +136,7 @@ def _wheel() -> Path:
          "import sys, setuptools.build_meta as b; print(b.build_wheel(sys.argv[1]))",
          str(out)],
         cwd=src, capture_output=True, text=True, timeout=600,
+        env={**{k: v for k, v in os.environ.items() if not k.startswith("AGIENCE_BUILD_")}, **dict(stamp)},
     )
     assert proc.returncode == 0, (
         "the wheel did not build, so nothing below is a statement about packaging:\n"
@@ -305,3 +308,15 @@ def test_the_package_data_globs_name_only_patterns_that_match() -> None:
         f"there are now .sql files in the package: {sql}. They are NOT declared in "
         "[tool.setuptools.package-data], so a built wheel omits them silently — add the pattern "
         "and an entry to _ASSETS above.")
+
+
+def test_a_release_build_stamps_its_commit_and_time() -> None:
+    """The platform release sets these two; /version reads the file they become."""
+    wheel = _wheel((("AGIENCE_BUILD_COMMIT", "c" * 40), ("AGIENCE_BUILD_TIME", "2026-11-24T10:00:00Z")))
+    with zipfile.ZipFile(wheel) as z:
+        stamp = json.loads(z.read("mantle/_build_info.json"))
+    assert stamp == {"commit": "c" * 40, "build_time": "2026-11-24T10:00:00Z"}
+
+
+def test_a_build_without_the_release_env_carries_no_stamp() -> None:
+    assert "mantle/_build_info.json" not in _names()

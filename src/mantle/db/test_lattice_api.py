@@ -710,3 +710,52 @@ def test_without_the_node_key_a_grant_is_refused_naming_what_to_install(db):
     seal (its name) is refused, saying why, rather than stored with that field in the clear."""
     with pytest.raises(ImportError, match="install agience-prism"):
         api.create_grant(db, _grant(name="editor grant"))
+
+
+# ── the member walk parses newest first ──────────────────────────────────────
+def _member_by_whole_lineage(versions, collection_id, include_archived):
+    """The member rule read over the whole lineage, oldest first: the reference the walk keeps."""
+    in_coll = [v for v in versions if v.get("collection_id") == collection_id]
+    live = [v for v in versions if v.get("state") != "archived"]
+    newest = in_coll or versions
+    return (next((v for v in reversed(versions)
+                  if v.get("state") != "archived" and v.get("collection_id") == collection_id), None)
+            or (live[-1] if live else None)
+            or (newest[-1] if newest and include_archived else None))
+
+
+def test_member_pick_matches_the_whole_lineage_rule():
+    import itertools
+    kinds = [(s, c) for s in ("live", "archived") for c in ("col-1", "col-2")]
+    for n in range(1, 4):
+        for combo in itertools.product(kinds, repeat=n):
+            versions = [{"id": "v%d" % i, "state": s, "collection_id": c}
+                        for i, (s, c) in enumerate(combo)]
+            for inc in (False, True):
+                want = _member_by_whole_lineage(versions, "col-1", inc)
+                got = api._member_pick("col-1", inc)(iter(reversed(versions)))
+                assert got is want, (combo, inc)
+
+
+def test_member_pick_stops_at_a_live_newest_version():
+    seen = []
+
+    def docs():
+        for i in range(50):
+            seen.append(i)
+            yield {"id": "v%d" % i, "state": "live", "collection_id": "col-1"}
+
+    assert api._member_pick("col-1", False)(docs())["id"] == "v0"
+    assert seen == [0], "one parsed doc, however long the lineage"
+
+
+def test_newest_of_many_walks_each_lineage_newest_first(db):
+    api.create_artifact(db, _version("a1", "root-A"))
+    api.create_artifact(db, _version("a2", "root-A", collection="col-2"))
+    api.create_artifact(db, _version("b1", "root-B", state="archived"))
+    full = db.artifacts.versions_of_many(["root-A", "root-B"])
+    assert db.artifacts.newest_of_many(["root-A", "no-such-root"], lambda docs: None) == {},         "a pick of None, like a root with no versions, is absent"
+    order = {}
+    db.artifacts.newest_of_many(["root-A", "root-B"],
+                                lambda docs: order.setdefault(len(order), [d["id"] for d in docs]))
+    assert sorted(order.values()) == sorted([[d["id"] for d in reversed(v)] for v in full.values()])

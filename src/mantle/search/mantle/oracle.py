@@ -35,6 +35,8 @@ import os
 import threading
 import time
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable, Optional, Protocol
@@ -408,6 +410,29 @@ def _seconds_until(expires_at: Optional[str], now: datetime) -> Optional[float]:
     return (parsed - now).total_seconds()
 
 
+#: The grants read inside one `one_read()` scope, keyed by (verifier, requester, type).
+_ONE_READ: ContextVar[Optional[dict]] = ContextVar("mantle_one_read_grants", default=None)
+
+
+@contextmanager
+def one_read():
+    """Read each requester's grants once for the length of one request.
+
+    A page of N encrypted artifacts asks the oracle for 2N keys, and each ask re-reads the
+    requester's grants when the TTL memo is off (`ttl_s <= 0`) or was just cleared by a write.
+    Inside this scope the first read is held and the rest reuse it. The scope ends with the
+    request, so a revocation takes effect on the next request whatever the TTL; `invalidate`
+    clears the scope too. Nested scopes share the outer one."""
+    if _ONE_READ.get() is not None:
+        yield
+        return
+    token = _ONE_READ.set({})
+    try:
+        yield
+    finally:
+        _ONE_READ.reset(token)
+
+
 class LightConeGrantVerifier:
     """Grant verification via the existing :class:`LightConeResolver`.
 
@@ -713,18 +738,7 @@ class LightConeGrantVerifier:
         pair cache used — so revocation is bounded exactly as it was, and `invalidate` still clears
         it.
         """
-        from mantle.entities.grant import mask_of
-
-        allow, deny = set(), set()
-        for g in self._grants(requester_id, requester_type):
-            rid = getattr(g, "resource_id", None)
-            if not rid:
-                continue
-            m = mask_of(g)
-            if m.is_deny and m.carries(action):
-                deny.add(str(rid))
-            elif m.allows(action):
-                allow.add(str(rid))
+        allow, deny = self._split(requester_id, requester_type, action)
         if not allow:
             return False
 
@@ -740,19 +754,98 @@ class LightConeGrantVerifier:
             return False   # which is the fail-closed direction
         return False
 
+    def _split(self, requester_id: str, requester_type: str, action: str):
+        """`(allow, deny)`: the resources the requester's grants allow and deny for `action`, from
+        `_grants`. Inside a `one_read()` scope it is worked out once per action."""
+        from mantle.entities.grant import mask_of
+
+        scope = _ONE_READ.get()
+        sk = (id(self), requester_id, requester_type, action)
+        if scope is not None and sk in scope:
+            return scope[sk]
+        allow, deny = set(), set()
+        for g in self._grants(requester_id, requester_type):
+            rid = getattr(g, "resource_id", None)
+            if not rid:
+                continue
+            m = mask_of(g)
+            if m.is_deny and m.carries(action):
+                deny.add(str(rid))
+            elif m.allows(action):
+                allow.add(str(rid))
+        split = (frozenset(allow), frozenset(deny))
+        if scope is not None:
+            scope[sk] = split
+        return split
+
+    def reaches_each(self, requester_id: str, requester_type: str, collection_id: str,
+                     actions) -> dict:
+        """`_reaches` for several actions at once: `{action: bool}`, each decided exactly as
+        `_reaches` decides it.
+
+        The grants are read per node of the light cone, not per requester: the cost is the nodes
+        the walk visits, not every grant the requester holds. A writer who has made a thousand
+        artifacts holds a thousand owner grants, and reading them all on each create made a
+        create's cost grow with the writer's history (B-768). Each node's grants are read once
+        for all the actions asked.
+        """
+        from mantle.entities.grant import mask_of
+
+        held = {}
+
+        def on(rid):
+            if rid not in held:
+                held[rid] = [mask_of(g) for g in self._grants_on(requester_id, requester_type, rid)]
+            return held[rid]
+
+        target = str(collection_id)
+        out = {}
+        for action in actions:
+            def denies(rid, action=action):
+                return any(m.is_deny and m.carries(action) for m in on(rid))
+
+            def allows(rid, action=action):
+                return any(not (m.is_deny and m.carries(action)) and m.allows(action)
+                           for m in on(rid))
+
+            out[action] = False
+            try:
+                for resource in self._chain(target, action, cut=denies):
+                    if denies(resource):
+                        if resource == target:
+                            break
+                        continue              # a deny above cuts the paths through it only
+                    if allows(resource):
+                        out[action] = True
+                        break
+            except Exception:  # noqa: BLE001 — a malformed or unreadable chain authorizes nothing
+                out[action] = False
+        return out
+
+    def _grants_on(self, requester_id: str, requester_type: str, resource_id: str):
+        """The requester's grants on one resource.
+
+        A pair seek on the ledger when nothing is memoized: a user, service or agent holds its
+        grants under its own id. A grant key's grants come from its bundle, and a verifier that
+        memoizes (`ttl_s > 0`) or was handed a resolver reads its memoized set, so revocation is
+        bounded as `_grants` bounds it.
+        """
+        if self._ttl_s > 0 or self._resolver is not None or requester_type == "grant_key":
+            return [g for g in self._grants(requester_id, requester_type)
+                    if str(getattr(g, "resource_id", None) or "") == resource_id]
+        from mantle.db.backend import get_active_grants_for_principal_resource
+        from .lightcone import ledger_grantee_type
+
+        kind = ledger_grantee_type(requester_type)
+        return [g for g in get_active_grants_for_principal_resource(self._db, requester_id, resource_id)
+                if getattr(g, "grantee_type", None) == kind]
+
     def _denied(self, requester_id: str, requester_type: str, collection_id: str,
                 action: str) -> bool:
         """Does a live deny this requester holds sit on `collection_id` or anywhere up its creation
         chain, whatever each edge on the way conducts (review 17, M2: Origin's `Reach.denies`)? A
         malformed chain counts as denied (fail closed)."""
-        from mantle.entities.grant import mask_of
-
-        deny = set()
-        for g in self._grants(requester_id, requester_type):
-            rid = getattr(g, "resource_id", None)
-            m = mask_of(g)
-            if rid and m.is_deny and m.carries(action):
-                deny.add(str(rid))
+        deny = self._split(requester_id, requester_type, action)[1]
         if not deny:
             return False
         try:
@@ -807,17 +900,25 @@ class LightConeGrantVerifier:
         `invalidate` still clears it.
         """
         ck = (requester_id, requester_type, "\x00grants")
+        scope = _ONE_READ.get()
+        sk = (id(self), requester_id, requester_type)
+        if scope is not None and sk in scope:
+            return scope[sk]
         now = self._clock()
         if self._ttl_s > 0:
             with self._lock:
                 hit = self._cache.get(ck)
                 if hit is not None and hit[0] > now:
+                    if scope is not None:
+                        scope[sk] = hit[1]
                     return hit[1]
 
         from .lightcone import LightConeResolver
 
         resolver = self._resolver or LightConeResolver(self._db)
         grants = tuple(resolver._grants_for(requester_id, requester_type) or ())
+        if scope is not None:
+            scope[sk] = grants
         ttl = self._memo_ttl(resolver, requester_id, requester_type)
         if ttl > 0:
             with self._lock:
@@ -829,8 +930,13 @@ class LightConeGrantVerifier:
 
         Clears THIS verifier's memo, which is this process's. A deployment with more
         than one worker holds one memo per worker and this call reaches exactly one of
-        them; ``wiring._verifier_ttl_s`` is where that fact is accounted for.
+        them; ``wiring._verifier_ttl_s`` is where that fact is accounted for. The grants an
+        open `one_read()` scope holds are dropped as well.
         """
+        scope = _ONE_READ.get()
+        if scope is not None:
+            for k in [k for k in scope if k[0] == id(self) and requester_id in (None, k[1])]:
+                scope.pop(k, None)
         with self._lock:
             if requester_id is None:
                 self._cache.clear()

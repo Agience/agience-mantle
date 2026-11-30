@@ -59,7 +59,7 @@ def test_an_account_may_invoke_and_read_each_operator_and_nothing_more(db):
         with acting_as(USER, principal_type="user"):
             check_access(_auth(USER), op, "invoke", db)
     assert P.grant_to_account(db, USER) == len([o for o in P.OPERATORS if o.get("public")]) + 1, (
-        "each public operator, and read on the platform Search")
+        "each public operator, and the platform Search")
     with acting_as(USER, principal_type="user"):
         check_access(_auth(USER), op, "invoke", db)
         check_access(_auth(USER), op, "read", db)
@@ -91,6 +91,21 @@ async def test_the_platform_names_its_operators_and_which_the_caller_may_invoke(
     assert sorted((i["slug"], i["id"]) for i in got) == sorted((o["slug"], P.ids()[o["slug"]]) for o in P.OPERATORS)
     assert all(i["may_invoke"] for i in got)
     assert {(i["server"], i["tool"]) for i in got} >= {("lumen", "reconcile"), ("sage", "browse_collections")}
+
+
+async def test_the_platform_search_is_named_only_to_a_caller_who_may_run_it(db):
+    """B-580: a client runs the named Search by its `invoke` op; one named to a caller who may not
+    invoke it answered 404 on every search. Unnamed, the client recalls instead."""
+    from mantle.routers import artifacts_router as artifacts
+    P.ensure_platform_operators(db)
+    with acting_as(OTHER, principal_type="user"):
+        before = await artifacts.list_platform_operators(auth=_auth(OTHER), store_db=db)
+    assert before["search"] is None
+    P.grant_to_account(db, OTHER)
+    with acting_as(OTHER, principal_type="user"):
+        after = await artifacts.list_platform_operators(auth=_auth(OTHER), store_db=db)
+        check_access(_auth(OTHER), P.platform_search_id(), "invoke", db)
+    assert after["search"] == P.platform_search_id()
 
 
 async def test_a_key_carries_what_its_owner_holds_now(db):

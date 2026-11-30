@@ -104,18 +104,26 @@ async def offload_sync(fn, *args, **kwargs):
         awaited call returns, which is what `get_auth` does.
       * Exceptions propagate unchanged, so an `HTTPException` raised inside still becomes its
         response.
-      * The pool is bounded (anyio's default limiter), which bounds the number of live
-        thread-local SQLite connections too.
+      * The pool is bounded, which bounds the number of live thread-local SQLite connections
+        too. It is the limiter of the request's lane (`services.thread_lanes`): /mcp requests run
+        on a small bulk lane of their own, every other request on anyio's default limiter, so
+        machine traffic never holds the threads a person's reads need. A bulk call also gives way
+        to the interactive calls in flight at its checkpoints, so it does not take their share of
+        the core either.
 
     This is single-process and needs no coordination. It is NOT the multi-worker change: the
     event bus is in-process, so running multiple uvicorn workers without a back-plane silently
     breaks the change feed. That is a separate change with its own precondition.
     """
     import anyio.to_thread
+    from mantle.services import thread_lanes
 
     if kwargs:
-        return await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
-    return await anyio.to_thread.run_sync(fn, *args)
+        fn, args = partial(fn, *args, **kwargs), ()
+    if thread_lanes.current() == thread_lanes.BULK:
+        return await anyio.to_thread.run_sync(thread_lanes.bulk_call(fn), *args, limiter=thread_lanes.limiter())
+    with thread_lanes.interactive_call():
+        return await anyio.to_thread.run_sync(fn, *args, limiter=thread_lanes.limiter())
 
 
 # ---------------------------------------------------------------------------
@@ -515,6 +523,7 @@ _GET_ID = ("GET", re.compile(rf"^/artifacts/{_ID}/?$"))
 _PATCH_ID = ("PATCH", re.compile(rf"^/artifacts/{_ID}/?$"))
 _GET_CHILDREN = ("GET", re.compile(rf"^/artifacts/{_ID}/children/?$"))
 _GET_CONTENT = ("GET", re.compile(rf"^/artifacts/{_ID}/content/?$"))
+_GET_CONTENT_URL = ("GET", re.compile(rf"^/artifacts/{_ID}/content-url/?$"))
 _USE = ("POST", re.compile(rf"^/artifacts/{_ID}/use/?$"))
 _OP = ("POST", re.compile(rf"^/artifacts/{_ID}/op/[^/]+/?$"))
 _CREATE = ("POST", re.compile(r"^/artifacts/?$"))
@@ -525,7 +534,7 @@ _RECALL = ("POST", re.compile(r"^/artifacts/recall/?$"))
 _EVENTS = ("GET", re.compile(r"^/events/?$"))
 #: What a persona's own server delegation reaches when Origin exchanged it from a delegation
 #: narrowed to that persona (review 12, H5): the routes that persona's code calls on Mantle, and
-#: nothing else. No grant, no delete, no update, no platform route.
+#: nothing else. No grant, no delete, no platform route, and an update only where its persona writes.
 NARROWED_SERVER_ROUTES = {
     "iris": (_GET_ID, _MY_ACCESS, _CREATE, _USE, ("POST", re.compile(r"^/mcp/?$"))),
     "lumen": (_GET_ID, _GET_CHILDREN, _VISIBLE, _OPERATORS, _MY_ACCESS, _CREATE, _USE, _OP,
@@ -535,11 +544,13 @@ NARROWED_SERVER_ROUTES = {
     # 2026-11-11: refused here, the collection read as empty and the run had no evidence).
     "sage": (_GET_ID, _GET_CHILDREN, _VISIBLE, _RECALL, _CREATE, _USE),
     # FR-006 (John, 2026-11-10): the app calls these directly. Aria and Ophan call nothing on Mantle
-    # of their own and Astra none on a person's behalf: the operators' verdict alone. Seraph reads
-    # (an artifact, a container's children); its archive goes through the person, never its own
-    # delegation: no write.
+    # of their own: the operators' verdict alone. Seraph reads (an artifact, a container's
+    # children); its archive goes through the person, never its own delegation: no write.
     "aria": (_OPERATORS,),
-    "astra": (_OPERATORS,),
+    # Astra writes a document with its authorship record (FR-044 `write_document`): it reads the
+    # artifact and its text, then PATCHes both under the read's ETag; `check_authorship_claim`
+    # reads the same and may keep its result as a new artifact. Each is still the person's access.
+    "astra": (_GET_ID, _GET_CONTENT_URL, _PATCH_ID, _CREATE, _OPERATORS),
     "ophan": (_OPERATORS,),
     "seraph": (_GET_ID, _GET_CHILDREN, _OPERATORS),
     "crystal": (_GET_ID, _GET_CHILDREN, _GET_CONTENT, _VISIBLE, _OPERATORS, _MY_ACCESS, _CREATE,
@@ -547,6 +558,13 @@ NARROWED_SERVER_ROUTES = {
                 ("GET", re.compile(r"^/status/?$"))),
 }
 _SERVER_PREFIX = "agience-server-"
+#: The desktop relay a person connects (`relay`, scope `relay:host`) is served by Crystal: Origin
+#: exchanges a delegation narrowed to the relay, from Crystal only, for Crystal's server delegation
+#: with that scope. It writes the person's relay server artifact and nothing else (`relay_write_allowed`).
+RELAY_SCOPE = "relay:host"
+RELAY_HOST = "crystal"
+RELAY_SERVER_ROUTES = (_CREATE, _PATCH_ID)
+RELAY_CONTENT_TYPE = "application/vnd.agience.mcp-server+json"
 
 
 def narrow_audiences() -> Optional[frozenset]:
@@ -631,6 +649,9 @@ def enforce_narrowed_bounds(auth: "AuthContext", request: Optional[Request]) -> 
         if (not scopes or f"persona:{persona}" in scopes) and any(
                 method == m and rx.match(path) for m, rx in routes):
             return
+        if persona == RELAY_HOST and scopes == [RELAY_SCOPE] and any(
+                method == m and rx.match(path) for m, rx in RELAY_SERVER_ROUTES):
+            return
     for scope in (getattr(auth, "scope", None) or "").split():
         # A scope counts only for its own audience: `ember:*` for Ember, `persona:<n>` for n.
         owner = scope.split(":", 1)[0] if ":" in scope else ""
@@ -668,6 +689,48 @@ def ember_create_allowed(auth: "AuthContext", body: dict) -> None:
         return
     raise HTTPException(status_code=403, detail="an Ember delegation creates only in the "
                                                 "caller's own memory collection")
+
+
+def is_relay_host(auth) -> bool:
+    """Crystal's server delegation exchanged from one narrowed to the person's desktop relay."""
+    return (getattr(auth, "narrowed", False) is True
+            and narrowed_for(auth) == _SERVER_PREFIX + RELAY_HOST
+            and (getattr(auth, "scope", None) or "").split() == [RELAY_SCOPE])
+
+
+def relay_identity(user_id: str) -> str:
+    """The identity of a person's relay server artifact: one per owner (Crystal's `relay_registry`)."""
+    return f"relay:{user_id}"
+
+
+def _relay_context_only(context: Any) -> bool:
+    if not isinstance(context, dict) or set(context) != {"mcp_server"}:
+        return False
+    block = context["mcp_server"]
+    return (isinstance(block, dict) and block.get("kind") == "relay"
+            and set(block) <= {"kind", "online"} and isinstance(block.get("online", False), bool))
+
+
+def relay_write_allowed(auth: "AuthContext", body: dict, artifact_id: Optional[str] = None) -> None:
+    """On the relay host's delegation, a write is the person's own relay server artifact and nothing
+    else: a create of it (its identity, its type, a relay `mcp_server` block, no container, no link),
+    or an update of that block alone on it."""
+    if not is_relay_host(auth):
+        return
+    from mantle.services.artifact_identity import derive_artifact_id
+    user = str(auth.user_id or "")
+    b = {k: v for k, v in (body or {}).items() if v is not None}
+    if artifact_id is None:
+        if (user and b.get("identity") == relay_identity(user)
+                and b.get("content_type") == RELAY_CONTENT_TYPE
+                and set(b) <= {"identity", "content_type", "name", "context"}
+                and _relay_context_only(b.get("context"))):
+            return
+    elif (user and artifact_id == derive_artifact_id(user, relay_identity(user))
+          and set(b) == {"context"} and _relay_context_only(b["context"])):
+        return
+    raise HTTPException(status_code=403, detail="the relay host writes only the person's own "
+                                                "relay server artifact")
 
 
 def enforce_token_bounds(auth: "AuthContext", request: Optional[Request], *,
@@ -791,18 +854,20 @@ def enforce_job_reach_routes(auth: "AuthContext", request: Optional[Request]) ->
 
 def within_job_reach(store_db: Database, artifact_id: str, action: str, doc: dict,
                      reach: tuple, actions: Optional[frozenset] = None,
-                     by: Optional[dict] = None) -> bool:
+                     by: Optional[dict] = None, edge_memo: Optional[dict] = None) -> bool:
     """Is `artifact_id` one of `reach`, or under one along edges that conduct `action`? The same
     upward walk `check_access` decides grants by (`light_cone`), so the reach is a light cone
     exactly as a grant over those ids would be. `actions`, when given (`reach_actions`), narrows
-    what the reach conducts further, and `by` (`reach_by`) what each id in it conducts."""
+    what the reach conducts further, and `by` (`reach_by`) what each id in it conducts.
+    `edge_memo` is the request's cache of inbound edges, shared with the grant walk."""
     if action not in JOB_REACH_ACTIONS or not reach:
         return False
     if actions is not None and action not in actions:
         return False
     ids = set(reach)
     for resource in db_store.light_cone(store_db, artifact_id, action,
-                                        root_id=doc.get("root_id") or artifact_id):
+                                        root_id=doc.get("root_id") or artifact_id,
+                                        edge_memo=edge_memo):
         if resource in ids and (by is None or action in by.get(resource, ())):
             return True
     return False
@@ -1365,6 +1430,7 @@ def check_access(
     store_db: Database,
     *,
     grant_memo: Optional[Dict[str, list]] = None,
+    read_memo: Optional[Dict[str, dict]] = None,
     consult_origin: bool = True,
     witness: bool = True,
 ) -> GrantEntity:
@@ -1407,16 +1473,28 @@ def check_access(
     Request-scoped, never longer. The dict is supplied by the caller and dies with it. A memo that
     outlived a request would serve a revoked grant to the next one — the cache would become the
     authorization, which is the failure this parameter must never become. Nothing here stores it.
+
+    ``read_memo`` is the same hoist for the store reads the walk makes: the artifact's document
+    (under ``"doc"``) and each node's inbound edges (under ``"edges"``). `allowed_actions` asks
+    every action of one artifact, and a page asks it of every member, so without it the same
+    document and the same container edges are read once per action per member. Like
+    ``grant_memo`` it holds rows, never a verdict, and dies with the request.
     """
     flag_attr = _ACTION_FLAG_MAP.get(action)
     if not flag_attr:
         raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
 
-    try:
-        from mantle.db.backend import get_raw_artifact
-        doc = get_raw_artifact(store_db, artifact_id)
-    except Exception:
-        doc = None
+    docs = read_memo.setdefault("doc", {}) if read_memo is not None else {}
+    if artifact_id in docs:
+        doc = docs[artifact_id]
+    else:
+        try:
+            from mantle.db.backend import get_raw_artifact
+            doc = get_raw_artifact(store_db, artifact_id)
+        except Exception:
+            doc = None
+        if read_memo is not None:
+            docs[artifact_id] = doc
     if not doc:
         raise HTTPException(status_code=404, detail="Not found")
 
@@ -1502,7 +1580,9 @@ def check_access(
     if reach is not None:
         try:
             inside = within_job_reach(store_db, artifact_id, action, doc, reach,
-                                      reach_actions_of(auth), reach_by_of(auth))
+                                      reach_actions_of(auth), reach_by_of(auth),
+                                      edge_memo=read_memo.setdefault("edges", {})
+                                      if read_memo is not None else None)
         except db_store.OriginChainUnterminated:
             inside = False
         if not inside:
@@ -1532,7 +1612,8 @@ def check_access(
         # through it, and another path may still reach.
         for resource in db_store.light_cone(
                 store_db, artifact_id, action,
-                root_id=doc.get("root_id") or artifact_id, cut=_denied_at):
+                root_id=doc.get("root_id") or artifact_id, cut=_denied_at,
+                edge_memo=read_memo.setdefault("edges", {}) if read_memo is not None else None):
             if resource not in own and _denied_at(resource):
                 continue
             held = _check_grants(resource)
@@ -1596,19 +1677,30 @@ def check_access(
 
 
 def allowed_actions(auth: AuthContext, artifact_id: str, store_db: Database, *,
-                    grant_memo: Optional[Dict[str, list]] = None) -> List[str]:
+                    grant_memo: Optional[Dict[str, list]] = None,
+                    read_memo: Optional[Dict[str, dict]] = None) -> List[str]:
     """Every action *auth* may take on *artifact_id*, in `ACTIONS` order.
 
     The same walk `check_access` makes, once per action, unwitnessed, so a client shows exactly
     the controls the caller may use and never decides that itself. A refusal of any kind leaves
     the action out.
+
+    Decided by the store's co-signed grants alone (`consult_origin=False`). The answer says which
+    controls to show and admits nothing: the act itself goes through `check_access`, which asks
+    Origin under threshold custody. Asking Origin here as well cost one round trip per action per
+    listed artifact, five or more for every member of a page.
+
+    The actions share one ``read_memo``, the caller's or a fresh one, so the document and the
+    edges above it are read once for all of them.
     """
     from mantle.attenuation import ACTIONS
+    if read_memo is None:
+        read_memo = {}
     out: List[str] = []
     for action in ACTIONS:
         try:
             check_access(auth, artifact_id, action, store_db, grant_memo=grant_memo,
-                         witness=False)
+                         read_memo=read_memo, consult_origin=False, witness=False)
         except HTTPException:
             continue
         out.append(action)

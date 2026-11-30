@@ -1392,6 +1392,9 @@ class _FakeResolver:
         _FakeResolver.seen_actions.append(action)
         return set(self.by_action.get(action, set()))
 
+    def sorted_last(self, principal_id, action="read", **kwargs):
+        return None
+
 
 class TestListVisibleActionFilter:
     """The assign-to-collection picker requests `?action=create` so read-only
@@ -1404,7 +1407,7 @@ class TestListVisibleActionFilter:
         _FakeResolver.seen_actions = []
         with patch("mantle.search.mantle.lightcone.LightConeResolver", _FakeResolver), patch(
             "mantle.routers.artifacts_router._hydrate_batch",
-            side_effect=lambda db, ids: {aid: {"id": aid} for aid in ids},
+            side_effect=lambda db, ids, **kw: {aid: {"id": aid} for aid in ids},
         ):
             r = await client.get("/artifacts/visible?action=create")
         assert r.status_code == 200
@@ -1421,7 +1424,7 @@ class TestListVisibleActionFilter:
         _FakeResolver.seen_actions = []
         with patch("mantle.search.mantle.lightcone.LightConeResolver", _FakeResolver), patch(
             "mantle.routers.artifacts_router._hydrate_batch",
-            side_effect=lambda db, ids: {aid: {"id": aid} for aid in ids},
+            side_effect=lambda db, ids, **kw: {aid: {"id": aid} for aid in ids},
         ):
             r = await client.get("/artifacts/visible")
         assert r.status_code == 200

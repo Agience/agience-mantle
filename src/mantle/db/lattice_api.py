@@ -13,7 +13,8 @@ import hashlib
 import json
 import logging
 import os
-from typing import Any, Dict, Optional, Type, TypeVar
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional, Type, TypeVar
 
 #: Module logger. `query_documents(unreadable="skip")` is the only user: a skipped document is a
 #: fact the store noticed and the caller may not repeat, so it is said once here as well.
@@ -297,7 +298,8 @@ def create_artifact(db: LatticeDatabase, entity: ArtifactEntity, *,
                     own_key: bool = False) -> ArtifactEntity:
     """Write a new artifact. A type with `on_create` field rules takes its values from the
     artifacts its collection is edged to, in the same transaction as the write
-    (`services.on_create`). The create is announced once it commits.
+    (`services.on_create`). A type that declares its fields refuses a create they refuse
+    (`on_create.guard_types`). The create is announced once it commits.
 
     ``own_key`` makes the artifact its own seal boundary: its content is keyed under its own key,
     not its collection's, so a reach to it opens that key and no other in its collection. Only
@@ -316,11 +318,13 @@ def create_artifact(db: LatticeDatabase, entity: ArtifactEntity, *,
     if rules:
         with db.conn.write():
             after_put = on_create.apply_on_create(db, entity, rules)
+            on_create.guard_types(db, entity)
             db.artifacts.put_artifact(to_lattice_doc(entity))
             for step in after_put:
                 step()
             _after_commit(db, lambda: _boundary.emit_artifact_change(entity, "artifact.created"))
     else:
+        on_create.guard_types(db, entity)
         db.artifacts.put_artifact(to_lattice_doc(entity))
         _after_commit(db, lambda: _boundary.emit_artifact_change(entity, "artifact.created"))
     from mantle.services.content_crypto import mint_holder_key
@@ -406,6 +410,72 @@ def _content_changed(db: LatticeDatabase, entity: ArtifactEntity) -> bool:
     return _boundary.versioned_view(before) != _boundary.versioned_view(after)
 
 
+class VersionMismatch(Exception):
+    """An `If-Match` precondition that does not hold: the artifact is not at the version named.
+    `current` is its version tag now, or None when it is absent."""
+
+    def __init__(self, current: Optional[str]):
+        super().__init__("the artifact is not at the version named")
+        self.current = current
+
+
+def version_tag(db: LatticeDatabase, artifact_id: str) -> Optional[str]:
+    """The artifact's version as a strong entity tag, or None when it is absent.
+
+    Every authored write gives the row a new `(_origin, _seq)`, so the tag moves exactly when the
+    row is rewritten. It is a digest of that pair, quoted, so it names a version and says nothing
+    about the node that wrote it. A change to the artifact's edges alone does not move it."""
+    v = db.artifacts.version_of(artifact_id)
+    if v is None:
+        return None
+    raw = "%s:%s" % (v[0] or "", v[1] if v[1] is not None else "")
+    return '"%s"' % hashlib.blake2b(raw.encode("utf-8"), digest_size=12).hexdigest()
+
+
+def _version_in(tag: str) -> str:
+    """The version a listed tag names, as `version_tag` writes it.
+
+    A compressing proxy rewrites the tag of the response it encodes: it weakens it (`W/"v"`) or
+    appends the coding (`"v-gzip"`), and passes `If-Match` back unchanged. Mantle issues only
+    strong hex digests, which hold no `-`, so either form names version `v`."""
+    if tag.startswith("W/"):
+        tag = tag[2:]
+    inner = tag.strip('"').split("-", 1)[0]
+    return '"%s"' % inner
+
+
+def tag_matches(header: str, current: Optional[str]) -> bool:
+    """Whether an `If-Match` header holds for `current` (RFC 9110 13.1.1): `*` holds for any
+    artifact that exists, else one of the listed tags names its version. A tag a proxy weakened
+    or suffixed with its coding names the version it was read at (`_version_in`), so a write
+    through a compressing proxy holds exactly when the same write sent direct would."""
+    if current is None:
+        return False
+    tags = [t.strip() for t in str(header).split(",") if t.strip()]
+    return "*" in tags or any(_version_in(t) == current for t in tags)
+
+
+@contextmanager
+def if_match(db: LatticeDatabase, artifact_id: str, header: Optional[str]):
+    """One write transaction in which the artifact is at the version `header` names.
+
+    The check and every write made inside the block commit together under the store's write lock,
+    so of two writers holding the same tag exactly one gets through; the other gets
+    `VersionMismatch` and nothing it did is written.
+
+    `header=None` checks nothing and opens no transaction: the writes inside run as they would
+    outside the block, each store call its own outermost write, so a call that changes reach is
+    co-signed by Origin with no lock held."""
+    if header is None:
+        yield
+        return
+    with db.conn.write():
+        current = version_tag(db, artifact_id)
+        if not tag_matches(header, current):
+            raise VersionMismatch(current)
+        yield
+
+
 def update_artifact(db: LatticeDatabase, entity: ArtifactEntity) -> ArtifactEntity:
     """Write `entity` over its live version. When its content changes — the body or the title — the
     version it replaces is kept, archived, and the live one names it as its `parent_id`; every other
@@ -413,6 +483,7 @@ def update_artifact(db: LatticeDatabase, entity: ArtifactEntity) -> ArtifactEnti
     on create keep their value, and its `on_update` stamps are written (`on_create.guard_update`)."""
     from mantle.services import on_create
     on_create.guard_update(db, entity)
+    on_create.guard_types(db, entity, update=True)
     db.artifacts.put_artifact(to_lattice_doc(entity), new_version=_content_changed(db, entity))
     _boundary.emit_artifact_change(entity, "artifact.updated")
     return entity
@@ -791,6 +862,8 @@ def add_artifact_to_collection(db: LatticeDatabase, collection_id: str, root_id:
             # A typed link keeps the default it always had; containment is the creation edge
             # only for a root that has none.
             origin = relationship is not None or get_origin_parent(db, root_id) is None
+    from mantle.services import on_create
+    on_create.guard_edge(db, collection_id, root_id, relationship)    # a refusal is raised, not False
     try:
         db.graph.add_edge(collection_id, root_id, _stored_label(relationship),
                           {"order_key": order_key, "is_origin": bool(origin),
@@ -919,31 +992,83 @@ def list_collection_artifacts(db: LatticeDatabase, collection_id: str, *,
     version anywhere (a cross-collection link), else, with `include_archived`, the newest version
     in this collection, else the newest anywhere (an archived artifact linked in from elsewhere). Each dict carries `order_key` / `origin` / `propagate` / `relationship`
     from the edge; sorted by order_key."""
-    out = []
-    for e in _membership_edges(db, collection_id):
-        root = e.get("dst")
-        versions = _versions(db, root)
-        in_coll = [v for v in versions if v.get("collection_id") == collection_id]
-        live = [v for v in versions if state_of(v) != "archived"]
-        newest = in_coll or versions
-        chosen = (_current_in(versions, collection_id)
-                  or (live[-1] if live else None)
-                  or (newest[-1] if newest and include_archived else None))
-        if chosen is None:
-            continue
-        if not include_archived and state_of(chosen) == "archived":
-            continue
-        d = {k: v for k, v in chosen.items() if k not in _LATTICE_INTERNAL}
-        # Non-strict on the list path: one undecryptable row must not fail the page —
-        # its content drops (visibly incomplete), never ciphertext dressed as content.
-        _boundary.decrypt_artifact_content(d, strict=False)
-        d["order_key"] = _eprop(e, "order_key")
-        d["origin"] = bool(_eprop(e, "is_origin"))
-        d["propagate"] = _prop_mask(e)
-        d["relationship"] = _shown_label(e)
-        out.append(d)
-    out.sort(key=lambda d: (d.get("order_key") is None, d.get("order_key") or ""))
-    return out
+    return list(iter_collection_artifacts(db, collection_id, include_archived=include_archived))
+
+
+#: Lineages read per store statement while walking a container's members.
+MEMBER_CHUNK = 100
+
+
+def iter_collection_artifacts(db: LatticeDatabase, collection_id: str, *,
+                              include_archived: bool = False,
+                              relationship: Optional[Callable[[Optional[str]], bool]] = None,
+                              decrypt: bool = True) -> Iterator[Dict[str, Any]]:
+    """`list_collection_artifacts` one member at a time, in order_key order.
+
+    The edges are sorted first, from their own props, so a caller that stops after one page pays
+    for that page: lineages are read `MEMBER_CHUNK` roots per statement as the walk reaches them.
+    `relationship` filters on the edge's shown label before any lineage is read. With
+    `decrypt=False` the content stays sealed and the caller opens the rows it keeps with
+    `decrypt_listed`."""
+    edges = [e for e in _membership_edges(db, collection_id)
+             if relationship is None or relationship(_shown_label(e))]
+    edges.sort(key=lambda e: (_eprop(e, "order_key") is None, _eprop(e, "order_key") or ""))
+    for i in range(0, len(edges), MEMBER_CHUNK):
+        part = edges[i:i + MEMBER_CHUNK]
+        chosen = db.artifacts.newest_of_many([e.get("dst") for e in part],
+                                             _member_pick(collection_id, include_archived))
+        for e in part:
+            root = e.get("dst")
+            d = _member_doc(e, chosen.get(str(root)) if root else None, include_archived)
+            if d is None:
+                continue
+            if decrypt:
+                decrypt_listed(d)
+            yield d
+
+
+def decrypt_listed(d: Dict[str, Any]) -> None:
+    """Open a listed member's content in place. Non-strict on the list path: one undecryptable
+    row must not fail the page. Its content drops (visibly incomplete), never ciphertext dressed
+    as content."""
+    _boundary.decrypt_artifact_content(d, strict=False)
+
+
+def _member_pick(collection_id: str, include_archived: bool):
+    """The member version out of a lineage walked newest first: the newest non-archived version
+    in this collection, else the newest live version anywhere, else (with `include_archived`) the
+    newest version in this collection, else the newest. The walk stops at the first match, so a
+    member whose newest version is live here costs one parsed doc."""
+    def pick(docs):
+        live = here = first = None
+        for v in docs:
+            first = first or v
+            archived = state_of(v) == "archived"
+            inside = v.get("collection_id") == collection_id
+            if inside and not archived:
+                return v
+            if live is None and not archived:
+                live = v
+            if here is None and inside:
+                here = v
+        if live is not None:
+            return live
+        return (here or first) if include_archived else None
+    return pick
+
+
+def _member_doc(e: dict, chosen: Optional[Dict[str, Any]],
+                include_archived: bool) -> Optional[Dict[str, Any]]:
+    if chosen is None:
+        return None
+    if not include_archived and state_of(chosen) == "archived":
+        return None
+    d = {k: v for k, v in chosen.items() if k not in _LATTICE_INTERNAL}
+    d["order_key"] = _eprop(e, "order_key")
+    d["origin"] = bool(_eprop(e, "is_origin"))
+    d["propagate"] = _prop_mask(e)
+    d["relationship"] = _shown_label(e)
+    return d
 
 
 _UNLISTED_LABELS = frozenset({_CONTAINS, "context"})
@@ -1007,6 +1132,21 @@ def list_links(db: LatticeDatabase, artifact_id: str, *, direction: str = "both"
         out.append((side, e.get("label") or "", str(other), d))
     out.sort(key=lambda r: r[:3])
     return [r[3] for r in out]
+
+
+def out_links_many(db: LatticeDatabase, ids) -> dict:
+    """The typed links each of `ids` holds, as `{id: [(relationship, other end's root id)]}`, in
+    (relationship token, other end) order. One edge walk per id and no read of the other ends, so
+    a page of artifacts can carry its links in one call. Nothing here authorizes; the caller
+    filters the other ends by read."""
+    out = {}
+    for i in dict.fromkeys(str(x) for x in ids):
+        picked = sorted(((e.get("label") or "", str(e.get("dst")), _shown_label(e))
+                         for e in db.graph.edges_of(i, direction="out") or []
+                         if e.get("label") not in _UNLISTED_LABELS and e.get("dst")),
+                        key=lambda r: r[:2])
+        out[i] = [(name, dst) for _t, dst, name in picked]
+    return out
 
 
 def count_other_containers_for_root(db: LatticeDatabase, root_id: str,
@@ -1188,7 +1328,8 @@ class OriginChainUnterminated(RuntimeError):
 
 
 def light_cone(db: LatticeDatabase, artifact_id: str, action: str, *,
-               root_id: Optional[str] = None, cut=None, ceiling: int = ORIGIN_WALK_CEILING):
+               root_id: Optional[str] = None, cut=None, ceiling: int = ORIGIN_WALK_CEILING,
+               edge_memo: Optional[dict] = None):
     """Every resource a grant could sit on to reach `artifact_id` under `action`, nearest first
     (BUG-074, John 2026-11-14).
 
@@ -1199,6 +1340,10 @@ def light_cone(db: LatticeDatabase, artifact_id: str, action: str, *,
     mask, never the kind of edge. A node `cut(node)` is true of (a deny) is yielded but not walked
     past: it cuts the paths through it, and every other path still stands. A walk that does not
     terminate within `ceiling` nodes raises, as `origin_chain` does.
+
+    `edge_memo` caches each node's inbound `contains` edges for one request, so the walks of one
+    page share the reads of the container and its ancestors. It caches the edges, never a verdict:
+    every mask is still tested against this walk's action.
     """
     first = str(artifact_id)
     seen = {first}
@@ -1220,12 +1365,17 @@ def light_cone(db: LatticeDatabase, artifact_id: str, action: str, *,
         for node in frontier:
             if cut is not None and cut(node):
                 continue
-            try:
-                edges = db.graph.edges_of(node, label=_CONTAINS, direction="in") or []
-            except EdgesTruncated:
-                raise
-            except Exception:  # noqa: BLE001 — an unreadable edge set under-reaches: fail-closed
-                edges = []
+            if edge_memo is not None and node in edge_memo:
+                edges = edge_memo[node]
+            else:
+                try:
+                    edges = db.graph.edges_of(node, label=_CONTAINS, direction="in") or []
+                except EdgesTruncated:
+                    raise
+                except Exception:  # noqa: BLE001 — an unreadable edge set under-reaches: fail-closed
+                    edges = []
+                if edge_memo is not None:
+                    edge_memo[node] = edges
             for e in edges:
                 src = e.get("src")
                 if not src or not _propagates(_prop_mask(e), action):
@@ -1241,6 +1391,52 @@ def light_cone(db: LatticeDatabase, artifact_id: str, action: str, *,
                 yield src
                 nxt.append(src)
         frontier = nxt
+
+
+def _frontier_edges(db: LatticeDatabase, frontier: list, direction: str = "out") -> Dict[str, list]:
+    """The containment edges out of (or into) a whole BFS frontier in one batched read, keyed by
+    node. Empty when the graph store has no batched read or the batched read fails for a reason
+    other than truncation; the caller then reads those nodes one at a time."""
+    many = getattr(db.graph, "edges_of_many", None)
+    if many is None:
+        return {}
+    try:
+        return many(frontier, label=_CONTAINS, direction=direction)
+    except EdgesTruncated:
+        raise
+    except Exception:
+        return {}
+
+
+def origin_neighbours(db: LatticeDatabase, nodes: list, action: str, *,
+                      direction: str = "out") -> Dict[str, List[str]]:
+    """One level of the light cone around *nodes*: for each node, the nodes one origin
+    containment edge away whose `propagate` mask carries *action*. `out` gives the members a grant
+    on the node reaches; `in` gives the containers whose grant reaches the node.
+
+    One batched read for the level, the same edge rule as `list_origin_descendants`, and the same
+    failure rules: a truncated read raises, any other unreadable edge set reads as no edges, which
+    under-reaches."""
+    end = "dst" if direction == "out" else "src"
+    level = _frontier_edges(db, nodes, direction)
+    out: Dict[str, List[str]] = {}
+    for node in nodes:
+        try:
+            edges = level[node] if node in level else (
+                db.graph.edges_of(node, label=_CONTAINS, direction=direction) or [])
+        except EdgesTruncated:
+            raise
+        except Exception:
+            edges = []
+        near = []
+        for e in edges:
+            if not _eprop(e, "is_origin") or not _propagates(_prop_mask(e), action):
+                continue
+            other = e.get(end)
+            if other:
+                near.append(str(other))
+        out[node] = near
+    return out
 
 
 def list_origin_descendants(db: LatticeDatabase, root_ids: list, action: str) -> set:
@@ -1271,28 +1467,15 @@ def list_origin_descendants(db: LatticeDatabase, root_ids: list, action: str) ->
     out: set = set()
     while True:
         nxt = []
-        for node in frontier:
-            try:
-                edges = db.graph.edges_of(node, label=_CONTAINS, direction="out") or []
-            except EdgesTruncated:
-                # Raised rather than swallowed. This walk is the light cone: `lightcone.resolve`
-                # seeds from it and hands the result to `OracleService` to derive content keys.
-                # `except Exception: continue` suits an unreadable edge row, where dropping a node
-                # under-reaches and is fail-closed; a truncated read means "there are more members
-                # and I did not look at them", and continuing past it
-                # produces an authorization answer that is quietly different from the one the graph
-                # supports. Nothing above this can distinguish that from a genuinely small
-                # container, so it has to travel.
-                raise
-            except Exception:
-                continue
-            for e in edges:
-                if not _eprop(e, "is_origin"):
-                    continue
-                if not _propagates(_prop_mask(e), action):
-                    continue                       # prune: the whole subtree behind this edge
-                dst = e.get("dst")
-                if not dst or dst in seen:
+        # `origin_neighbours` raises a truncated read rather than swallowing it. This walk is the
+        # light cone: `lightcone.resolve` seeds from it and hands the result to `OracleService` to
+        # derive content keys. Dropping an unreadable edge row under-reaches, which is fail-closed;
+        # a truncated read means "there are more members and I did not look at them", and going
+        # on past it gives an authorization answer different from the one the graph supports.
+        # Nothing above this can tell that from a small container, so it has to travel.
+        for node, near in origin_neighbours(db, frontier, action).items():
+            for dst in near:
+                if dst in seen:
                     continue
                 seen.add(dst)
                 out.add(dst)
@@ -1537,18 +1720,38 @@ def update_grant(db: LatticeDatabase, entity: Any) -> Any:
     return entity
 
 
+def _grant_docs_by_pair(db: LatticeDatabase, grantee_id: str, resource_id: str) -> list:
+    """Grant docs naming both `grantee_id` and `resource_id`, matched in SQL.
+
+    Seeking by `grantee_id` alone and filtering the resource in Python parses every grant the
+    principal holds, and a principal that creates artifacts holds one per artifact: listing a
+    700-member container it made parsed about a million grant docs. Matching both fields in SQL
+    parses only the grants on this one resource for this one principal."""
+    if not grantee_id or not resource_id:
+        return []
+    try:
+        rows = db.artifacts.list_by_doc_fields(
+            content_type=_GRANT_CT, fields={"resource_id": resource_id, "grantee_id": grantee_id},
+            limit=_GRANT_SEEK_CEILING)
+    except (AttributeError, ValueError):
+        rows = None
+    if rows is not None and len(rows) < _GRANT_SEEK_CEILING:
+        return rows
+    return [d for d in _grant_docs_by(db, "grantee_id", grantee_id)
+            if d.get("resource_id") == resource_id]
+
+
 def get_active_grants_for_principal_resource(db: LatticeDatabase, grantee_id: str,
                                              resource_id: str) -> list:
     """The direct grants one principal holds on one resource — the light-cone hot path.
 
-    Seeks by `grantee_id` rather than by `resource_id` because a principal's grant count is
-    bounded by what that person was given, while a resource's is bounded by how widely it was
-    shared; the former is the smaller and steadier of the two.
+    Matches both fields in SQL (`_grant_docs_by_pair`), so the cost is the grants this
+    principal holds on this resource, not every grant it holds.
 
     An invite is no principal's grant until it is claimed, whatever its grantee id says (the
     claim token's hash, which no principal id matches): the light-cone verifier reads only
     principal grants, and so does this."""
-    return [from_lattice_doc(d, GrantEntity) for d in _grant_docs_by(db, "grantee_id", grantee_id)
+    return [from_lattice_doc(d, GrantEntity) for d in _grant_docs_by_pair(db, grantee_id, resource_id)
             if d.get("state") == "active"
             and d.get("resource_id") == resource_id
             and d.get("grantee_type") != "invite"
@@ -2112,6 +2315,7 @@ __all__ = [
     "origin_chain", "OriginChainUnterminated", "ORIGIN_WALK_CEILING",
     "set_edge_order_key", "reorder_collection_artifacts", "move_members_before",
     "list_collection_artifacts",
+    "iter_collection_artifacts", "decrypt_listed",
     "count_other_containers_for_root",
     "GrantEntity",
     "create_grant", "get_grant_by_id", "update_grant",

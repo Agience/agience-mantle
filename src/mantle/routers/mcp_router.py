@@ -120,7 +120,10 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "get_artifact",
         "title": "Get an artifact",
-        "description": "Read one artifact by id, including its context and provenance.",
+        "description": (
+            "Read one artifact by id, including its context and provenance. `version` is the "
+            "tag `update_artifact` takes as `if_match` to write only over this version."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {"artifact_id": {"type": "string"}},
@@ -141,6 +144,18 @@ TOOLS: List[Dict[str, Any]] = [
                           "description": "Page size."},
                 "offset": {"type": "integer", "default": 0, "minimum": 0,
                            "description": "How many children to skip."},
+                "state": {"type": "string", "enum": ["live", "archived"], "default": "live",
+                          "description": (
+                              "`live` lists the members a reader works with; `archived` lists only "
+                              "the archived ones. A live listing skips archived members before any "
+                              "per-member work, so archiving finished members keeps it fast."
+                          )},
+                "with_links": {"type": "boolean", "default": False,
+                               "description": (
+                                   "Give each item `links`: the typed links it holds, each "
+                                   "`{relationship, id}`, leaving out any whose other end you "
+                                   "may not read."
+                               )},
             },
             "required": ["artifact_id"],
             "additionalProperties": False,
@@ -226,6 +241,21 @@ TOOLS: List[Dict[str, Any]] = [
                         "artifact."
                     ),
                 },
+                "source_artifact_id": {
+                    "type": "string",
+                    "description": (
+                        "Link this existing artifact into `container_id` instead of writing a new "
+                        "one. The result is the linked artifact; nothing is created."
+                    ),
+                },
+                "relationship": {
+                    "type": "string", "pattern": r"^[A-Za-z0-9_.:-]{1,64}$",
+                    "description": (
+                        "With `source_artifact_id`: the typed link's name, what the linked "
+                        "artifact is to `container_id`. A typed link is not a member and grants "
+                        "nothing."
+                    ),
+                },
                 "vector": {
                     "type": "array", "items": {"type": "number"},
                     "description": (
@@ -303,6 +333,15 @@ TOOLS: List[Dict[str, Any]] = [
                     "description": "Replacement embedding. Requires `space_id` alongside it.",
                 },
                 "space_id": {"type": "string"},
+                "if_match": {
+                    "type": "string",
+                    "description": (
+                        "Write only if the artifact is still at this `version` (from "
+                        "`get_artifact` or an earlier update), else the call fails 412 naming "
+                        "the current version and nothing is written. Of two writers holding "
+                        "one version, exactly one wins. `*` matches any stored artifact."
+                    ),
+                },
             },
             "required": ["artifact_id"],
             "additionalProperties": False,
@@ -332,6 +371,47 @@ TOOLS: List[Dict[str, Any]] = [
                 },
             },
             "required": ["artifact_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_links",
+        "title": "List an artifact's typed links",
+        "description": (
+            "The typed links at an artifact: `out` the links it holds, `in` the links that point "
+            "at it, `both` (the default) the two. Each item is the artifact at the other end, "
+            "with `relationship` and `direction`. Only what you may read is listed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "artifact_id": {"type": "string"},
+                "direction": {"type": "string", "enum": ["in", "out", "both"], "default": "both"},
+                "relationship": {"type": "string", "pattern": r"^(\*|[A-Za-z0-9_.:-]{1,64})$",
+                                 "description": "Only links with this name (and its `name.` "
+                                                "sub-names), or `*` for every link."},
+                "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000},
+                "offset": {"type": "integer", "default": 0, "minimum": 0},
+            },
+            "required": ["artifact_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "remove_links",
+        "title": "Remove an artifact's typed links",
+        "description": (
+            "Remove the typed links the artifact holds with this relationship (and its `name.` "
+            "sub-names). No member is detached and nothing linked is archived. Needs evict on "
+            "the artifact."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "artifact_id": {"type": "string"},
+                "relationship": {"type": "string", "pattern": r"^[A-Za-z0-9_.:-]{1,64}$"},
+            },
+            "required": ["artifact_id", "relationship"],
             "additionalProperties": False,
         },
     },
@@ -492,14 +572,30 @@ async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
             store_db=store_db,
         )
     if name == "get_artifact":
-        return await artifacts.read_artifact(
-            artifact_id=args["artifact_id"], auth=auth, store_db=store_db,
+        # MCP carries no headers, so the `ETag` the handler sets rides in the result as `version`.
+        response = Response()
+        body = await artifacts.read_artifact(
+            artifact_id=args["artifact_id"], response=response, auth=auth, store_db=store_db,
         )
+        return _with_version(body, response)
     if name == "get_children":
         return await artifacts.list_children(
             artifact_id=args["artifact_id"], request=request,
             content_type=args.get("content_type"), workspace_id=None,
+            state="archived" if args.get("state") == "archived" else "live",
             limit=int(args.get("limit", 100)), offset=int(args.get("offset", 0)),
+            with_links=args.get("with_links") is True, auth=auth, store_db=store_db,
+        )
+    if name == "list_links":
+        return await artifacts.list_links(
+            artifact_id=args["artifact_id"], direction=args.get("direction", "both"),
+            relationship=args.get("relationship"),
+            limit=int(args.get("limit", 100)), offset=int(args.get("offset", 0)),
+            store_db=store_db, auth=auth,
+        )
+    if name == "remove_links":
+        return await artifacts.remove_links(
+            artifact_id=args["artifact_id"], relationship=args["relationship"],
             auth=auth, store_db=store_db,
         )
     if name == "create_artifact":
@@ -527,13 +623,17 @@ async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
         # Same split as the REST body: `artifact_id` is a path parameter over HTTP, so it comes
         # out of `args` before what remains is validated as the request model, exactly as
         # FastAPI's own path/body split does for `PATCH /artifacts/{artifact_id}`.
+        # `if_match` is the `If-Match` header over HTTP, so it comes out of `args` the same way.
         rest = dict(args)
         artifact_id = rest.pop("artifact_id")
-        return await artifacts.update_artifact(
+        if_match = rest.pop("if_match", None)
+        response = Response()
+        body = await artifacts.update_artifact(
             artifact_id=artifact_id,
             body=artifacts.UpdateArtifactRequest(**rest),
-            auth=auth, store_db=store_db,
+            response=response, auth=auth, store_db=store_db, if_match=if_match,
         )
+        return _with_version(body, response)
     if name == "delete_artifact":
         return await artifacts.delete_artifact(
             artifact_id=args["artifact_id"], cascade=bool(args.get("cascade", False)),
@@ -548,6 +648,14 @@ async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
             body=artifacts.ArtifactRecallRequest(**args), auth=auth, store_db=store_db,
         )
     raise KeyError(name)
+
+
+def _with_version(body: Any, response: Response) -> Any:
+    """The result with the `ETag` the handler set, as `version`."""
+    tag = response.headers.get("ETag")
+    if tag and isinstance(body, dict):
+        body = {**body, "version": tag}
+    return body
 
 
 # ── the endpoint ──────────────────────────────────────────────────────────────────────────────
@@ -633,8 +741,12 @@ async def _dispatch(msg: Dict[str, Any], *, auth: AuthContext, store_db: Databas
             # ("fix the request") and 503 ("this node is not configured for that") ask the caller
             # for different things.
             logger.info("mcp tool %s refused: %s %s", name, e.status_code, e.detail)
+            text = f"{e.status_code}: {e.detail}"
+            current = (e.headers or {}).get("ETag")
+            if e.status_code == 412 and current:
+                text += f" Current version: {current}"
             return _result(req_id, {
-                "content": [{"type": "text", "text": f"{e.status_code}: {e.detail}"}],
+                "content": [{"type": "text", "text": text}],
                 "isError": True,
             })
         except Exception as e:                      # noqa: BLE001 - surfaced as a TOOL error, below
@@ -644,12 +756,12 @@ async def _dispatch(msg: Dict[str, Any], *, auth: AuthContext, store_db: Databas
                 "isError": True,
             })
         data = _jsonable(data)
-        # The observation is recorded here, the one place all seven tools meet.
+        # The observation is recorded here, the one place every tool meets.
         # Every tool reaches its answer through `_call_tool` above and leaves through this line, so
         # one emit is complete coverage of the MCP surface by construction — the same argument the
         # change feed makes for `db.doc_boundary.emit_artifact_change`. Per-tool emits would be
-        # seven places to forget, and `tests/test_observation_events.py` asserts this one covers
-        # all seven rather than trusting that it does.
+        # a place per tool to forget, and `tests/test_observation_events.py` asserts this one covers
+        # them all rather than trusting that it does.
         #
         # AFTER `_jsonable`, not before: the observation should describe what the caller was
         # actually handed, and that is this shape. It is also why the refusal paths above do not
@@ -706,7 +818,7 @@ def _schema_violation(name: str, args: Dict[str, Any]) -> Optional[str]:
 def _results_of(data: Any) -> Any:
     """The artifacts a tool answered with, out of that tool's own response shape.
 
-    Four shapes, because the seven tools genuinely have four: a recall envelope (`hits`), a list
+    Four shapes, because the tools genuinely have four: a recall envelope (`hits`), a list
     envelope (`result`), a bare list, and a single artifact. Anything else contributes no
     descriptors rather than guessing — an observation that names the wrong artifacts is worse than
     one that names none.

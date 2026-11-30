@@ -532,8 +532,9 @@ class ThresholdMasterKeyStore:
                 f"because generating a replacement would overwrite it: {exc}") from exc
 
     #: A requester's verdict on a key, from Origin, is reused at most this long (architecture
-    #: §51: the verdict memo bounds post-revocation validity).
-    VERDICT_TTL_S = 30.0
+    #: §51: the verdict memo bounds post-revocation validity). The same five minutes as an
+    #: allowed action (`authority_ledger.VERDICT_TTL_S`, John, 2026-11-24).
+    VERDICT_TTL_S = 300.0
 
     def verdict(self, principal_id: str, *, collection_id: Optional[str] = None,
                 artifact_id: Optional[str] = None) -> None:

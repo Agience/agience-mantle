@@ -104,6 +104,15 @@ def _reset_acting_principal():
         _acting.reset(token)
 
 
+@pytest.fixture(autouse=True)
+def _settle_the_light_cone_shadow():
+    """Let a light-cone shadow check finish inside the test that started it, so it never reads a
+    store or a patch the next test owns."""
+    yield
+    from mantle.search.mantle.lightcone import shadow_settle
+    shadow_settle()
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _init_test_encryption_key():
     """Initialize the platform KEK with a test value, so the key oracle and the
@@ -587,3 +596,22 @@ def _no_authority_ledger_leaks():
 
     yield
     reach_journal.uninstall()
+
+
+from mantle.db import backend as _backend  # noqa: E402
+
+#: The names `db.backend` defines itself; every other name it hands through to `db.lattice_api`.
+_BACKEND_OWN = frozenset(vars(_backend))
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_teardown(item, nextitem):
+    """A delegated `db.backend` name a test patches ends with that test.
+
+    `monkeypatch.setattr(backend, name, ...)` on a name `backend` hands through to `lattice_api`
+    saves what the delegation returned and, on undo, writes it into `backend` itself: from then on
+    `backend` keeps that value, a stand-in included, and no longer follows `lattice_api`. Dropping
+    every such name after all fixtures are torn down restores the delegation."""
+    yield
+    for name in set(vars(_backend)) - _BACKEND_OWN:
+        delattr(_backend, name)

@@ -71,3 +71,21 @@ def test_mantle_answers_the_grants_for_every_doc_the_inbox_included():
                       return_value=["read", "update", "delete"]):
         artifacts_router._attach_allowed_actions(object(), _user(), docs)
     assert all(d["allowed_actions"] == ["read", "update", "delete"] for d in docs)
+
+
+def test_the_answer_asks_origin_nothing_and_the_act_still_does():
+    """Under threshold custody the answer is the store's alone: it admits nothing, and asking
+    Origin once per action per listed member is what a Board page spent its time on."""
+    db = _lattice_with({"_key": "a-1", "root_id": "a-1"})
+    grants = _grants_side_effect({"a-1": [_make_grant("a-1", "read", "update")]})
+    with patch(_STORE_GRANTS, side_effect=grants), patch(_STORE_PARENT, return_value=None), \
+            patch("mantle.services.authority_ledger.origin_allows", return_value=False) as ask:
+        assert allowed_actions(_user(), "a-1", db) == ["read", "update"]
+        assert not ask.called
+        try:
+            dependencies.check_access(_user(), "a-1", "update", db)
+        except Exception as exc:  # noqa: BLE001 — Origin refused: the act is refused
+            assert getattr(exc, "status_code", None) == 404
+        else:
+            raise AssertionError("an act Origin refuses went through")
+        assert ask.called

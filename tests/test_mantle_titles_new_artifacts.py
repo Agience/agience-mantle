@@ -49,6 +49,36 @@ def test_a_save_that_names_a_title_or_none_is_left_alone():
     assert new_titles.title_on_save(None, "body", {}) is None
 
 
+def test_a_blanked_title_with_no_line_follows_the_content_saved_after_it():
+    """The title lands before the content (B-1651): the blank title keeps the shown one, marked,
+    and the content save that follows names it by its first line."""
+    fresh = {"context": json.dumps({"title": "Untitled Markdown"}), "content": ""}
+    kept = json.loads(new_titles.title_on_save(json.dumps({"title": ""}), None, fresh))
+    assert kept["title"] == "Untitled Markdown"
+    assert kept[new_titles.TITLE_FOLLOWS_CONTENT] is True
+    stored = {"context": json.dumps(kept), "content": ""}
+    sent = json.dumps({"title": "Untitled Markdown"})
+    out = json.loads(new_titles.title_on_save(sent, "Named from content\nsecond line", stored))
+    assert out == {"title": "Named from content"}
+    out = json.loads(new_titles.title_on_save(None, "# Named\nmore", stored))
+    assert out == {"title": "Named"}
+
+
+def test_a_marked_title_stays_until_a_line_comes_or_the_writer_names_one():
+    marked = {"title": "Untitled Markdown", new_titles.TITLE_FOLLOWS_CONTENT: True}
+    stored = {"context": json.dumps(marked), "content": ""}
+    out = json.loads(new_titles.title_on_save(json.dumps({"title": "Untitled Markdown"}), "  \n", stored))
+    assert out == marked
+    out = json.loads(new_titles.title_on_save(json.dumps({"title": "Mine"}), "a line", stored))
+    assert out == {"title": "Mine"}
+    assert new_titles.title_on_save(None, "", stored) is None
+
+
+def test_a_title_with_a_line_carries_no_mark():
+    out = json.loads(new_titles.title_on_save(json.dumps({"title": ""}), "Plan", {}))
+    assert out == {"title": "Plan"}
+
+
 def test_a_title_from_content_is_cut():
     assert len(new_titles.title_from_content("x" * 200, "")) == new_titles.TITLE_FROM_CONTENT_MAX
 

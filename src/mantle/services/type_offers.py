@@ -17,7 +17,16 @@ out comes from the types it ``inherits``, then its major type's wildcard (``text
 
 Crystal holds the type registry. It publishes each persona's definitions here through
 ``PUT /type-definitions/{server}``, and each one is stored as a system-owned
-``application/vnd.agience.type+json`` artifact, so a restart reloads them from the store. Only
+``application/vnd.agience.type+json`` artifact, so a restart reloads them from the store.
+
+A type may also say what its artifacts hold, and every create and update is checked against it
+(`context_problems`, `edge_problem`). A field in ``fields`` may carry ``type`` (one of
+`FIELD_TYPES`), ``required``, ``immutable``, ``values`` (an enum's list) and ``min``/``max`` (an
+int's bounds); each key comes from the nearest type in the lineage that declares it, so a child
+type keeps what its parent requires. ``"closed": true`` refuses a field the lineage does not
+name. ``"edges": {label: [content types]}`` names the links an artifact of the type may make and
+the types each may point to (an empty list: any). A type that declares none of these is written
+as it always was. Only
 system-owned definitions are read: Mantle's create endpoint is label-blind, so a definition
 any user wrote would otherwise decide how everyone's artifacts are indexed (the boundary
 `services/issuers.py` draws for issuers).
@@ -104,6 +113,57 @@ TOKEN_FIELDS = ("hint", "acts", "reach", "actions", "ends")
 _TOKEN_PREFIX = re.compile(r"^[a-z]{2,8}_$")
 
 
+#: The kinds of value a field may declare with ``type``.
+FIELD_TYPES: Tuple[str, ...] = ("text", "int", "enum", "list", "reference")
+#: The keys of a field that say what it holds.
+TYPED_KEYS: Tuple[str, ...] = ("type", "required", "immutable", "values", "min", "max")
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _typed_problems(name: str, rule: dict) -> List[str]:
+    where, kind, problems = f"fields.{name}", rule.get("type"), []
+    if kind is not None and kind not in FIELD_TYPES:
+        problems.append(f"{where}.type is one of {', '.join(FIELD_TYPES)}")
+    for flag in ("required", "immutable"):
+        if flag in rule and not isinstance(rule[flag], bool):
+            problems.append(f"{where}.{flag} must be true or false")
+    values = rule.get("values")
+    if values is not None and (kind != "enum" or not isinstance(values, list) or not values
+                               or not all(isinstance(v, str) for v in values)):
+        problems.append(f"{where}.values lists an enum's strings, on an enum field")
+    elif kind == "enum" and values is None:
+        problems.append(f"{where} is an enum and names its values")
+    for bound in ("min", "max"):
+        if rule.get(bound) is not None and (kind != "int" or not _is_int(rule[bound])):
+            problems.append(f"{where}.{bound} must be a whole number, on an int field")
+    if _is_int(rule.get("min")) and _is_int(rule.get("max")) and rule["min"] > rule["max"]:
+        problems.append(f"{where}.min must not exceed max")
+    return problems
+
+
+def validate_shape(definition: Any) -> List[str]:
+    """The problems with a definition's type-level ``closed`` and ``edges``; empty when well formed."""
+    if not isinstance(definition, dict):
+        return []
+    problems = []
+    if "closed" in definition and not isinstance(definition["closed"], bool):
+        problems.append("closed must be true or false")
+    edges = definition.get("edges")
+    if edges is None:
+        return problems
+    if not isinstance(edges, dict):
+        return problems + ["edges must be an object"]
+    for label, targets in edges.items():
+        if not isinstance(label, str) or not label.strip():
+            problems.append("edges names each label")
+        elif not isinstance(targets, list) or not all(isinstance(t, str) and t.strip() for t in targets):
+            problems.append(f"edges.{label} must list the content types it may point to")
+    return problems
+
+
 def validate_field_rules(fields: Any) -> List[str]:
     """The problems with a ``fields`` block; empty when it is well formed.
 
@@ -129,6 +189,7 @@ def validate_field_rules(fields: Any) -> List[str]:
         if not isinstance(rule, dict):
             problems.append(f"fields.{name} must be an object")
             continue
+        problems += _typed_problems(name, rule)
         problems += _stamp_problems(name, rule.get("on_update"))
         on_create = rule.get("on_create")
         if on_create is None:
@@ -331,6 +392,146 @@ def _field_rules(content_type: Any, kind: str) -> Dict[str, dict]:
     return {name: dict(rule) for name, rule in resolved.items() if rule}
 
 
+def typed_fields(content_type: Any) -> Dict[str, dict]:
+    """``{field: {typed key: value}}`` for ``content_type``: each of a field's `TYPED_KEYS` from the
+    nearest type in its lineage that declares that key. Empty for a type with none."""
+    ct = _normalize(content_type)
+    if not ct:
+        return {}
+    resolved: Dict[str, dict] = {}
+    with _lock:
+        if not _definitions:
+            return {}
+        for link in _lineage(ct):
+            declared = (_definitions.get(link) or {}).get("fields")
+            if not isinstance(declared, dict) or validate_field_rules(declared):
+                continue
+            for name, rule in declared.items():
+                got = resolved.setdefault(name, {})
+                for key in TYPED_KEYS:
+                    if key in rule and key not in got:
+                        got[key] = copy.deepcopy(rule[key])
+    return {name: rule for name, rule in resolved.items() if rule}
+
+
+def _nearest(ct: str, key: str, valid: Any) -> Any:
+    """The nearest ``key`` in ``ct``'s lineage that ``valid`` accepts; None when none does."""
+    with _lock:
+        for link in _lineage(ct):
+            definition = _definitions.get(link) or {}
+            if key in definition and valid(definition[key]):
+                return definition[key]
+    return None
+
+
+def closed(content_type: Any) -> bool:
+    """Whether ``content_type`` refuses a field its lineage does not name (``"closed": true``)."""
+    ct = _normalize(content_type)
+    return bool(ct) and _nearest(ct, "closed", lambda v: isinstance(v, bool)) is True
+
+
+def known_fields(content_type: Any) -> set:
+    """Every field ``content_type``'s lineage names, in ``fields`` or ``context_schema``, and the
+    keys every artifact carries: ``content_type``, ``title``, ``description`` and what the server
+    writes (`mint_context.SERVER_OWNED_KEYS`)."""
+    from mantle.services.mint_context import SERVER_OWNED_KEYS
+    ct = _normalize(content_type)
+    names = {"content_type", "title", "description", *SERVER_OWNED_KEYS}
+    with _lock:
+        for link in _lineage(ct):
+            definition = _definitions.get(link) or {}
+            for block in ("fields", "context_schema"):
+                if isinstance(definition.get(block), dict):
+                    names.update(definition[block])
+    return names
+
+
+def is_typed(content_type: Any) -> bool:
+    """Whether a write of ``content_type`` is checked against what its type declares."""
+    return bool(typed_fields(content_type)) or closed(content_type)
+
+
+def _value_problem(name: str, rule: dict, value: Any) -> Optional[str]:
+    kind = rule.get("type")
+    if kind == "text" and not isinstance(value, str):
+        return f"{name} must be text"
+    if kind == "reference" and not isinstance(value, str):
+        return f"{name} must name an artifact by its id"
+    if kind == "list" and not isinstance(value, list):
+        return f"{name} must be a list"
+    if kind == "enum" and value not in (rule.get("values") or []):
+        return f"{name} must be one of {', '.join(rule.get('values') or [])}"
+    if kind == "int":
+        if not _is_int(value):
+            return f"{name} must be a whole number"
+        if rule.get("min") is not None and value < rule["min"]:
+            return f"{name} must be at least {rule['min']}"
+        if rule.get("max") is not None and value > rule["max"]:
+            return f"{name} must be at most {rule['max']}"
+    return None
+
+
+def _blank(value: Any) -> bool:
+    return value in (None, "")
+
+
+def context_problems(content_type: Any, ctx: Dict[str, Any],
+                     stored: Optional[Dict[str, Any]] = None) -> List[str]:
+    """What ``content_type`` refuses in a write of ``ctx``, each naming its field; empty when it
+    accepts it. ``stored`` is the context an update replaces (None for a create): an update is
+    checked on what it changes, so a field it leaves as it was stands as it was written."""
+    rules, shut = typed_fields(content_type), closed(content_type)
+    if not rules and not shut:
+        return []
+    update, before, problems = stored is not None, stored or {}, []
+    if shut:
+        known = known_fields(content_type)
+        problems += [f"{name} is not a field of {_normalize(content_type)}" for name in ctx
+                     if name not in known and not (update and name in before)]
+    for name, rule in rules.items():
+        value = ctx.get(name)
+        if update and value == before.get(name):
+            continue
+        if _blank(value):
+            if rule.get("required") and not (update and _blank(before.get(name))):
+                problems.append(f"{name} is required")
+            continue
+        if rule.get("immutable") and update and not _blank(before.get(name)):
+            problems.append(f"{name} does not change once set")
+            continue
+        problem = _value_problem(name, rule, value)
+        if problem:
+            problems.append(problem)
+    return problems
+
+
+def declares_edges() -> bool:
+    """Whether any published type says which edges its artifacts may make."""
+    with _lock:
+        return any(isinstance(d.get("edges"), dict) for d in _definitions.values())
+
+
+def edge_problem(source_type: Any, label: str, target_type: Any) -> Optional[str]:
+    """Why an artifact of ``source_type`` may not make a ``label`` edge to one of ``target_type``,
+    from the nearest type in its lineage that declares ``edges``; None when it may, or when no
+    type in its lineage says. A ``label.sub`` edge is a ``label`` edge."""
+    source = _normalize(source_type)
+    allowed = _nearest(source, "edges", lambda v: isinstance(v, dict) and not validate_shape({"edges": v})) \
+        if source else None
+    if allowed is None:
+        return None
+    for name, targets in allowed.items():
+        if label == name or label.startswith(name + "."):
+            target = _normalize(target_type)
+            with _lock:
+                lineage = _lineage(target) if target else []
+            if not targets or any(_normalize(t) in lineage for t in targets):
+                return None
+            return (f"a {label} edge from {source} points to {', '.join(targets)}, "
+                    f"not {target or 'an untyped artifact'}")
+    return f"{source} makes no {label} edge"
+
+
 def on_create_rules(content_type: Any) -> Dict[str, dict]:
     """``{field: on_create rule}`` for ``content_type``."""
     return _field_rules(content_type, "on_create")
@@ -500,6 +701,7 @@ def publish(db: Any, server: str, definitions: List[dict]) -> Dict[str, Any]:
             continue
         problems = (validate_offer(definition.get("offer"))
                     + validate_field_rules(definition.get("fields"))
+                    + validate_shape(definition)
                     + validate_on_create(definition.get("on_create")))
         if problems:
             refused[target] = problems
