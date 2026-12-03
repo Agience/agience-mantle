@@ -615,3 +615,23 @@ def pytest_runtest_teardown(item, nextitem):
     yield
     for name in set(vars(_backend)) - _BACKEND_OWN:
         delattr(_backend, name)
+
+
+@pytest.fixture(autouse=True)
+def _restore_reloaded_modules():
+    """Put `mantle.config`, `mantle.main` and the browse page back exactly as they were before the
+    test. Tests reload them under a controlled environment, and `monkeypatch` restores the
+    environment but not the modules built from it.
+
+    A module left reloaded breaks later tests on the same worker: a new `mantle.main` builds a new
+    `app` that the `client` fixture never calls, and a new `mantle.config` carries the issuer of the
+    test's environment, so a token minted at import time fails its audience check. A second reload
+    would build yet another set of objects, so the namespaces are snapshotted and restored, which
+    keeps every object's identity."""
+    import mantle.main as main
+    import mantle.ui.browse_page as bp
+    saved = {m: dict(m.__dict__) for m in (_cfg, main, bp)}
+    yield
+    for m, ns in saved.items():
+        m.__dict__.clear()
+        m.__dict__.update(ns)

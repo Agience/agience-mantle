@@ -619,7 +619,9 @@ def _materialize_inbox(store_db: Database, user_id: str, inbox_workspace_id: str
             if db_get_edge(store_db, inbox_workspace_id, root_id):
                 continue
             try:
-                db_add_artifact_to_collection(store_db, inbox_workspace_id, root_id)
+                # A link, never a creation edge: the seed artifact is the platform's and already
+                # has its creation (a root's is itself), so a creation edge here is refused.
+                db_add_artifact_to_collection(store_db, inbox_workspace_id, root_id, origin=False)
             except Exception:
                 logger.exception(
                     "Failed importing seed artifact root %s into inbox workspace %s",

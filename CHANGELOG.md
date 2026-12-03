@@ -5,6 +5,13 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-02
+
+### Fixed
+- A home node syncs only its owner's collections. It takes its lane, which now carries the edges among the lane's rows, and pulls no peer leaves.
+- The access-log flusher writes from its own thread, never from the event loop. While a long write held the store, each flush stopped every request, and a stop of 30 seconds restarted the service.
+- An MCP call gives way to REST calls once, before it starts, and never inside a store statement. Under steady REST traffic a long statement paused every few thousand steps, so MCP calls took tens of seconds and held up REST calls waiting on the same locks.
+
 ## [0.3.2] - 2026-11-29
 
 ### Added

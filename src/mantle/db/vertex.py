@@ -74,6 +74,32 @@ DEMAND_PAGE = 5000
 #: later grows a filter term binds it alongside the ids.
 IN_CHUNK = 900
 
+# Whether another row of this lineage already sits in this collection. It seeks the lineage on
+# `ix_v_root_id`. The unary plus keeps the planner off `ix_v_collection`, which would walk every
+# version of every member of the container, so a write into a large collection would cost its
+# whole history.
+LINEAGE_PLACED_SQL = ("SELECT 1 FROM vertex WHERE root_id = ? AND id != ? "
+                      "AND +json_extract(doc, '$.collection_id') = ? LIMIT 1")
+
+
+# One lineage newest first in proper time, as rowids only, read from `ix_v_lineage` alone. `rowid`
+# breaks a tie so two pages of the same walk never overlap.
+LINEAGE_NEWEST_SQL = ("SELECT rowid FROM vertex WHERE root_id = ? "
+                      "ORDER BY _origin DESC, _seq DESC, rowid DESC LIMIT ? OFFSET ?")
+
+# The rowid of one lineage's newest version: a single seek at the end of its `ix_v_lineage` range,
+# in the order `LINEAGE_NEWEST_SQL` walks, whatever the lineage's length.
+LINEAGE_HEAD_SQL = ("(SELECT rowid FROM vertex WHERE root_id = ? "
+                    "ORDER BY _origin DESC, _seq DESC, rowid DESC LIMIT 1)")
+
+# The newest version of each of a set of lineages, `%s` filled with one `LINEAGE_HEAD_SQL` per
+# root: one statement reads one row per root and never touches an older version.
+LINEAGE_HEADS_SQL = "SELECT root_id, rowid, doc FROM vertex WHERE rowid IN (%s)"
+
+#: Versions in the first page of `lineage_newest_first`. Most walks stop at the newest version; a
+#: walk that goes past this page reads the rest of the lineage in one more statement.
+LINEAGE_FIRST = 8
+
 
 class Page(list):
     """A list of results that carries whether it is the whole answer.
@@ -342,7 +368,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         self._index_lists(cur, aid, d, cols["ct"], had_prev=prev is not None)
         if d.get("content_type") == _journal.GRANT_CT:
             _seq.reach_moved(cur, "grant", str(d.get("grantee_id") or ""),
-                             str((old_doc or {}).get("grantee_id") or ""))
+                             str((old_doc or {}).get("grantee_id") or ""), mask=str(aid))
         if is_grant:
             entry = _journal.grant_entry(d)
             if prior_doc is None or _journal.grant_entry(prior_doc) != entry:
@@ -359,9 +385,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
             placing = str(old_doc.get("collection_id") or "") != cid
         else:
             placing = not cid or cur.execute(
-                "SELECT 1 FROM vertex WHERE root_id = ? AND id != ? "
-                "AND json_extract(doc, '$.collection_id') = ? LIMIT 1",
-                (str(d.get("root_id") or aid), aid, cid)).fetchone() is None
+                LINEAGE_PLACED_SQL, (str(d.get("root_id") or aid), aid, cid)).fetchone() is None
         if placing:
             self._place(cur, d, stamp_rev=True, is_new=prev is None)
         return d
@@ -838,28 +862,66 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         """`{root_id: pick(docs)}`, where `docs` walks the root's lineage newest first in proper
         time and parses each version only when `pick` reaches it.
 
-        The same read as `versions_of_many`, for a caller that wants one version per root: a pick
-        that stops at the newest version parses one doc per root, however long the lineage. A
-        root with no versions, or whose pick is None, is absent."""
+        The same lineage order as `versions_of_many`, for a caller that wants one version per
+        root. Each root's newest version comes from one seek on `ix_v_lineage`, all of a chunk's
+        in one statement (`LINEAGE_HEADS_SQL`), so the read is one row per root however long its
+        lineage. Only a pick that walks past the newest version reads that lineage's older keys,
+        in one more statement, and then each older doc as the walk reaches it. A pick that stops
+        at the newest version costs one row and one parsed doc per root. A root with no
+        versions, or whose pick is None, is absent."""
         roots = list(dict.fromkeys(str(r) for r in (root_ids or ()) if r))
         out: Dict[str, Dict[str, Any]] = {}
         if not roots:
             return out
         con = self.db.read()
+
+        def walk(root_id: str, head: int, doc: str) -> Iterator[Dict[str, Any]]:
+            yield json.loads(doc)
+            # The keys are read again whole and the walk resumes after the head it already gave,
+            # so a version written since the head read is not given twice. Each statement is its
+            # own snapshot, so a version removed after the key read is skipped rather than read
+            # as nothing.
+            rowids = [r[0] for r in con.execute(LINEAGE_NEWEST_SQL, (root_id, -1, 0)).fetchall()]
+            rest = rowids[rowids.index(head) + 1:] if head in rowids else rowids[1:]
+            for rowid in rest:
+                r = con.execute("SELECT doc FROM vertex WHERE rowid = ?", (rowid,)).fetchone()
+                if r is not None:
+                    yield json.loads(r[0])
+
         for i in range(0, len(roots), IN_CHUNK):
             chunk = roots[i:i + IN_CHUNK]
-            rows = con.execute(
-                "SELECT root_id, doc FROM vertex WHERE root_id IN (%s) "
-                "ORDER BY root_id, _origin DESC, _seq DESC"
-                % ",".join(["?"] * len(chunk)), chunk).fetchall()
-            by_root: Dict[str, List[str]] = {}
-            for r in rows:
-                by_root.setdefault(r["root_id"], []).append(r["doc"])
-            for rid, docs in by_root.items():
-                d = pick(json.loads(s) for s in docs)
+            heads: Dict[str, Tuple[int, str]] = {
+                root_id: (rowid, doc) for root_id, rowid, doc in con.execute(
+                    LINEAGE_HEADS_SQL % ",".join([LINEAGE_HEAD_SQL] * len(chunk)), chunk)}
+            for rid in chunk:
+                if rid not in heads:
+                    continue
+                d = pick(walk(rid, *heads[rid]))
                 if d is not None:
                     out[rid] = d
         return out
+
+    def lineage_newest_first(self, root_id: str) -> Iterator[Dict[str, Any]]:
+        """One lineage's versions newest first in proper time (`(_origin, _seq)` descending), each
+        doc read and parsed only when the walk reaches it.
+
+        The order comes from `ix_v_lineage` alone. The first `LINEAGE_FIRST` rowids are read in
+        one statement and the rest, if the walk goes on, in a second; no statement stays open
+        between steps, so a walk left unfinished holds nothing."""
+        con = self.db.read()
+        root = str(root_id)
+        page = [r[0] for r in con.execute(LINEAGE_NEWEST_SQL, (root, LINEAGE_FIRST, 0)).fetchall()]
+        more = len(page) == LINEAGE_FIRST
+        while True:
+            for rid in page:
+                r = con.execute("SELECT doc FROM vertex WHERE rowid = ?", (rid,)).fetchone()
+                if r is not None:
+                    yield json.loads(r[0])
+            if not more:
+                return
+            more = False
+            page = [r[0] for r in con.execute(LINEAGE_NEWEST_SQL,
+                                              (root, -1, LINEAGE_FIRST)).fetchall()]
 
     def version_of(self, artifact_id: str) -> Optional[Tuple[Optional[str], Optional[int]]]:
         """`(_origin, _seq)` for one vertex, without hydrating the doc. `None` if

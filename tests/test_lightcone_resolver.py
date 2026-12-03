@@ -254,9 +254,8 @@ def test_the_context_walk_is_seeded_from_everything_containment_reached():
         seen["action"] = action
         seen["authority"] = kw.get("authority")
         seen["within"] = kw.get("within")
-        seen["bound"] = (kw.get("max_depth"), kw.get("max_nodes"))
         seen["expander"] = kw.get("expand_containment")
-        return context_service.ContextReach(frozenset({"ctx-child"}), 1, False, None)
+        return context_service.ContextReach(frozenset({"ctx-child"}), 1)
 
     with (
         patch.object(db_store, "get_active_grants_for_grantee",
@@ -321,11 +320,9 @@ def test_the_context_walk_is_held_under_a_ceiling_that_states_the_action():
     assert seen["authority"].allows("update") and not seen["authority"].allows("read")
 
 
-def test_the_resolver_bounds_the_context_walk_and_the_bound_is_per_node():
-    """`resolve()` runs the containment BFS to exhaustion, which is tolerable on a shallow
-    engine-driven structure. The context lattice is deeper by construction, so its walk is
-    bounded — and by a value fixed at construction, because a per-request bound would be a
-    way to make any single query as expensive as the caller liked."""
+def test_the_resolver_passes_no_depth_or_node_bound_to_the_context_walk():
+    """The context walk stops at its aperture, the first hop that admits no new node, so no
+    bound is passed into it and none can be set on the resolver or per request."""
     import inspect
 
     seen = {}
@@ -337,14 +334,12 @@ def test_the_resolver_bounds_the_context_walk_and_the_bound_is_per_node():
                      side_effect=lambda *a, **kw: seen.update(kw) or context_service.EMPTY_REACH),
     ):
         LightConeResolver(db=MagicMock()).resolve("user-1", "read")
-        assert seen["max_depth"] == context_service.DEFAULT_MAX_DEPTH
-        assert seen["max_nodes"] == context_service.DEFAULT_MAX_NODES
+    assert "max_depth" not in seen and "max_nodes" not in seen
 
-        LightConeResolver(db=MagicMock(), max_depth=3, max_nodes=7).resolve("user-1", "read")
-        assert (seen["max_depth"], seen["max_nodes"]) == (3, 7)
-
-    resolve_params = inspect.signature(LightConeResolver.resolve).parameters
-    assert "max_depth" not in resolve_params and "max_nodes" not in resolve_params
+    for fn in (LightConeResolver.__init__, LightConeResolver.resolve, context_service.reach,
+               context_service.fan_out_targets, context_service.context_root):
+        params = inspect.signature(fn).parameters
+        assert "max_depth" not in params and "max_nodes" not in params, fn
 
 
 def test_a_principal_with_no_grants_does_not_enter_the_context_lattice():

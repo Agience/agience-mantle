@@ -415,8 +415,9 @@ class MantleSseSearchAccessor:
 
         _from = max(0, int(getattr(query, "from_", 0) or 0))
         _want = _from + query.size
-        # A horizon wider than the page, because the beacon cut reads where a ranking stops off
-        # the ranking's own spectrum and needs a spectrum to read.
+        # The reach arm's budget: reach costs a propagation per position, so that arm reads this
+        # many and no more. The cosine arm takes no count; it scores the whole cone-confined
+        # routed set and the beacon cut alone decides how many belong.
         horizon = max(_want * 3, 50)
 
         ordering, ranked = self._order(
@@ -431,15 +432,13 @@ class MantleSseSearchAccessor:
             # and page N is the Nth page of them. A cut applied after hydration could say
             # neither of those things.
             total=len(ranked),
-            # Only the two RANKED paths have a ceiling: each stops at the horizon above. The
-            # coverage and recency paths order the whole narrowed set — both read a number the
-            # resolve already produced, so neither has a retrieval budget to run out of — and
-            # their `total` is exact however large it is. A reach-ordered result that reaches the
+            # Only the reach path has a ceiling: it stops at the horizon above. The cosine path
+            # scores the whole routed set, and the coverage and recency paths order the whole
+            # narrowed set, so none of them has a retrieval budget to run out of and their
+            # `total` is exact however large it is. A reach-ordered result that reaches the
             # horizon means the cut kept the entire pool, so there is more behind it; one the cut
             # bit into is complete, and says so by not being capped.
-            total_is_capped=(
-                ordering in (ORDER_SEMANTIC, ORDER_REACH) and len(ranked) >= horizon
-            ),
+            total_is_capped=(ordering == ORDER_REACH and len(ranked) >= horizon),
             parsed_query=parsed,
             applied_filters=applied_filters,
             corrections=parsed.corrections,
@@ -490,9 +489,7 @@ class MantleSseSearchAccessor:
             return ORDER_RECENCY, self._by_recency(authorized, coverage)
 
         if embedding is not None:
-            ranked = self._by_cosine(
-                query, contexts, embedding, authorized, top_k=top_k,
-            )
+            ranked = self._by_cosine(query, contexts, embedding, authorized)
             # `None` is "the arm could not run"; an empty LIST is "it ran and nothing
             # survived". Only the first may fall through — re-ordering a ranker's empty answer
             # would hand back every artifact it just excluded.
@@ -846,8 +843,6 @@ class MantleSseSearchAccessor:
         contexts: Sequence[tuple],
         embedding: list,
         authorized: AuthorizedScope,
-        *,
-        top_k: int,
     ) -> Optional[List[_Ranked]]:
         """Cosine rank over the narrowed set. ``None`` when the arm could not run at all.
 
@@ -872,7 +867,6 @@ class MantleSseSearchAccessor:
                 embedding,
                 contexts,
                 _key_request(query),
-                top_k=top_k,
                 authorized_artifacts=authorized.artifact_ids,
             )
         except (KeyCustodyDenied, SystemicKeyFailure):

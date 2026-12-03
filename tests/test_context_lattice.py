@@ -238,7 +238,7 @@ def test_contexts_nest(db):
     _chain(db, "org", "project", "doc")
     got = cs.reach(db, ["org"], "read", within=cs.UNCONFINED)
     assert got.ids == {"project", "doc"}        # seeds excluded, same as the origin BFS
-    assert not got.truncated and got.limit is None
+    assert got.depth == 2
 
 
 def test_a_node_may_sit_in_several_contexts(db):
@@ -467,7 +467,7 @@ def test_confinement_composes_with_the_action_ceiling_rather_than_replacing_it(d
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# 6 · termination and the bound
+# 6 · termination: the aperture stop
 # ═════════════════════════════════════════════════════════════════════════════
 
 def test_a_context_cycle_terminates(db):
@@ -476,7 +476,7 @@ def test_a_context_cycle_terminates(db):
     cs.set_context(db, "a", "c", propagate=TOP)   # close the loop: c → a
     got = cs.reach(db, ["a"], "read", within=cs.UNCONFINED)
     assert got.ids == {"b", "c"}                  # the seed is not re-admitted
-    assert not got.truncated
+    assert got.depth == 2
 
 
 def test_a_self_referential_context_terminates(db):
@@ -485,49 +485,28 @@ def test_a_self_referential_context_terminates(db):
     assert cs.context_root(db, "a") == "a"
 
 
-def test_the_depth_bound_stops_the_walk_and_says_so(db):
-    _chain(db, *[f"n{i}" for i in range(12)])
-    got = cs.reach(db, ["n0"], "read", within=cs.UNCONFINED, max_depth=4)
-    assert got.truncated and got.limit == "depth"
-    assert got.depth == 4
-    assert got.ids == {"n1", "n2", "n3", "n4"}
-    # Truncation only ever REMOVES nodes, so it under-reaches. Fail-closed for authority.
-    assert got.ids < cs.reach(db, ["n0"], "read", within=cs.UNCONFINED).ids
+def test_a_long_chain_is_walked_to_its_end(db):
+    """No depth knob: the walk stops at the first hop that admits nothing, however deep."""
+    _chain(db, *[f"n{i}" for i in range(100)])
+    got = cs.reach(db, ["n0"], "read", within=cs.UNCONFINED)
+    assert got.ids == {f"n{i}" for i in range(1, 100)}
+    assert got.depth == 99
 
 
-def test_the_node_bound_stops_the_walk_and_says_so(db):
-    for i in range(20):
+def test_a_wide_fan_is_walked_whole(db):
+    """No node knob: every member is admitted, once."""
+    for i in range(200):
         cs.set_context(db, f"leaf-{i}", "org", propagate=TOP)
-    got = cs.reach(db, ["org"], "read", within=cs.UNCONFINED, max_nodes=5)
-    assert got.truncated and got.limit == "nodes"
-    assert len(got.ids) == 5
-    assert cs.reach(db, ["org"], "read", within=cs.UNCONFINED).truncated is False
+    got = cs.reach(db, ["org"], "read", within=cs.UNCONFINED)
+    assert len(got.ids) == 200 and got.depth == 1
 
 
-def test_an_untruncated_walk_never_claims_it_was_cut(db):
-    """The flag is part of the result, not a diagnostic: a caller that cannot tell "I stopped
-    early" from "there is nothing more" has been handed two different answers as one."""
-    _chain(db, "a", "b")
-    got = cs.reach(db, ["a"], "read", within=cs.UNCONFINED, max_depth=cs.DEFAULT_MAX_DEPTH)
-    assert (got.truncated, got.limit) == (False, None)
-
-
-def test_the_bound_is_reported_when_it_bites(db, caplog):
-    _chain(db, *[f"n{i}" for i in range(6)])
-    with caplog.at_level("WARNING", logger="mantle.services.context_service"):
-        cs.reach(db, ["n0"], "read", within=cs.UNCONFINED, max_depth=2)
-    said = [r.getMessage() for r in caplog.records]
-    assert any("truncated" in m and "depth" in m for m in said), said
-
-
-def test_a_walk_that_can_admit_nothing_does_not_claim_truncation(db):
-    """The short-circuit for `within ⊆ seeds` must return the same answer the loop would —
-    empty and COMPLETE. Reporting it as truncated would say "there may be more" about a
-    universe that provably has none."""
+def test_a_walk_that_can_admit_nothing_takes_no_hop(db):
+    """The short-circuit for `within ⊆ seeds` returns the same answer the loop would: empty, at
+    zero hops."""
     _chain(db, "a", "b", "c")
     got = cs.reach(db, ["a", "b", "c"], "read", within={"a", "b", "c"})
     assert got == cs.EMPTY_REACH
-    assert not got.truncated and got.limit is None
 
 
 def test_context_root_climbs_the_defining_chain_only(db):
@@ -617,7 +596,7 @@ def test_the_resolver_confines_the_context_walk_to_the_grant_derived_set(db):
         seen["within"] = kw.get("within")
         # A walk that lies and returns an id outside the universe still must not widen the
         # answer — the resolver intersects rather than trusts.
-        return cs.ContextReach(frozenset({"smuggled"}), 1, False, None)
+        return cs.ContextReach(frozenset({"smuggled"}), 1)
 
     from mantle.db import lattice_api as api
     _seed_grant(db, "alice", "org", can_read=True)
@@ -664,7 +643,7 @@ def test_a_deny_grant_reaches_nothing_through_the_context_lattice_either(db):
         assert LightConeResolver(db).resolve_uncached("alice", "read") == {"org"}
 
 
-def test_the_resolver_threads_its_bound_into_the_context_walk(db):
+def test_the_confined_walk_cannot_add_to_the_granted_set(db):
     """The bound is per-node and threaded (pinned directly in
     `tests/test_lightcone_resolver.py`). Here it is the consequence that is asserted: because the
     walk is confined, the answer does not depend on how deep it was allowed to go, and truncation
@@ -672,7 +651,6 @@ def test_the_resolver_threads_its_bound_into_the_context_walk(db):
     _seed_grant(db, "alice", "n0", can_read=True)
     _chain(db, *[f"n{i}" for i in range(10)])
 
-    assert LightConeResolver(db, max_depth=2).resolve("alice", "read") == {"n0"}
     assert LightConeResolver(db).resolve("alice", "read") == {"n0"}
 
 
@@ -763,7 +741,7 @@ def test_fan_out_runs_upward_and_takes_no_action(db):
     _chain(db, "org", "project", "doc")
     got = cs.fan_out_targets(db, "doc")
     assert got.ids == {"project", "org"}
-    assert not got.truncated
+    assert got.depth == 2
     import inspect
     assert "action" not in inspect.signature(cs.fan_out_targets).parameters
     # And no `within` either: confinement is an authorization ceiling, and delivery is not an
@@ -781,14 +759,14 @@ def test_fan_out_reaches_a_non_origin_container_too(db):
     assert cs.reach(db, ["a-reference"], "read", within=cs.UNCONFINED).ids == set()
 
 
-def test_fan_out_terminates_on_a_cycle_and_honours_its_bound(db):
+def test_fan_out_terminates_on_a_cycle_and_stops_at_its_aperture(db):
     _chain(db, "a", "b", "c")
     cs.set_context(db, "a", "c", propagate=TOP)
     assert cs.fan_out_targets(db, "c").ids == {"b", "a"}
 
     _chain(db, *[f"n{i}" for i in range(8)])
-    capped = cs.fan_out_targets(db, "n7", max_depth=3)
-    assert capped.truncated and capped.limit == "depth"
+    whole = cs.fan_out_targets(db, "n7")
+    assert whole.ids == {f"n{i}" for i in range(7)} and whole.depth == 7
 
 
 if __name__ == "__main__":

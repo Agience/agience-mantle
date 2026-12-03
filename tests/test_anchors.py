@@ -239,7 +239,7 @@ def test_anchor_routing_end_to_end(anchor_repo):
 
     # Query near anchor0 with nprobe=1 → only a0's cell is searched.
     engine = MantleQueryEngine(oracle, cells, nprobe=1)
-    ids = {h.artifact_id for h in engine.search(near(e0, 1), [(principal, coll)], req(), top_k=10)}
+    ids = {h.artifact_id for h in engine.search(near(e0, 1), [(principal, coll)], req())}
     assert "art1" in ids and "art2" not in ids   # routing limited the search to the right cell
 
     # Removal strips from every cluster.

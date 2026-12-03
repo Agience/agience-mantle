@@ -234,14 +234,7 @@ class LightConeResolver:
     grants expiring walks it again too. A grant-key principal is resolved each time: its bundle
     is read through the root grant."""
 
-    def __init__(self, db, *, max_depth: Optional[int] = None,
-                 max_nodes: Optional[int] = None) -> None:
-        """*max_depth* / *max_nodes* bound the CONTEXT walk — see
-        :func:`services.context_service.reach`. They are constructor arguments rather than
-        per-call ones because the bound is a property of the node's resource envelope, not of
-        one query; a caller that could raise it per request would have a way to make any
-        single query as expensive as it liked.
-        """
+    def __init__(self, db) -> None:
         self._db = db
         self._last: Dict[tuple, _Cone] = {}
         #: How each cone was last read: ("held", "carried" or "rebuilt", the reach generation),
@@ -252,10 +245,6 @@ class LightConeResolver:
         self._seeds: Optional[Tuple[FrozenSet[str], FrozenSet[str]]] = None
         #: Why the last cone could not be carried, for the walk's log line.
         self._why = ""
-        self._max_depth = (context_service.DEFAULT_MAX_DEPTH if max_depth is None
-                           else int(max_depth))
-        self._max_nodes = (context_service.DEFAULT_MAX_NODES if max_nodes is None
-                           else int(max_nodes))
 
     def resolve(
         self,
@@ -304,7 +293,7 @@ class LightConeResolver:
             return set()
         gen = None if principal_type == "grant_key" else reach_generation(self._db)
         if gen is not None:
-            key = (principal_id, principal_type, action, self._max_depth, self._max_nodes)
+            key = (principal_id, principal_type, action)
             try:
                 c = self._from_held(self._db.conn, key, gen, principal_id, action,
                                     principal_type, carry=False)
@@ -327,7 +316,7 @@ class LightConeResolver:
 
     def _cone(self, principal_id: str, action: str, principal_type: str) -> _Cone:
         gen = None if principal_type == "grant_key" else reach_generation(self._db)
-        key = (principal_id, principal_type, action, self._max_depth, self._max_nodes)
+        key = (principal_id, principal_type, action)
         conn = self._db.conn if gen is not None else None
         if conn is None:
             return self._walk(None, key, gen, principal_id, action, principal_type)
@@ -407,10 +396,13 @@ class LightConeResolver:
         added or changed so that it propagates *action* under the cone adds its child and the
         child's descendants, less what deny already took out; deny itself is unchanged, since the
         source is not in it. An edge under the cone that no longer propagates (removed, or changed
-        to stop) takes nothing out unless its child is in the cone. A grant naming this principal,
-        or a relabel, rereads the principal's grants: the same deny seeds and every allow seed
-        still there carry the cone, extended from each new seed. Anything else that touches
-        either side, or a gap in the log, is a walk again."""
+        to stop) takes nothing out unless its child is in the cone. A grant newly made this
+        principal's (its step names the principal as the new grantee and not the prior one, and
+        carries the grant's id) is read alone: an active, unexpired allow of the principal's kind
+        adds its resource as a seed, and the cone is extended from it. Any other grant naming this
+        principal, or a relabel, rereads the principal's grants: the same deny seeds and every
+        allow seed still there carry the cone, extended from each new seed. Anything else that
+        touches either side, or a gap in the log, is a walk again."""
         if gen < c.gen or gen - c.gen > _seq.REACH_LOG_KEEP:
             self._why = "the reach log does not reach back %s steps" % (gen - c.gen)
             return None
@@ -420,11 +412,20 @@ class LightConeResolver:
         if len(rows) != gen - c.gen:
             self._why = "a gap in the reach log"
             return None
-        ids, grown, regrant = c.ids, set(), False
+        ids, grown, regrant, minted = c.ids, set(), False, []
         try:
             for kind, src, dst, mask, origin in rows:
-                if kind in ("grant", "relabel"):
-                    regrant = regrant or kind == "relabel" or principal_id in (src, dst)
+                if kind == "relabel":
+                    regrant = True
+                    continue
+                if kind == "grant":
+                    if principal_id not in (src, dst):
+                        continue
+                    if (src == principal_id and dst != principal_id and mask
+                            and principal_type != "grant_key"):
+                        minted.append(mask)
+                    else:
+                        regrant = True
                     continue
                 if kind == "context":
                     continue
@@ -447,6 +448,20 @@ class LightConeResolver:
                 grown.add(dst)
                 grown.update(db_store.list_origin_descendants(self._db, [dst], action))
             until, seeds = c.until, c.seeds
+            if minted and not regrant:
+                if seeds is None:
+                    self._why = "a grant step on a cone without its seeds"
+                    return None
+                held = self._minted(minted, principal_id, principal_type, action)
+                if held is None:
+                    regrant = True
+                else:
+                    allow = frozenset().union(*(_seed_sets([g], action)[0] for g in held))
+                    new = allow - seeds[0]
+                    if new:
+                        grown.update(new)
+                        grown.update(db_store.list_origin_descendants(self._db, sorted(new), action))
+                    until, seeds = min(until, _earliest_expiry(held)), (seeds[0] | allow, seeds[1])
             if regrant:
                 if seeds is None:
                     self._why = "a grant step on a cone without its seeds"
@@ -469,6 +484,23 @@ class LightConeResolver:
         if not grown:
             out.ordered = c.ordered
         return out
+
+    def _minted(self, grant_ids: Sequence[str], principal_id: str, principal_type: str,
+                action: str) -> Optional[list]:
+        """The grants named by *grant_ids*, each newly made this principal's, that seed its cone:
+        active, unexpired and of the principal's kind. None when one is gone, has another grantee
+        now, or denies *action*, so the caller rereads every grant instead."""
+        gtype, now, held = ledger_grantee_type(principal_type), time.time(), []
+        for gid in dict.fromkeys(grant_ids):
+            g = db_store.get_grant_by_id(self._db, gid)
+            if g is None or str(g.grantee_id or "") != principal_id:
+                return None
+            if not g.is_active() or g.grantee_type != gtype or _earliest_expiry([g]) <= now:
+                continue
+            if _seed_sets([g], action)[1]:
+                return None
+            held.append(g)
+        return held
 
     @staticmethod
     def _hold(conn: Any, key: tuple, c: _Cone) -> None:
@@ -516,12 +548,10 @@ class LightConeResolver:
         is the invariant `tests/test_context_lattice.py` sweeps over grant/edge
         configurations rather than asserting on one case.
 
-        The context walk is **bounded** (`max_depth` / `max_nodes` on the constructor) and
-        says so when a bound bites, because the context lattice is a deeper structure than
-        containment and an unbounded walk over it is a cost with no ceiling. Truncation only
-        removes nodes, so it under-reaches — fail-closed for authority, and logged rather
-        than silent for recall. The containment BFS inside `list_origin_descendants` still
-        runs to exhaustion; bounding it is a change to `db/lattice_api.py`.
+        The context walk stops at its aperture, the first hop that admits no new node. It is
+        confined to the step-1-plus-2 set and admits each node at most once, so that set's
+        size bounds its cost. The containment BFS inside `list_origin_descendants` runs to
+        exhaustion the same way.
 
         ``principal_type`` is the caller's ACTING-CONTEXT entity kind, not a ledger
         ``grantee_type``; :func:`ledger_grantee_type` maps between the two axes and
@@ -603,8 +633,6 @@ class LightConeResolver:
             self._db, granted, action,
             within=granted,
             authority=Mask.of((action,)),
-            max_depth=self._max_depth,
-            max_nodes=self._max_nodes,
             expand_containment=db_store.list_origin_descendants,
         )
         result: Set[str] = set(granted)
@@ -644,16 +672,21 @@ _resolve_fresh = LightConeResolver.resolve_uncached
 #: the store on one background thread and the two sets are compared, once per cone per
 #: generation. A check that finds the thread busy is left to a later read of the same cone; one
 #: whose generation moved while it walked is dropped, since it compared two stores. A mismatch is
-#: logged and counted, and the held cone is dropped, so the next read walks it.
+#: logged and counted, and the held cone is dropped, so the next read walks it. The thread runs at
+#: most `SHADOW_DUTY` of the time: after a check that took d seconds, none starts for
+#: d * (1 / SHADOW_DUTY - 1) seconds, and a cone read meanwhile is left to a later read.
+SHADOW_DUTY = 0.1
 _shadow_lock = threading.Lock()
 _shadow_thread: Optional[threading.Thread] = None
+_shadow_rest_until = 0.0
 _shadow_counts: Dict[str, int] = {"checked": 0, "mismatched": 0, "busy": 0, "moved": 0,
-                                  "failed": 0}
+                                  "failed": 0, "paced": 0}
 
 
 def shadow_counts() -> Dict[str, int]:
     """The shadow check's counts in this process: cones checked, mismatched, left because a
-    check was under way, dropped because the store moved, and failed."""
+    check was under way, dropped because the store moved, failed, and left because the thread
+    was resting."""
     with _shadow_lock:
         return dict(_shadow_counts)
 
@@ -679,22 +712,38 @@ def _shadow(resolver: LightConeResolver, conn: Any, key: tuple, c: _Cone, princi
         if _shadow_thread is not None and _shadow_thread.is_alive():
             _shadow_counts["busy"] += 1
             return
+        if time.monotonic() < _shadow_rest_until:
+            _shadow_counts["paced"] += 1
+            return
         c.shadowed = True
         _shadow_thread = threading.Thread(
             target=_shadow_check, name="light-cone-shadow", daemon=True,
-            args=(resolver._db, resolver._max_depth, resolver._max_nodes, conn, key, c,
+            args=(resolver._db, conn, key, c,
                   principal_id, action, principal_type))
         _shadow_thread.start()
 
 
-def _shadow_check(db: Any, max_depth: int, max_nodes: int, conn: Any, key: tuple, c: _Cone,
+def _shadow_check(db: Any, conn: Any, key: tuple, c: _Cone,
                   principal_id: str, action: str, principal_type: str) -> None:
+    global _shadow_rest_until
+    start = time.monotonic()
+    try:
+        _shadow_compare(db, conn, key, c, principal_id, action,
+                        principal_type)
+    finally:
+        end = time.monotonic()
+        with _shadow_lock:
+            _shadow_rest_until = end + (end - start) * (1.0 / SHADOW_DUTY - 1.0)
+
+
+def _shadow_compare(db: Any, conn: Any, key: tuple, c: _Cone,
+                    principal_id: str, action: str, principal_type: str) -> None:
     try:
         if reach_generation(db) != c.gen:
             _count("moved")
             return
         fresh = frozenset(_resolve_fresh(
-            LightConeResolver(db, max_depth=max_depth, max_nodes=max_nodes),
+            LightConeResolver(db),
             principal_id, action, principal_type=principal_type))
         if reach_generation(db) != c.gen:
             _count("moved")

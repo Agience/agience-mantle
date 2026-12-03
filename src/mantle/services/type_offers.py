@@ -26,7 +26,21 @@ int's bounds); each key comes from the nearest type in the lineage that declares
 type keeps what its parent requires. ``"closed": true`` refuses a field the lineage does not
 name. ``"edges": {label: [content types]}`` names the links an artifact of the type may make and
 the types each may point to (an empty list: any). A type that declares none of these is written
-as it always was. Only
+as it always was.
+
+A type may also name the change events its artifacts send and who hears them without asking:
+
+    "events": {
+      "kinds":       ["artifact.updated"],
+      "subscribers": ["context.holder", "context.watchers"]
+    }
+
+``kinds`` lists event names, each one exact or a glob (``artifact.*``). ``subscribers`` lists paths
+into the artifact, read as the offer's are; each value found is a principal id. When an artifact of
+the type sends a matching event, every principal those paths name has it delivered on its
+``/events`` socket under the ``@default`` subscription, with no subscribe call, and only if that
+principal may read the artifact (`default_subscribers`, `routers/events_router.py`). The block comes
+whole from the nearest type in the lineage that declares it. Only
 system-owned definitions are read: Mantle's create endpoint is label-blind, so a definition
 any user wrote would otherwise decide how everyone's artifacts are indexed (the boundary
 `services/issuers.py` draws for issuers).
@@ -34,11 +48,13 @@ any user wrote would otherwise decide how everyone's artifacts are indexed (the 
 from __future__ import annotations
 
 import copy
+import fnmatch
 import json
 import logging
 import re
 import threading
 import uuid
+from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from mantle.services.bootstrap_types import TYPE_DEFINITION_CONTENT_TYPE
@@ -161,6 +177,32 @@ def validate_shape(definition: Any) -> List[str]:
             problems.append("edges names each label")
         elif not isinstance(targets, list) or not all(isinstance(t, str) and t.strip() for t in targets):
             problems.append(f"edges.{label} must list the content types it may point to")
+    return problems
+
+
+#: The keys of a type's ``events`` block.
+EVENTS_KEYS: Tuple[str, ...] = ("kinds", "subscribers")
+
+
+def _non_empty_strings(value: Any) -> bool:
+    return (isinstance(value, list) and bool(value)
+            and all(isinstance(v, str) and v.strip() for v in value))
+
+
+def validate_events(declared: Any) -> List[str]:
+    """The problems with a type's ``events`` block; empty when it is well formed."""
+    if declared is None:
+        return []
+    if not isinstance(declared, dict):
+        return ["events must be an object"]
+    problems = []
+    unknown = set(declared) - set(EVENTS_KEYS)
+    if unknown:
+        problems.append(f"events has unknown keys {', '.join(sorted(unknown))}")
+    if not _non_empty_strings(declared.get("kinds")):
+        problems.append("events.kinds must list event names")
+    if not _non_empty_strings(declared.get("subscribers")):
+        problems.append("events.subscribers must list paths to principal ids")
     return problems
 
 
@@ -618,6 +660,34 @@ def readable_context(content_type: Any) -> bool:
     return False
 
 
+def events_of(content_type: Any) -> Optional[dict]:
+    """The ``events`` block for ``content_type``, whole from the nearest type in its lineage that
+    declares a well-formed one; None for a type with none, the common case."""
+    ct = _normalize(content_type)
+    if not ct:
+        return None
+    with _lock:
+        if not _definitions:
+            return None
+        for link in _lineage(ct):
+            declared = (_definitions.get(link) or {}).get("events")
+            if declared is not None and not validate_events(declared):
+                return copy.deepcopy(declared)
+    return None
+
+
+def default_subscribers(artifact: Any, event_name: str) -> Tuple[str, ...]:
+    """The principal ids that hear ``event_name`` from ``artifact`` without a subscribe call:
+    the values of its type's ``events.subscribers`` paths when the name matches one of its
+    ``events.kinds``. ``artifact`` is an entity or its plaintext dict. Empty when the type
+    declares no events or the name matches none."""
+    view = SimpleNamespace(**artifact) if isinstance(artifact, dict) else artifact
+    declared = events_of(read_path(view, "content_type") or read_path(view, "context.content_type"))
+    if not declared or not any(fnmatch.fnmatchcase(event_name, k) for k in declared["kinds"]):
+        return ()
+    return tuple(dict.fromkeys(all_values(view, declared["subscribers"])))
+
+
 def set_definitions(definitions: Dict[str, dict]) -> None:
     """Replace the in-memory definitions (startup load and tests)."""
     with _lock:
@@ -702,7 +772,8 @@ def publish(db: Any, server: str, definitions: List[dict]) -> Dict[str, Any]:
         problems = (validate_offer(definition.get("offer"))
                     + validate_field_rules(definition.get("fields"))
                     + validate_shape(definition)
-                    + validate_on_create(definition.get("on_create")))
+                    + validate_on_create(definition.get("on_create"))
+                    + validate_events(definition.get("events")))
         if problems:
             refused[target] = problems
             continue
@@ -758,8 +829,8 @@ def publish(db: Any, server: str, definitions: List[dict]) -> Dict[str, Any]:
 
 
 __all__ = [
-    "BUILTIN_SOURCE", "DEFAULT_OFFER", "OFFER_KEYS", "ON_CREATE_VERBS", "STAMPS",
-    "all_values", "first_value", "load_definitions", "offer_of", "on_create_does",
+    "BUILTIN_SOURCE", "DEFAULT_OFFER", "EVENTS_KEYS", "OFFER_KEYS", "ON_CREATE_VERBS", "STAMPS",
+    "all_values", "default_subscribers", "events_of", "first_value", "load_definitions", "offer_of", "on_create_does",
     "on_create_rules", "on_update_rules", "publish", "read_path", "set_definitions",
-    "validate_field_rules", "validate_offer", "validate_on_create",
+    "validate_events", "validate_field_rules", "validate_offer", "validate_on_create",
 ]

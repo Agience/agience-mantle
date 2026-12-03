@@ -114,11 +114,10 @@ class _FakeRanker:
         self.calls: list[dict] = []
         self._hits = hits or []
 
-    def search(self, query_embedding, contexts, request=None, *, top_k,
+    def search(self, query_embedding, contexts, request=None, *,
                authorized_artifacts=None):
         self.calls.append({
             "query_embedding": list(query_embedding),
-            "top_k": top_k,
         })
         return list(self._hits)
 

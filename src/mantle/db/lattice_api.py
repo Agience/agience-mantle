@@ -485,7 +485,7 @@ def update_artifact(db: LatticeDatabase, entity: ArtifactEntity) -> ArtifactEnti
     on_create.guard_update(db, entity)
     on_create.guard_types(db, entity, update=True)
     db.artifacts.put_artifact(to_lattice_doc(entity), new_version=_content_changed(db, entity))
-    _boundary.emit_artifact_change(entity, "artifact.updated")
+    _after_commit(db, lambda: _boundary.emit_artifact_change(entity, "artifact.updated"))
     return entity
 
 
@@ -528,7 +528,7 @@ def get_latest_live_artifact(db: LatticeDatabase, root_id: str,
     Live is every state but `archived` — `state_of` reads a legacy `committed` or `draft` row as
     live — so a lineage holding an older draft beside a newer committed row, or the reverse,
     resolves to whichever was written last."""
-    for doc in reversed(_versions(db, root_id)):                 # newest first in proper time
+    for doc in db.artifacts.lineage_newest_first(root_id):
         if state_of(doc) == "archived":
             continue
         if collection_id and doc.get("collection_id") != collection_id:
@@ -552,8 +552,12 @@ def _current_in(docs: list, collection_id: str) -> Optional[Dict[str, Any]]:
 def get_current_in_collection(db: LatticeDatabase, collection_id: str,
                               root_id: str) -> Optional[ArtifactEntity]:
     """The *current* artifact for (collection, root): the newest non-archived version in this
-    collection. One lineage fetch."""
-    return from_lattice_doc(_current_in(_versions(db, root_id), collection_id), ArtifactEntity)
+    collection. The lineage is walked newest first and stops at the first match, so a current
+    version at the head costs one doc."""
+    for doc in db.artifacts.lineage_newest_first(root_id):
+        if state_of(doc) != "archived" and doc.get("collection_id") == collection_id:
+            return from_lattice_doc(doc, ArtifactEntity)
+    return None
 
 
 def get_current_in_any_collection(db: LatticeDatabase, root_id: str,
@@ -687,7 +691,7 @@ def create_collection(db: LatticeDatabase, entity: Any) -> Any:
     """A container create is an artifact create — same chokepoint, same change event
     ("everything is an artifact, and deserves an event")."""
     db.artifacts.put_artifact(to_lattice_doc(entity))
-    _boundary.emit_artifact_change(entity, "artifact.created")
+    _after_commit(db, lambda: _boundary.emit_artifact_change(entity, "artifact.created"))
     from mantle.services.content_crypto import mint_holder_key
     mint_holder_key(entity)        # a collection's own key and Add seal, from its creation
     return entity
@@ -706,7 +710,7 @@ def update_collection(db: LatticeDatabase, entity: Any) -> Any:
     stale, so it announces itself exactly like any other artifact write. A change of its title is
     a change of its content, and keeps the version it replaces (`update_artifact`)."""
     db.artifacts.put_artifact(to_lattice_doc(entity), new_version=_content_changed(db, entity))
-    _boundary.emit_artifact_change(entity, _boundary.UPDATED)
+    _after_commit(db, lambda: _boundary.emit_artifact_change(entity, _boundary.UPDATED))
     return entity
 
 
@@ -745,6 +749,13 @@ def _prop_mask(edge: Dict[str, Any]) -> Any:
     return v
 
 
+def _indexed(db: LatticeDatabase, name: str):
+    """The edge store's indexed read `name`, or None where the graph is not the lattice store."""
+    from mantle.db.edge import LatticeGraphStore
+    graph = getattr(db, "graph", None)
+    return getattr(graph, name) if isinstance(graph, LatticeGraphStore) else None
+
+
 def _membership_edges(db: LatticeDatabase, collection_id: str) -> list:
     """Every outbound edge from a container is a membership (any label — the label is the relation)."""
     return db.graph.edges_of(collection_id, direction="out") or []
@@ -752,6 +763,9 @@ def _membership_edges(db: LatticeDatabase, collection_id: str) -> list:
 
 def get_last_order_key(db: LatticeDatabase, collection_id: str) -> Optional[str]:
     """The maximum `order_key` currently used in this collection."""
+    indexed = _indexed(db, "max_order_key")
+    if indexed is not None:
+        return indexed(collection_id)
     keys = [k for k in (_eprop(e, "order_key") for e in _membership_edges(db, collection_id)) if k]
     return max(keys) if keys else None
 
@@ -760,6 +774,15 @@ def key_before(db: LatticeDatabase, collection_id: str, before_root_id: Optional
     """An `order_key` that places a member just before `before_root_id` in this collection.
 
     No `before_root_id`, or one that is not a member, places it at the end."""
+    indexed = _indexed(db, "max_order_key")
+    if indexed is not None:
+        # Two indexed reads, not a sort of every member (B-1751).
+        if before_root_id:
+            for e in _edges_between(db, collection_id, before_root_id):
+                key = _eprop(e, "order_key")
+                if key:
+                    return mid_key(indexed(collection_id, below=key), key)
+        return after_key(indexed(collection_id))
     pairs = sorted(
         ((_eprop(e, "order_key") or "", str(e.get("dst") or ""))
          for e in _membership_edges(db, collection_id)))
@@ -876,8 +899,17 @@ def add_artifact_to_collection(db: LatticeDatabase, collection_id: str, root_id:
         return False
 
 
+def _edges_between(db: LatticeDatabase, collection_id: str, root_id: str) -> list:
+    """The edges from a container to one member: an indexed read where the store has one, else
+    the container's whole edge list, filtered."""
+    between = _indexed(db, "edges_between")
+    if between is not None:
+        return between(collection_id, root_id) or []
+    return [e for e in _membership_edges(db, collection_id) if e.get("dst") == root_id]
+
+
 def _find_membership(db: LatticeDatabase, collection_id: str, root_id: str) -> Optional[Dict[str, Any]]:
-    for e in _membership_edges(db, collection_id):
+    for e in _edges_between(db, collection_id, root_id):
         if e.get("dst") == root_id:
             return e
     return None
@@ -1569,7 +1601,8 @@ def archive_artifact(db: LatticeDatabase, user_id: str, artifact_id: str) -> boo
         return False
     raw["state"] = "archived"
     db.artifacts.put_artifact(raw)
-    _boundary.emit_artifact_change(_feed_doc(raw, modified_by=user_id), _boundary.DELETED)
+    doc = _feed_doc(raw, modified_by=user_id)
+    _after_commit(db, lambda: _boundary.emit_artifact_change(doc, _boundary.DELETED))
     return True
 
 

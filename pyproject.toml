@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agience-mantle"
-version = "0.3.2"
+version = "0.3.3"
 description = "Agience Mantle — the standalone data store: SQLite + encrypted content-addressed filesystem, artifacts/collections with immutable version lineage, CRUDEASIO access grants, and a Merkle-synced mesh. Runs with zero external database processes."
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -169,6 +169,13 @@ service = [
     "bcrypt>=4.0",
     "itsdangerous>=2.1",
     "pyyaml>=6.0",
+    # `/status` runs its reads on a limiter of its own and abandons them on a timeout
+    # (`to_thread.run_sync(abandon_on_cancel=...)`, from anyio 4.1).
+    "anyio>=4.1",
+    # A stack dump of every thread of a running node, taken from outside it
+    # (`py-spy dump --pid PID`), with no restart and no change to the process. A hung node is
+    # diagnosed from that dump; restarting it first loses the evidence.
+    "py-spy>=0.3.14",
 ]
 
 # `agience-prism` is named here for the tests, so that `[dev]` installs without `[service]` still

@@ -10,7 +10,11 @@ What a lane carries, for the owner who enrolled the node:
 
 - every grant on a collection the owner reaches, and every grant the owner holds, in any state,
   so a revoke travels the same way as the grant it ends;
-- each collection the owner reaches, with its members.
+- each collection the owner reaches, with its members;
+- every edge between two of those rows, so membership and order arrive with them.
+
+A home node is scoped to its owner: with a lane identity configured it pulls no peer leaves, only
+its lane. Other content reaches it on demand (`sync.resolve`) inside the demand envelope.
 
 Grants are signed as on the leaves (`sync._published`), and the home node applies the lane through
 `sync._apply_artifacts`, so an unsigned or altered grant is refused there as on any other path.
@@ -54,6 +58,12 @@ def lane_key(node: str) -> str:
 
 def _reg_id(node: str) -> str:
     return "home-node:" + str(node)
+
+
+def is_home_node() -> bool:
+    """True when this node pulls a lane (`MANTLE_HOME_LANE_IDENTITY` is set): it is an owner's home
+    node, scoped to that owner's lane rather than to the peers' leaves."""
+    return bool((os.getenv(IDENTITY_ENV) or "").strip())
 
 
 def register(store, owner: str, node: str, recipient: str) -> Dict[str, Any]:
@@ -106,8 +116,35 @@ def lane_rows(store, owner: str) -> List[Dict[str, Any]]:
                 break
     docs = store.artifacts.get_many(dict.fromkeys(ids)) if ids else {}
     rows = list(grants.values()) + [docs[i] for i in dict.fromkeys(ids) if i in docs]
-    return [d for d in rows if sync._is_replicated(d.get("content_type"))
+    rows = [d for d in rows if sync._is_replicated(d.get("content_type"))
             and not str(d.get("id")).startswith(sync._KEY_ROW_PREFIX)]
+    return rows + _edges_among(store, [str(d["id"]) for d in rows])
+
+
+def _edges_among(store, ids: List[str]) -> List[Dict[str, Any]]:
+    """The edges whose two ends are both in `ids`, as wire records (`{"f","t","label","props"}`,
+    the shape `sync._apply_edges` takes). An edge to a row the lane does not carry stays out."""
+    from mantle.mesh import sync
+
+    g = sync._edges(store)
+    if g is None or not ids:
+        return []
+    inside, out = set(ids), []
+    for src, edges in g.edges_of_many(ids, direction="out").items():
+        for e in edges:
+            if e["dst"] not in inside:
+                continue
+            props = dict(e.get("props") or {})
+            for k in ("force", "propagate", "is_origin", "order_key"):
+                if e.get(k) is not None:
+                    props[k] = e[k]
+            out.append({"f": src, "t": e["dst"], "label": e["label"], "props": props})
+    return out
+
+
+def _sort_key(d: Dict[str, Any]) -> tuple:
+    return (str(d.get("id") or ""), str(d.get("f") or ""), str(d.get("t") or ""),
+            str(d.get("label") or ""))
 
 
 def publish_lanes(store, plane=None) -> Dict[str, Any]:
@@ -125,7 +162,7 @@ def publish_lanes(store, plane=None) -> Dict[str, Any]:
     akey = signing_key()
     put = 0
     for reg in regs:
-        rows = sorted(lane_rows(store, reg["owner"]), key=lambda d: str(d.get("id")))
+        rows = sorted(lane_rows(store, reg["owner"]), key=_sort_key)
         body = "\n".join(json.dumps(sync._published(d, akey), separators=(",", ":"),
                                     sort_keys=True, ensure_ascii=False) for d in rows).encode("utf-8")
         digest = hashlib.sha256(body + reg["recipient"].encode("ascii")).hexdigest()
@@ -181,7 +218,8 @@ def pull_lane(store, identity: Optional[str] = None, plane=None, *,
     rows = [json.loads(line) for line in body.decode("utf-8").splitlines() if line.strip()]
     stats: Dict[str, int] = {}
     applied = sync._apply_artifacts(store, rows, stats=stats) if rows else 0
-    return {"lane": "applied", "rows": len(rows), "applied": applied, **stats}
+    edges = sync._apply_edges(store, rows) if rows else 0
+    return {"lane": "applied", "rows": len(rows), "applied": applied, "edges": edges, **stats}
 
 
 def round_(store) -> Dict[str, Any]:

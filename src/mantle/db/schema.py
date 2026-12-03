@@ -114,6 +114,9 @@ VERTEX_DDL: List[str] = [
     # The version lineage. Without this index a lineage walk is a full scan, which is the
     # difference between versioning being usable and being nominal.
     "CREATE INDEX IF NOT EXISTS ix_v_root_id ON vertex(root_id)",
+    # The lineage in version order. A newest-first walk over a set of roots
+    # (`newest_of_many`) finds each root's newest version with one seek at the end of its range.
+    "CREATE INDEX IF NOT EXISTS ix_v_lineage ON vertex(root_id, _origin, _seq)",
     "CREATE INDEX IF NOT EXISTS ix_v_root   ON vertex(origin_root)",
     # ── the authorization plane: grants, by who holds one and what it reaches ──
     #
@@ -251,7 +254,8 @@ SUPPORT_DDL: List[str] = [
     # What moved the reach generation: one row per step of `c_reach_gen`, written in the same
     # transaction (`seq.reach_moved`). `kind` is add, change or remove for a containment edge,
     # context for a context edge, grant for a grant (`src` and `dst` are its new and prior
-    # grantee) and relabel for a state relabel. A held light cone reads the rows since its own
+    # grantee, and `mask` the grant's id when it was written rather than deleted) and relabel
+    # for a state relabel. A held light cone reads the rows since its own
     # generation and keeps or extends itself rather than walking again. The last
     # `seq.REACH_LOG_KEEP` rows are kept.
     """CREATE TABLE IF NOT EXISTS reach_change (

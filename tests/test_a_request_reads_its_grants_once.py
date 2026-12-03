@@ -74,3 +74,17 @@ def test_a_nested_scope_shares_the_outer_one():
             v._grants("u-1", "user")
         v._grants("u-1", "user")
     assert r.calls == 1
+
+
+def test_a_listed_page_opens_its_bodies_in_one_scope(monkeypatch):
+    """B-4411: `_decrypt_page` opened each member outside any scope, so each body's key ask
+    re-read the caller's grants, and a page by the Board account held the lane for minutes."""
+    from mantle.routers import artifacts_router
+    from mantle.search.mantle import oracle
+
+    seen = []
+    monkeypatch.setattr(artifacts_router.store, "decrypt_listed",
+                        lambda row: seen.append(oracle._ONE_READ.get()))
+    artifacts_router._decrypt_page([{"id": str(i)} for i in range(5)])
+    assert len(seen) == 5 and seen[0] is not None and all(s is seen[0] for s in seen)
+    assert oracle._ONE_READ.get() is None

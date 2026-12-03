@@ -275,6 +275,7 @@ class TestContainerEmitsChangeEvent:
         from mantle.db import backend as dba
         entity = MagicMock()
         db = MagicMock()
+        db.conn.after_commit.side_effect = lambda fn: fn()   # no write open: runs at once
         with patch("mantle.db.lattice_api._boundary.emit_artifact_change") as emit:
             dba.create_collection(db, entity)
         db.artifacts.put_artifact.assert_called_once()   # the write chokepoint

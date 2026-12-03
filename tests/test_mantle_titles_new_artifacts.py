@@ -90,7 +90,8 @@ def test_name_is_answered_as_the_shown_title():
     assert new_titles.name_as_shown(doc)["name"] == "Older row"
     body = router._artifact_body({"id": "a", "context": json.dumps({"title": "T"})})
     assert body["name"] == "T"
-    page = router._page([{"id": "b", "context": json.dumps({"title": "P"})}], total=1, has_more=False)
+    page = router._page(router._named([{"id": "b", "context": json.dumps({"title": "P"})}]),
+                        total=1, has_more=False)
     assert page["items"][0]["name"] == "P"
 
 

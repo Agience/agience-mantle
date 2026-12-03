@@ -40,6 +40,7 @@ from typing import AbstractSet, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 
 from . import cell as cell_mod
+from . import proximity
 from .oracle import KeyRequest, OracleService
 from .stores import CellStore
 
@@ -203,7 +204,7 @@ class MantleQueryEngine:
         self._cache = _CellCache(ttl_seconds=cell_cache_ttl_s)
         self._nprobe = nprobe
         # How the result set STOPS. See `_beacon_cut`. `MANTLE_SEARCH_CUT=none` returns the
-        # whole scored horizon and lets the caller's top_k be the only bound.
+        # whole scored set uncut.
         import os as _os
         if cut is None:
             cut = (_os.getenv("MANTLE_SEARCH_CUT", CUT_BEACON) or CUT_BEACON).strip().lower()
@@ -225,7 +226,6 @@ class MantleQueryEngine:
         authorized_contexts: Iterable[Tuple[str, str]],
         request: "KeyRequest",
         *,
-        top_k: int = 50,
         authorized_artifacts: Optional[AbstractSet[str]] = None,
     ) -> List[MantleHit]:
         """Run a vector search over the union of authorized cells.
@@ -258,10 +258,10 @@ class MantleQueryEngine:
         merge results. Deduplicates by ``(artifact_id, chunk_id)`` — when a
         chunk appears in multiple authorized contexts, the highest score wins.
 
-        Returns AT MOST ``top_k`` hits sorted by descending score. ``top_k`` is the
-        horizon; how many of it belong together is read off the spectrum by
-        :meth:`_beacon_cut`, so a query with three good answers returns three rather than
-        fifty with a tail of noise.
+        Returns hits sorted by descending score. There is no count to ask for: every chunk of
+        the cone-confined routed set is scored, and how many of them belong to the answer is read
+        off that set's own spectrum by :meth:`_beacon_cut`, so a query with three belonging
+        answers returns three, whatever the size of the set around them.
 
         Raises :class:`ValueError` when ``query_embedding`` is empty or
         when the cell store isn't wired up.
@@ -282,9 +282,6 @@ class MantleQueryEngine:
 
         contexts = list(authorized_contexts)
         if not contexts:
-            return []
-
-        if top_k <= 0:
             return []
 
         # Empty-but-present is "the light cone authorized nothing" and must not be
@@ -317,6 +314,7 @@ class MantleQueryEngine:
         # Systemic-fault bookkeeping — see `_load_cell` and the check below.
         attempted = 0
         failed_auth = 0
+        make_probe = proximity.probe_factory()
 
         for principal_id, collection_id in contexts:
             if not principal_id or not collection_id:
@@ -338,6 +336,7 @@ class MantleQueryEngine:
                         q, chunks, principal_id, collection_id, best,
                         authorized_artifacts=authorized_artifacts,
                         vectors=vectors,
+                        probe_factory=make_probe,
                     )
 
         #
@@ -364,9 +363,7 @@ class MantleQueryEngine:
         # Sort by score descending.
         hits = sorted(best.values(), key=lambda h: h.score, reverse=True)
 
-        # `top_k` is the horizon, not the answer: it bounds what the caller is willing to
-        # look at, and the cut decides how much of that actually belongs together.
-        hits = hits[:top_k]
+        # No horizon: the cut reads the whole scored set and decides how much of it belongs.
         if self._cut == CUT_BEACON and vectors is not None:
             hits = self._beacon_cut(q, hits, vectors)
         return hits
@@ -454,12 +451,13 @@ class MantleQueryEngine:
     ) -> List[MantleHit]:
         """Where this result set stops, read off its own spectrum. See the module header.
 
-        ``hits`` is already the bounded, score-ordered horizon, which is the pool
-        :func:`beacon.cut.select` documents itself as wanting: it reads the structure of the
-        set it is handed, so handing it the whole corpus asks a different question. Order is
-        preserved — beacon decides membership, cosine decides rank.
+        ``hits`` is every scored chunk of the cone-confined routed set, in score order. The
+        set is already bounded twice before it gets here — by the light cone and by routing to
+        the query's nearest cells — so it is the candidate pool :func:`beacon.cut.select` reads,
+        with no count cut into it first. Order is preserved — beacon decides membership, cosine
+        decides rank.
 
-        Degrades to the uncut horizon on anything unexpected. A cut is a refinement of an
+        Degrades to the uncut scored set on anything unexpected. A cut is a refinement of an
         answer that already exists; failing to take one must not cost the answer.
         """
         if len(hits) <= 2:
@@ -475,7 +473,7 @@ class MantleQueryEngine:
         except Exception:
             logger.warning(
                 "MANTLE: the beacon cut could not be taken over %d candidates; returning the "
-                "uncut horizon", len(hits), exc_info=True,
+                "uncut scored set", len(hits), exc_info=True,
             )
             return hits
         return cut or hits
@@ -490,14 +488,16 @@ class MantleQueryEngine:
         *,
         authorized_artifacts: Optional[AbstractSet[str]] = None,
         vectors: Optional[dict[Tuple[str, int], np.ndarray]] = None,
+        probe_factory: Optional["proximity.ProbeFactory"] = None,
     ) -> None:
         """Cosine-score every AUTHORIZED chunk in a cell against ``query``; update ``best``.
 
-        ``query`` is already L2-normalized. Embeddings are stacked and scored in a
-        single matrix-vector product (BLAS) rather than a Python per-chunk loop —
-        **behavior-identical** (same cosine, same best-score-wins dedup, same
-        missing-field / dim-mismatch / zero-norm skips), ~10-100x faster on dense
-        cells (MANTLE-SEARCH-SPEC Change A).
+        ``query`` is already L2-normalized. The unit rows are handed to the proximity probe
+        (:mod:`.proximity`: the instrument's ``SpectrumProbe`` when a host registers the ``optics``
+        seam, else a full scan with the same contract), which returns every row's L2 distance
+        from the query; the cosine is ``1 - d^2 / 2``. Best score wins on a duplicate key, and
+        rows with a missing field, the wrong dimension or zero norm are skipped.
+        ``probe_factory`` is the one :meth:`search` resolved for the whole query.
 
         ``authorized_artifacts`` narrows "every chunk in the cell" to "every chunk
         of an artifact this principal may read". The cell's contents are wider than
@@ -509,6 +509,47 @@ class MantleQueryEngine:
         the rows already normalized for the cosine — recomputing them would mean holding the
         decrypted chunks past the point the scorer needs them.
         """
+        ids, vecs = self._admit(chunks, query.size, authorized_artifacts)
+        if not vecs:
+            return
+        M = np.stack(vecs)                          # [n, dim]
+        norms = np.linalg.norm(M, axis=1)          # [n]
+        keep = norms > 0                            # drop zero-norm vectors (parity)
+        if not keep.any():
+            return
+        # Distance is asked of the probe; on unit rows and a unit query, cos = 1 - d^2 / 2.
+        unit = M[keep] / norms[keep, None]
+        make = probe_factory if probe_factory is not None else proximity.probe_factory()
+        probe = make(unit.astype(np.float64))
+        q64 = np.asarray(query, dtype=np.float64)
+        hits = probe.within(q64, proximity.covering_radius(unit, q64))
+        kept_ids = [ids[i] for i in np.nonzero(keep)[0]]
+        for hit in hits:
+            row = int(hit.index)
+            artifact_id, chunk_id = kept_ids[row]
+            score = 1.0 - float(hit.distance) ** 2 / 2.0
+            key = (artifact_id, chunk_id)
+            existing = best.get(key)
+            if existing is None or score > existing.score:
+                best[key] = MantleHit(
+                    artifact_id=artifact_id,
+                    chunk_id=chunk_id,
+                    score=score,
+                    principal_id=principal_id,
+                    collection_id=collection_id,
+                )
+                if vectors is not None:
+                    vectors[key] = unit[row]
+
+    @staticmethod
+    def _admit(
+        chunks: List[dict],
+        dim: int,
+        authorized_artifacts: Optional[AbstractSet[str]],
+    ) -> Tuple[List[Tuple[str, int]], List[np.ndarray]]:
+        """The rows the scorer sees: each chunk with an id, an artifact in the caller's cone
+        and a vector of the query's dimension, as ``((artifact_id, chunk_id), vector)``.
+        Nothing outside what this returns is ever scored."""
         ids: List[Tuple[str, int]] = []
         vecs: List[np.ndarray] = []
         for chunk in chunks:
@@ -523,36 +564,12 @@ class MantleQueryEngine:
                 vec = np.asarray(embedding, dtype=np.float32)
             except (TypeError, ValueError):
                 continue
-            if vec.ndim != 1 or vec.size != query.size:
+            if vec.ndim != 1 or vec.size != dim:
                 # Mismatched dimensions — skip silently rather than fail the query.
                 continue
             ids.append((artifact_id, chunk_id))
             vecs.append(vec)
-        if not vecs:
-            return
-        M = np.stack(vecs)                          # [n, dim]
-        norms = np.linalg.norm(M, axis=1)          # [n]
-        keep = norms > 0                            # drop zero-norm vectors (parity)
-        if not keep.any():
-            return
-        # query is pre-normalized, so cosine == (unit rows) @ query, one matmul.
-        unit = M[keep] / norms[keep, None]
-        scores = unit @ query
-        kept_ids = [ids[i] for i in np.nonzero(keep)[0]]
-        for row, ((artifact_id, chunk_id), s) in enumerate(zip(kept_ids, scores)):
-            score = float(s)
-            key = (artifact_id, chunk_id)
-            existing = best.get(key)
-            if existing is None or score > existing.score:
-                best[key] = MantleHit(
-                    artifact_id=artifact_id,
-                    chunk_id=chunk_id,
-                    score=score,
-                    principal_id=principal_id,
-                    collection_id=collection_id,
-                )
-                if vectors is not None:
-                    vectors[key] = unit[row]
+        return ids, vecs
 
     # ------------------------------------------------------------------
     # Cache management

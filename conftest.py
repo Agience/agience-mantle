@@ -77,6 +77,20 @@ def under_install_data(path) -> bool:
     return _g.guarded(path)
 
 
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _close_local_search_indexes():
+    """Close the local search index stores a test opened. The process keeps one store per index
+    file, and each test's index lives in its own temporary directory, so without this every test
+    leaves its files open until the run reaches the open-file limit."""
+    yield
+    wiring = sys.modules.get("mantle.search.mantle.wiring")
+    if wiring is not None:
+        wiring.reset_file_sse_stores()
+
+
 def pytest_sessionfinish(session, exitstatus):
     if TOUCHED:
         seen = sorted(set(TOUCHED))

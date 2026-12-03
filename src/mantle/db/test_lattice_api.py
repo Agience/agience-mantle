@@ -759,3 +759,139 @@ def test_newest_of_many_walks_each_lineage_newest_first(db):
     db.artifacts.newest_of_many(["root-A", "root-B"],
                                 lambda docs: order.setdefault(len(order), [d["id"] for d in docs]))
     assert sorted(order.values()) == sorted([[d["id"] for d in reversed(v)] for v in full.values()])
+
+
+def test_newest_of_many_reads_one_doc_per_root_however_long_the_lineage(db):
+    for i in range(40):
+        api.create_artifact(db, _version("a%02d" % i, "root-A", content="a" * 2000))
+    api.create_artifact(db, _version("b0", "root-B"))
+    con = db.artifacts.db.conn()
+    sent = []
+    con.set_trace_callback(sent.append)
+    try:
+        got = db.artifacts.newest_of_many(["root-A", "root-B"], lambda docs: next(docs, None))
+    finally:
+        con.set_trace_callback(None)
+    assert {k: v["id"] for k, v in got.items()} == {"root-A": "a39", "root-B": "b0"}
+    # One statement for both roots, one row each: no older version's key or doc is read.
+    assert len(sent) == 1, sent
+    walked = db.artifacts.newest_of_many(["root-A"], lambda docs: {"ids": [d["id"] for d in docs]})
+    assert walked["root-A"]["ids"] == ["a%02d" % i for i in reversed(range(40))]
+    from mantle.db.vertex import LINEAGE_HEAD_SQL, LINEAGE_HEADS_SQL
+    plan = con.execute("EXPLAIN QUERY PLAN " + LINEAGE_HEADS_SQL % ",".join([LINEAGE_HEAD_SQL] * 2),
+                       ("root-A", "root-B")).fetchall()
+    detail = " ".join(str(tuple(r)[-1]) for r in plan)
+    assert "COVERING INDEX ix_v_lineage" in detail, detail
+    assert "SCAN vertex" not in detail and "TEMP B-TREE" not in detail, detail
+
+
+def test_newest_of_many_walks_past_the_head_once_without_repeating_it(db):
+    for i in range(5):
+        api.create_artifact(db, _version("w%d" % i, "root-W"))
+    walk = []
+
+    def pick(docs):
+        for d in docs:
+            walk.append(d["id"])
+            if len(walk) == 1:  # a version written between the head read and the walk past it
+                api.create_artifact(db, _version("w9", "root-W"))
+        return None
+    db.artifacts.newest_of_many(["root-W"], pick)
+    assert walk == ["w4", "w3", "w2", "w1", "w0"], walk
+
+
+def test_a_board_sized_member_listing_reads_one_row_per_member(db):
+    """1500 members, each with a history, listed by content type as the Board lists its tickets:
+    the store statements grow with the members walked, one per `MEMBER_CHUNK`, never with the
+    versions behind them."""
+    _mk_collection(db, "col-board")
+    members, versions = 1500, 3
+    for m in range(members):
+        root = "root-%04d" % m
+        for v in range(versions):
+            api.create_artifact(db, _entity(
+                aid="%s-v%d" % (root, v), root_id=root, collection_id="col-board",
+                content_type="text/markdown" if m % 5 == 0 else "text/markdown; board=finished"))
+        api.add_artifact_to_collection(db, "col-board", root)
+    con = db.artifacts.db.conn()
+    sent = []
+    con.set_trace_callback(lambda sql: sent.append(sql) if "FROM vertex" in sql else None)
+    try:
+        live = [d for d in api.iter_collection_artifacts(db, "col-board", decrypt=False)
+                if d.get("content_type") == "text/markdown"]
+    finally:
+        con.set_trace_callback(None)
+    assert len(live) == members // 5
+    assert all(d["id"].endswith("-v%d" % (versions - 1)) for d in live), "the newest version"
+    assert len(sent) == -(-members // api.MEMBER_CHUNK), (len(sent), sent[:3])
+
+
+def test_lineage_newest_first_is_versions_of_reversed_past_the_first_page(db):
+    from mantle.db.vertex import LINEAGE_FIRST
+    n = LINEAGE_FIRST * 2 + 3
+    for i in range(n):
+        api.create_artifact(db, _version("r%03d" % i, "root-L", collection="col-%d" % (i % 2)))
+    want = [d["id"] for d in reversed(db.artifacts.versions_of("root-L"))]
+    assert len(want) == n
+    assert [d["id"] for d in db.artifacts.lineage_newest_first("root-L")] == want
+    assert list(db.artifacts.lineage_newest_first("no-such-root")) == []
+
+
+def test_lineage_newest_first_reads_the_index_and_no_doc(db):
+    from mantle.db.vertex import LINEAGE_NEWEST_SQL
+    for i in range(30):
+        api.create_artifact(db, _version("q%02d" % i, "root-Q"))
+    plan = db.artifacts.db.read().execute(
+        "EXPLAIN QUERY PLAN " + LINEAGE_NEWEST_SQL, ("root-Q", 8, 0)).fetchall()
+    detail = " ".join(str(tuple(r)[-1]) for r in plan)
+    assert "COVERING INDEX ix_v_lineage" in detail, detail
+    assert "TEMP B-TREE" not in detail, detail
+
+
+def test_current_version_of_a_long_lineage_parses_one_doc(db, monkeypatch):
+    from mantle.db import vertex
+    for i in range(40):
+        api.create_artifact(db, _version("h%02d" % i, "root-H"))
+    parsed = []
+    real = vertex.json.loads
+    monkeypatch.setattr(vertex.json, "loads", lambda s, *a, **k: parsed.append(1) or real(s, *a, **k))
+    got = db.artifacts.newest_of_many(["root-H"], api._member_pick("col-1", False))
+    assert got["root-H"]["id"] == "h39"
+    assert len(parsed) == 1, "the newest live version is the first doc read"
+    walk = db.artifacts.lineage_newest_first
+    drawn = []
+
+    def counted(root):
+        for d in walk(root):
+            drawn.append(d["id"])
+            yield d
+    monkeypatch.setattr(db.artifacts, "lineage_newest_first", counted)
+    assert api.get_current_in_collection(db, "col-1", "root-H").id == "h39"
+    assert drawn == ["h39"], "the update path reads the head, not the history"
+
+
+def test_current_in_collection_walks_past_newer_versions_elsewhere(db):
+    api.create_artifact(db, _version("c1", "root-C", collection="col-1"))
+    api.create_artifact(db, _version("c2", "root-C", collection="col-1", state="archived"))
+    api.create_artifact(db, _version("c3", "root-C", collection="col-2"))
+    assert api.get_current_in_collection(db, "col-1", "root-C").id == "c1"
+    assert api.get_current_in_collection(db, "col-2", "root-C").id == "c3"
+    assert api.get_current_in_collection(db, "col-3", "root-C") is None
+    assert api.get_latest_live_artifact(db, "root-C").id == "c3"
+    assert api.get_latest_live_artifact(db, "root-C", "col-1").id == "c1"
+
+
+def test_the_lineage_placement_check_seeks_the_lineage_not_the_container(db):
+    from mantle.db.vertex import LINEAGE_PLACED_SQL
+    for i in range(30):
+        api.create_artifact(db, _version("m%02d" % i, "root-%02d" % i))
+    plan = db.artifacts.db.read().execute(
+        "EXPLAIN QUERY PLAN " + LINEAGE_PLACED_SQL, ("root-01", "x", "col-1")).fetchall()
+    detail = " ".join(str(tuple(r)[-1]) for r in plan)
+    assert ("ix_v_root_id" in detail or "ix_v_lineage" in detail), detail
+    assert "ix_v_collection" not in detail, detail
+    api.create_artifact(db, _version("m01b", "root-01"))
+    assert db.artifacts.db.read().execute(
+        LINEAGE_PLACED_SQL, ("root-01", "m01b", "col-1")).fetchone() is not None
+    assert db.artifacts.db.read().execute(
+        LINEAGE_PLACED_SQL, ("root-01", "m01b", "col-2")).fetchone() is None

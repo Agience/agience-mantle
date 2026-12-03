@@ -62,6 +62,10 @@ class MeshNode:
     def has_region(self, region_id: str) -> bool:
         return region_id in self._shards
 
+    def regions(self) -> List[str]:
+        """The region ids this node holds a shard for."""
+        return sorted(self._shards)
+
     def version_of(self, region_id: str) -> int:
         s = self._shards.get(region_id)
         return s["manifest"].version if s else -1

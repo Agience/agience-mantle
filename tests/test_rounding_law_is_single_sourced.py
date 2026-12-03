@@ -145,6 +145,11 @@ ALLOWED = {
         "to compute. ACCUMULATION — each entry of `MᵀM` is a sum of `dim_in` products, so "
         "`n_operations = dim_in`, `total = 1.0` (the compared quantity is a deviation from the "
         "identity, unit-magnitude). Bit-identical to the `eps32 * dim_in` it replaced.",
+    ("mantle/proximity.py", "covering_radius"):
+        "READ ONLY — reads float64's epsilon and hands it to `prism.rounding."
+        "accumulated_rounding`. ACCUMULATION — a squared distance and the two squared norms "
+        "behind its triangle bound are each a sum of `dim` non-negative squares, so the radius "
+        "the probe is asked for is widened by the forward error of those sums.",
 }
 
 _EPS_NAMES = {"eps", "_eps", "epsilon", "_epsilon", "EPS", "EPSILON"}

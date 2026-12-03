@@ -45,6 +45,9 @@ class _FakeArtifactStore:
     def versions_of(self, root_id: str) -> list[dict]:
         return list(self._versions.get(root_id, []))
 
+    def lineage_newest_first(self, root_id: str):
+        return iter(reversed(self.versions_of(root_id)))
+
 
 class _FakeGraph:
     def edges_of(self, node, label=None, direction="out", limit=None) -> list:
@@ -137,12 +140,11 @@ class _FakeRanker:
         self._hits = hits or []
         self._raises = raises
 
-    def search(self, query_embedding, contexts, request=None, *, top_k,
+    def search(self, query_embedding, contexts, request=None, *,
                authorized_artifacts=None):
         self.calls.append({
             "query_embedding": list(query_embedding),
             "contexts": list(contexts),
-            "top_k": top_k,
             "authorized_artifacts": (
                 None if authorized_artifacts is None else set(authorized_artifacts)
             ),

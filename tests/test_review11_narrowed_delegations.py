@@ -132,6 +132,22 @@ def test_a_token_from_before_its_person_s_sign_in_bound_is_refused(monkeypatch):
     assert D.resolve_auth(token="a.b.c", store_db=None).user_id == "alice"
 
 
+def test_a_stale_bounds_refusal_says_so_and_a_sign_out_says_sign_in_again(monkeypatch):
+    """B-1326: under load the bounds poll went stale and every call was refused as signed out,
+    sending the person to sign in again, which does not help. Each refusal names its reason."""
+    from prism.trust import not_before
+
+    claims = {"sub": "alice", "iat": 999, "aud": "mantle", "iss": D.config.AUTHORITY_ISSUER}
+    monkeypatch.setattr(D, "verify_token", lambda t: claims)
+    for why, says, not_says in (("stale", "stale", "signed out"),
+                                ("signed_out", "signed out; sign in again", "stale")):
+        monkeypatch.setattr(not_before, "refusal", lambda c, why=why: why, raising=False)
+        with pytest.raises(HTTPException) as refused:
+            D.resolve_auth(token="a.b.c", store_db=None)
+        assert refused.value.status_code == 401
+        assert says in refused.value.detail and not_says not in refused.value.detail
+
+
 def test_a_moved_bound_forgets_that_person_s_origin_verdicts(monkeypatch):
     from prism.trust import not_before
 

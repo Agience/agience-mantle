@@ -4,8 +4,10 @@ Every route, `/health` among them, is served from one event loop. A call that bl
 (a lock with no timeout, a network wait) freezes all of them while the daemon threads keep
 running, so the process looks alive and serves nothing. The watchdog is a daemon thread that asks
 the loop to answer every `INTERVAL_S`. A loop that does not answer within `STALL_S` gets every
-thread's stack written to stderr, so the cause is in the journal, and the process exits, so the
-service manager starts it again.
+thread's stack written to stderr, so the cause is in the journal. If the loop has still not
+answered once the stacks are written, the process exits, so the service manager starts it again.
+A loop that answered meanwhile (a starved machine, not a blocked loop) is left running: a restart
+there only adds a cold start to the wait.
 """
 from __future__ import annotations
 
@@ -64,15 +66,20 @@ class LoopWatchdog:
                 return                      # the loop is closed: nothing left to watch
             if answered.wait(self.stall_s) or self._stop.is_set():
                 continue
-            self.stalled = True
             out = self.out or sys.stderr
             logger.critical("the event loop has not answered for %.0fs; every thread's stack "
-                            "follows, then the process exits", self.stall_s)
+                            "follows", self.stall_s)
             try:
                 faulthandler.dump_traceback(file=out, all_threads=True)
                 out.flush()
             except Exception:
                 logger.exception("the stacks could not be written")
+            if answered.is_set():
+                logger.warning("the event loop answered while its stacks were written; "
+                               "the process goes on")
+                continue
+            self.stalled = True
+            logger.critical("the event loop still has not answered; the process exits")
             self.on_stall()
             return
 

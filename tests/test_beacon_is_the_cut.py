@@ -9,7 +9,7 @@ Grouped by the question each group answers:
 
 - ``TestTheCutIsTaken`` — does the arm actually cut, and is the cut derived from the data?
 - ``TestTheCutIsSelectable`` — can an operator turn it off, and is off honest?
-- ``TestTheCutNeverCostsTheAnswer`` — does a cut that cannot be taken degrade to the horizon?
+- ``TestTheCutNeverCostsTheAnswer`` — does a cut that cannot be taken degrade to the uncut set?
 - ``TestTheCutDoesNotDragPrismIn`` — does putting beacon on the path add an install requirement?
 - ``TestWhyNotTheFusedList`` — the reason the cut is here and not after RRF, measured.
 """
@@ -87,11 +87,11 @@ def _seeded(cut: str, chunks):
 class TestTheCutIsTaken:
     def test_the_arm_returns_fewer_than_the_horizon(self):
         """The horizon is what the caller will look at; the cut is how much of it belongs
-        together. If the arm still returned exactly `top_k`, the constant would still be
-        deciding and beacon would be decoration."""
+        together. If the arm still returned every scored chunk, the cut would be
+        decoration."""
         query, chunks = _topic_corpus()
         engine = _seeded(CUT_BEACON, chunks)
-        hits = engine.search(query, [("owner-A", "col-1")], req(), top_k=len(chunks))
+        hits = engine.search(query, [("owner-A", "col-1")], req())
         assert 0 < len(hits) < len(chunks)
 
     def test_the_cut_keeps_the_coherent_group_and_drops_the_diffuse_tail(self):
@@ -105,7 +105,7 @@ class TestTheCutIsTaken:
         rate than an off-topic one. Keeping everything meets neither."""
         query, chunks = _topic_corpus()
         engine = _seeded(CUT_BEACON, chunks)
-        hits = engine.search(query, [("owner-A", "col-1")], req(), top_k=len(chunks))
+        hits = engine.search(query, [("owner-A", "col-1")], req())
         kept = {h.artifact_id for h in hits}
         n_on = sum(c["artifact_id"].startswith("on-") for c in chunks)
         n_off = len(chunks) - n_on
@@ -119,7 +119,7 @@ class TestTheCutIsTaken:
         arm's contribution to RRF a function of the screen rather than of similarity."""
         query, chunks = _topic_corpus()
         engine = _seeded(CUT_BEACON, chunks)
-        hits = engine.search(query, [("owner-A", "col-1")], req(), top_k=len(chunks))
+        hits = engine.search(query, [("owner-A", "col-1")], req())
         assert [h.score for h in hits] == sorted((h.score for h in hits), reverse=True)
 
     def test_the_cut_size_is_read_from_the_data_and_not_fixed(self):
@@ -130,25 +130,17 @@ class TestTheCutIsTaken:
             query, chunks = _topic_corpus(n_on=n_on, n_off=40 - n_on, seed=seed)
             engine = _seeded(CUT_BEACON, chunks)
             counts.add(len(engine.search(
-                query, [("owner-A", "col-1")], req(), top_k=len(chunks),
+                query, [("owner-A", "col-1")], req(),
             )))
         assert len(counts) > 1, f"the cut returned the same size every time: {counts}"
 
-    def test_the_callers_top_k_is_still_a_ceiling(self):
-        """The cut narrows the horizon; it never widens it. A cut that could return more
-        than the caller asked for would break every paginating consumer."""
-        query, chunks = _topic_corpus()
-        engine = _seeded(CUT_BEACON, chunks)
-        assert len(engine.search(
-            query, [("owner-A", "col-1")], req(), top_k=3,
-        )) <= 3
 
 
 class TestTheCutIsSelectable:
     def test_none_returns_the_whole_horizon(self):
         query, chunks = _topic_corpus()
         engine = _seeded(CUT_NONE, chunks)
-        hits = engine.search(query, [("owner-A", "col-1")], req(), top_k=len(chunks))
+        hits = engine.search(query, [("owner-A", "col-1")], req())
         assert len(hits) == len(chunks)
 
     def test_the_env_var_selects_it(self, monkeypatch):
@@ -178,7 +170,7 @@ class TestTheCutNeverCostsTheAnswer:
             beacon_cut, "select",
             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no reading")),
         )
-        hits = engine.search(query, [("owner-A", "col-1")], req(), top_k=len(chunks))
+        hits = engine.search(query, [("owner-A", "col-1")], req())
         assert len(hits) == len(chunks)
 
     @pytest.mark.parametrize("n", [1, 2])
@@ -188,7 +180,7 @@ class TestTheCutNeverCostsTheAnswer:
         query, chunks = _topic_corpus()
         engine = _seeded(CUT_BEACON, chunks[:n])
         assert len(engine.search(
-            query, [("owner-A", "col-1")], req(), top_k=10,
+            query, [("owner-A", "col-1")], req(),
         )) == n
 
 

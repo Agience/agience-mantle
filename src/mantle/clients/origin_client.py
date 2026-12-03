@@ -51,6 +51,11 @@ _REQUEST_TIMEOUT_SECONDS = 3.0
 #: node whose Origin starts after Mantle picks it up without a restart.
 _UNREACHABLE_MEMO_SECONDS = 60.0
 
+#: How long Origin's answer to `get_operator_id` stands for a caller that is not `fresh`. The
+#: operator is audit context on every system-acting scope, and a bulk pass opens one scope per row:
+#: one call a minute, not one per row.
+_ANSWER_MEMO_SECONDS = 60.0
+
 
 class OriginClient:
     """HTTP shim to Origin for cross-service identity lookups."""
@@ -72,6 +77,8 @@ class OriginClient:
         )
         #: monotonic deadline before which Origin is treated as absent without a call.
         self._unreachable_until = 0.0
+        #: Origin's last answer to `get_operator_id` and the monotonic deadline it stands until.
+        self._answer: tuple[float, Optional[str]] = (0.0, None)
 
     @property
     def enabled(self) -> bool:
@@ -142,6 +149,8 @@ class OriginClient:
             # only late at boot is asked again rather than held against the caller for 60 s.
             logger.debug("Origin recently unreachable; skipping get_operator_id")
             return None
+        if not fresh and time.monotonic() < self._answer[0]:
+            return self._answer[1]
         try:
             resp = self._client.get(
                 f"{self._base}/internal/operator-id",
@@ -163,13 +172,16 @@ class OriginClient:
             )
             return None
         self._unreachable_until = 0.0
+        answer: Optional[str] = None
         if resp.status_code != 200:
             logger.warning("Origin /internal/operator-id returned %d", resp.status_code)
-            return None
-        try:
-            return resp.json().get("operator_id") or None
-        except ValueError:
-            return None
+        else:
+            try:
+                answer = resp.json().get("operator_id") or None
+            except ValueError:
+                answer = None
+        self._answer = (time.monotonic() + _ANSWER_MEMO_SECONDS, answer)
+        return answer
 
 
 # Module-level singleton

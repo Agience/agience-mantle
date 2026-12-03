@@ -917,10 +917,24 @@ def _page(items: list, *, total: Optional[int], has_more: bool) -> Dict[str, Any
     `has_more` is not `len(items)`. Both list routes filter before paging, so where `total` is
     known the caller's `has_more` is `offset + limit < total`; where `total` is `None` — `/visible`
     on a truncated cone — page length is the only signal left and is used instead.
+
+    The items reach it already named by `_named`.
     """
-    for item in items:
-        new_titles.name_as_shown(_public_state(item))
     return {"items": items, "total": total, "has_more": has_more}
+
+
+def _named(items: list) -> list:
+    """Name each row of a page as it is shown, and return the rows.
+
+    A page is up to 1000 rows, so this is per-row work that callers run in a worker thread: on the
+    event loop it would hold every other request behind it, and the bulk lane's give-way reaches
+    only worker threads (B-987).
+    """
+    from mantle.services import thread_lanes
+    for item in items:
+        thread_lanes.checkpoint()
+        new_titles.name_as_shown(_public_state(item))
+    return items
 
 
 def _strip_immutable_context_fields(
@@ -1492,7 +1506,7 @@ async def list_trash(
         body["trashed_time"] = doc.get("trashed_time")
         body["purge_after"] = trash.purge_after(doc.get("trashed_time"))
         items.append(body)
-    return _page(items, total=len(items), has_more=len(docs) >= trash.LIST_LIMIT)
+    return _page(await offload_sync(_named, items), total=len(items), has_more=len(docs) >= trash.LIST_LIMIT)
 
 
 @router.get(
@@ -1685,7 +1699,17 @@ async def list_visible(
         for t in types:
             typed.update(await offload_sync(_ids_of_content_type, store_db, t))
         if by_target:
-            authorized |= await offload_sync(visible_of, auth.user_id, set(typed), action)
+            try:
+                authorized |= await offload_sync(visible_of, auth.user_id, set(typed), action)
+            except EdgesTruncated:
+                # A node above a candidate with more origin parents than one read returns: the
+                # walk up cannot finish, so the listing leaves by the path a truncated cone took
+                # before it was read at its candidates.
+                logger.info("visible_of truncated for %s; listing by the cone instead",
+                            auth.user_id)
+                by_target = False
+                if not truncated_cone:
+                    authorized |= await offload_sync(resolver.resolve, auth.user_id, action)
         authorized = authorized & typed.keys()
         if truncated_cone and not by_target:
             # The cone was truncated, so `authorized` is empty and so is the intersection above.
@@ -1761,7 +1785,7 @@ async def list_visible(
     #: truncation exists to avoid building, so page length is the only signal available there.
     await offload_sync(_attach_allowed_actions, store_db, auth, results)
     more = (offset + limit < total) if total is not None else (len(page) == limit)
-    return _page(results, total=total, has_more=more)
+    return _page(await offload_sync(_named, results), total=total, has_more=more)
 
 
 class PlatformOperator(BaseModel):
@@ -1884,9 +1908,11 @@ async def create_artifact(
     # to as this caller: 403 without it, 409 when none is found or its values are allocated on
     # another node.
     from mantle.services import on_create
+    _t0 = time.perf_counter()
     with on_create.creating_as(auth):
         result = await _default_create_artifact(body, auth, store_db, report=outcome)
         issued = on_create.issued_tokens()
+    _t1 = time.perf_counter()
     if outcome.get("created") is False:
         response.status_code = status.HTTP_200_OK
 
@@ -1899,6 +1925,12 @@ async def create_artifact(
     if issued:
         out["issued"] = issued
     await offload_sync(_attach_allowed_actions, store_db, auth, [out])
+    _t2 = time.perf_counter()
+    # The timing line B-1751 asked for: the write, then the actions read for the answer.
+    logger.info("create %s: %s in %.0f ms, actions in %.0f ms",
+                "into a collection" if body.container_id else "top-level",
+                "created" if outcome.get("created") is not False else "updated",
+                (_t1 - _t0) * 1000, (_t2 - _t1) * 1000)
     return out
 
 
@@ -2792,16 +2824,11 @@ async def list_children(
     # Memberships (structural — pure edge traversal): a membership query per child on the page,
     # the keyed batch, offloaded whole.
     await offload_sync(_attach_memberships, store_db, auth, children)
-
-    # Normalize each child. Non-strict, as every list is: the rows were read without refusing,
-    # and a body this reader can't open stays dropped rather than failing the page.
-    for child in children:
-        _normalize_artifact_doc(child, strict=False)
     await offload_sync(_attach_allowed_actions, store_db, auth, children)
     if with_links is True:  # called directly, an unset Query is its default
         await offload_sync(_attach_out_links, store_db, auth, children)
 
-    return _page(children, total=None, has_more=has_more)
+    return _page(await offload_sync(_named, children), total=None, has_more=has_more)
 
 
 # ---------- PATCH /artifacts/{artifact_id} — Update ----------
@@ -3271,7 +3298,7 @@ async def list_links(
     await offload_sync(_attach_memberships, store_db, auth, items)
     for item in items:
         _normalize_artifact_doc(item, strict=False)
-    return _page(items, total=None, has_more=has_more)
+    return _page(await offload_sync(_named, items), total=None, has_more=has_more)
 
 
 class LinksRemovedResponse(BaseModel):
@@ -3874,9 +3901,17 @@ def _take(rows: Iterator, n: int) -> list:
 
 
 def _decrypt_page(rows: list) -> None:
-    """Open the bodies of the members on the page, and only those (`store.decrypt_listed`)."""
-    for row in rows:
-        store.decrypt_listed(row)
+    """Open the bodies of the members on the page, and only those (`store.decrypt_listed`).
+
+    Inside one ``oracle.one_read()`` scope, as `_hydrate_batch` opens its bodies: each body asks
+    the oracle for its collection key, and each ask authorizes the caller against their grants.
+    Without the scope every row re-read every grant the caller holds, so one page by an account
+    with many grants held the interactive lane for minutes and every list queued behind it."""
+    from mantle.search.mantle.oracle import one_read
+
+    with one_read():
+        for row in rows:
+            store.decrypt_listed(row)
 
 
 def _readable_members(children: list, auth: AuthContext, store_db: Database) -> list:
@@ -4136,7 +4171,7 @@ async def batch_fetch_artifacts(
     await offload_sync(_attach_memberships, store_db, auth, results)
     #: `artifacts` retired for the one shape. A batch fetch is not paged — it answers exactly
     #: the ids asked for — so `has_more` is False by construction rather than by measurement.
-    return _page(results, total=len(results), has_more=False)
+    return _page(await offload_sync(_named, results), total=len(results), has_more=False)
 
 
 # =============================================================================
@@ -5020,7 +5055,7 @@ async def get_artifact_access_log(
     has_more = len(rows) > limit
     events = rows[:limit]
     return {"artifact_id": artifact_id,
-            **_page(events, total=None, has_more=has_more)}
+            **_page(await offload_sync(_named, events), total=None, has_more=has_more)}
 
 
 
@@ -5145,7 +5180,7 @@ async def list_versions(
 
     items, cut = await offload_sync(_visible_versions, store_db, auth, head)
     return {"artifact_id": artifact_id,
-            **_page(items, total=None if cut else len(items), has_more=cut)}
+            **_page(await offload_sync(_named, items), total=None if cut else len(items), has_more=cut)}
 
 
 @router.get("/{artifact_id}/versions/{version_id}",

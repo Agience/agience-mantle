@@ -666,9 +666,13 @@ def emit_artifact_change(entity, event_name: str) -> None:
         from mantle.events import event_bus
         d = entity.to_dict() if hasattr(entity, "to_dict") else dict(entity)
         container = d.get("collection_id") or d.get("root_id") or d.get("id") or ""
+        # Read from the plaintext before redaction: a type's subscriber paths may name sealed
+        # context, and the descriptor that leaves carries only the ids they resolve to.
+        from mantle.services.type_offers import default_subscribers
         event_bus.emit_artifact_event_sync(
             container, event_name, {"artifact": event_bus.redacted_artifact(d)},
             actor_id=d.get("modified_by") or d.get("created_by"),
+            subscribers=default_subscribers(d, event_name),
         )
     except Exception:
         logger.debug("artifact event emit failed (%s)", event_name, exc_info=True)

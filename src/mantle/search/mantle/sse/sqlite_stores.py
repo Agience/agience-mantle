@@ -151,6 +151,10 @@ class SqlitePostingStore:
         if parent:
             os.makedirs(parent, exist_ok=True)
         self._local = threading.local()
+        # Every connection any thread opened, so `close` can release the file: a store shared for
+        # the life of the process is reached from many worker threads.
+        self._conns: List[sqlite3.Connection] = []
+        self._conns_lock = threading.Lock()
         # Serializes writers within THIS process so they queue on a cheap mutex rather than on
         # SQLITE_BUSY retries. Cross-process writers contend at the file lock, which
         # `busy_timeout` covers — and unlike the file store, contending is now *correct* rather
@@ -170,12 +174,16 @@ class SqlitePostingStore:
             # `isolation_level=None` — autocommit, so transactions are ours to demarcate. The
             # stdlib's implicit BEGIN opens DEFERRED and upgrades to a write lock mid-statement,
             # which is how a statement that already did half its work gets SQLITE_BUSY.
+            # `check_same_thread=False` only so `close` may close it from another thread; each
+            # thread still uses its own connection.
             c = sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT_MS / 1000.0,
-                                isolation_level=None)
+                                isolation_level=None, check_same_thread=False)
             c.row_factory = sqlite3.Row
             for p in _PRAGMAS:
                 c.execute(p)
             c.execute("PRAGMA busy_timeout=%d" % _BUSY_TIMEOUT_MS)
+            with self._conns_lock:
+                self._conns.append(c)
             self._local.c = c
             self._local.depth = 0
         return c
@@ -224,16 +232,20 @@ class SqlitePostingStore:
                 self._local.depth = 0
 
     def close(self) -> None:
-        """Close this thread's connection. Other threads' connections are theirs to close.
+        """Close every connection this store opened, on every thread, and release the file.
 
-        Provided for tests and tools that open a store, finish with it and want the file released —
-        on Windows an open handle prevents the deletion of a temporary directory, which is a real
-        failure mode in a test suite and not a hypothetical.
+        For whoever is finished with the store: tests and tools, and the process-wide store cache
+        when it drops one. On Windows an open handle prevents the deletion of a temporary
+        directory. A thread that uses the store again afterwards opens a new connection.
         """
-        c = getattr(self._local, "c", None)
-        if c is not None:
-            c.close()
-            self._local.c = None
+        with self._conns_lock:
+            conns, self._conns = self._conns, []
+            self._local = threading.local()
+        for c in conns:
+            try:
+                c.close()
+            except sqlite3.Error:
+                logger.debug("close failed on %s", self.path, exc_info=True)
 
     # ------------------------------------------------------------------
     # PostingStore Protocol — entries (the write path)

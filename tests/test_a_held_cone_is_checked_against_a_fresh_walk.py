@@ -33,6 +33,13 @@ def _test_master_key(monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def _every_cone_checked(monkeypatch):
+    """The check runs with no rest between checks, so each read these tests make is checked."""
+    monkeypatch.setattr(lightcone, "SHADOW_DUTY", 1.0)
+    monkeypatch.setattr(lightcone, "_shadow_rest_until", 0.0)
+
+
 @pytest.fixture()
 def store(tmp_path):
     from mantle.db import lattice_api as la
@@ -128,3 +135,27 @@ def test_a_check_finding_one_under_way_leaves_the_cone_for_a_later_read(store, m
     monkeypatch.setattr(lightcone, "_resolve_fresh", real)
     assert _read(store)[1] == "held"
     assert _delta(before)["checked"] >= 2, "the cone left while busy was never checked"
+
+
+def test_the_check_rests_after_each_check_for_its_duty_cycle(store, monkeypatch) -> None:
+    import time
+
+    real = lightcone._resolve_fresh
+
+    def slow(self, *a, **kw):
+        time.sleep(0.05)
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(lightcone, "_resolve_fresh", slow)
+    monkeypatch.setattr(lightcone, "SHADOW_DUTY", 0.1)
+    _grant(store, "ws")
+    _grant(store, "theirs", grantee="bob")
+    LightConeResolver(store).resolve("alice", "read")
+    LightConeResolver(store).resolve("bob", "read")
+    before = shadow_counts()
+    LightConeResolver(store).resolve("alice", "read")   # held: checked, then the check rests
+    shadow_settle()
+    assert lightcone._shadow_rest_until - time.monotonic() > 0.3, "the check did not rest"
+    LightConeResolver(store).resolve("bob", "read")     # held, while the check rests
+    d = _delta(before)
+    assert d["checked"] == 1 and d["paced"] == 1, d

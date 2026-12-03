@@ -104,23 +104,27 @@ async def offload_sync(fn, *args, **kwargs):
         awaited call returns, which is what `get_auth` does.
       * Exceptions propagate unchanged, so an `HTTPException` raised inside still becomes its
         response.
+      * Each call runs under `stall_watchdog.track`, so a call that runs past `STALL_S` gets
+        every thread's stack written to the log.
       * The pool is bounded, which bounds the number of live thread-local SQLite connections
         too. It is the limiter of the request's lane (`services.thread_lanes`): /mcp requests run
-        on a small bulk lane of their own, every other request on anyio's default limiter, so
-        machine traffic never holds the threads a person's reads need. A bulk call also gives way
+        on a small bulk lane of their own, the /events websocket on an events lane, every other
+        request on anyio's default limiter, so machine traffic never holds the threads a
+        person's reads need. A bulk call also gives way
         to the interactive calls in flight at its checkpoints, so it does not take their share of
-        the core either.
+        the core either; it does so once, before it starts.
 
     This is single-process and needs no coordination. It is NOT the multi-worker change: the
     event bus is in-process, so running multiple uvicorn workers without a back-plane silently
     breaks the change feed. That is a separate change with its own precondition.
     """
     import anyio.to_thread
-    from mantle.services import thread_lanes
+    from mantle.services import stall_watchdog, thread_lanes
 
     if kwargs:
         fn, args = partial(fn, *args, **kwargs), ()
-    if thread_lanes.current() == thread_lanes.BULK:
+    fn = stall_watchdog.track(fn)
+    if thread_lanes.gives_way():
         return await anyio.to_thread.run_sync(thread_lanes.bulk_call(fn), *args, limiter=thread_lanes.limiter())
     with thread_lanes.interactive_call():
         return await anyio.to_thread.run_sync(fn, *args, limiter=thread_lanes.limiter())
@@ -911,23 +915,37 @@ async def get_end_user_claims(
 # Core resolution
 # ---------------------------------------------------------------------------
 
-def _issued_before_its_bound(payload: dict) -> bool:
-    """Whether Origin's published sign-in bounds end a token with these claims
-    (`prism.trust.not_before`, polled from Origin and checked against its signature). Only a token
-    Origin issued is bounded: a person token or delegation whose `iss` is the authority issuer.
-    Such a token with no `iat` is refused (review 12, M8)."""
+#: The 401 detail for each reason Origin's sign-in bounds refuse a token (B-1326): stale bounds
+#: say so, since signing in again does not help while this node cannot read them.
+_BOUND_DETAIL = {
+    "stale": "this node's copy of Origin's sign-in bounds is stale, so no token can be checked "
+             "against them; retry shortly",
+    "no_iat": "this token has no issue time, so it cannot be checked against Origin's sign-in "
+              "bounds; sign in again",
+}
+_SIGNED_OUT = "this token was issued before its person signed out; sign in again"
+
+
+def _issued_before_its_bound(payload: dict) -> Optional[str]:
+    """Why Origin's published sign-in bounds end a token with these claims, as a 401 detail, or
+    None (`prism.trust.not_before`, polled from Origin and checked against its signature). Only a
+    token Origin issued is bounded: a person token or delegation whose `iss` is the authority
+    issuer. Such a token with no `iat` is refused (review 12, M8)."""
     if str(payload.get("iss") or "") != str(getattr(config, "AUTHORITY_ISSUER", "") or "~"):
-        return False
+        return None
     try:
         from prism.trust import not_before
     except Exception:                                             # noqa: BLE001 — no prism here
-        return False
+        return None
     try:
         from mantle.services import authority_ledger as _al
         _al.listen_for_sign_in_bounds()
     except Exception:                                             # noqa: BLE001
         pass
-    return not_before.refused(payload)
+    if not hasattr(not_before, "refusal"):                        # a prism before B-1326
+        return _SIGNED_OUT if not_before.refused(payload) else None
+    why = not_before.refusal(payload)
+    return None if why is None else _BOUND_DETAIL.get(why, _SIGNED_OUT)
 
 
 def resolve_auth(
@@ -1020,9 +1038,9 @@ def resolve_auth(
     if payload and "sub" in payload:
         # Origin's sign-in bounds (review 11, M2): a token issued before its person signed out,
         # or before a signing-key rollover, is no longer good here either.
-        if _issued_before_its_bound(payload):
-            raise HTTPException(status_code=401, detail="this token was issued before its person "
-                                "signed out; sign in again")
+        bound = _issued_before_its_bound(payload)
+        if bound:
+            raise HTTPException(status_code=401, detail=bound)
         # A token with a purpose (Origin's refresh, email-verification and password-reset tokens,
         # a use verdict) is no bearer (review 22, F6): it is signed with the same key as an access
         # token and marked only by `token_type`.

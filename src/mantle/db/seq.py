@@ -42,8 +42,6 @@ from . import reach_journal as _journal
 from . import schema as _schema
 
 _BUSY_TIMEOUT_MS = 30_000
-#: SQLite steps between a connection's progress-handler calls (`thread_lanes.sql_checkpoint`).
-_PROGRESS_STEPS = 2_000
 _BEGIN_RETRIES = 60
 _BEGIN_BACKOFF_S = 0.05
 
@@ -205,9 +203,6 @@ class LatticeConn:
             c.row_factory = sqlite3.Row
             _schema.apply_pragmas(c)
             c.execute("PRAGMA busy_timeout=%d" % _BUSY_TIMEOUT_MS)
-            # A bulk call's long statements give way to interactive calls (`services.thread_lanes`).
-            from mantle.services import thread_lanes
-            c.set_progress_handler(lambda: thread_lanes.sql_checkpoint(c), _PROGRESS_STEPS)
             self._local.c = c
             self._local.depth = 0
         return c

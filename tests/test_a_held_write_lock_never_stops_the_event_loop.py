@@ -100,6 +100,34 @@ def test_a_publish_from_a_thread_does_not_wait_the_loop_on_a_held_write_lock(sto
     assert [e.name for e in log.read_since("")] == ["artifact.updated"]
 
 
+def test_the_audit_flusher_does_not_wait_the_loop_on_a_held_write_lock(store):
+    from mantle.services import audit_service as audit
+    audit._reset_for_tests()
+    for i in range(3):
+        audit.record_access(principal_id=f"u{i}", artifact_id="art-1",
+                            action="read", result="allowed", context={})
+    _held, release, writer = _hold_the_write_lock(store)
+
+    async def main():
+        t0 = time.monotonic()
+        audit.start_audit_worker(store)
+        await asyncio.sleep(0.1)        # the flusher's first tick runs, and waits on the lock
+        took = time.monotonic() - t0
+        release.set()
+        await asyncio.wait_for(audit.stop_audit_worker(store), 10)
+        return took
+
+    try:
+        took = asyncio.run(main())
+    finally:
+        release.set()
+        writer.join(5)
+        audit._reset_for_tests()
+    assert took < ANSWER_S, f"the loop answered after {took:.1f}s while a writer held the lock"
+    rows = audit.get_artifact_access_log(store, "art-1", limit=10)
+    assert {r["principal_id"] for r in rows} == {"u0", "u1", "u2"}
+
+
 def test_a_loop_that_stops_answering_gets_its_stacks_written_and_the_process_stopped(tmp_path):
     stopped = threading.Event()
     out = open(tmp_path / "stacks.txt", "w+")
@@ -131,4 +159,35 @@ def test_a_loop_that_answers_is_left_alone():
         return dog
 
     dog = asyncio.run(main())
+    assert not stopped.is_set() and not dog.stalled
+
+
+def test_a_loop_that_answers_while_its_stacks_are_written_keeps_running(tmp_path, monkeypatch):
+    """A starved machine: the loop is late past the bound but answers before the watchdog acts.
+    The stacks are still written; the process is not stopped."""
+    from mantle.services import loop_watchdog
+    stopped = threading.Event()
+    dumped = threading.Event()
+    real_dump = loop_watchdog.faulthandler.dump_traceback
+
+    def slow_dump(*args, **kwargs):
+        real_dump(*args, **kwargs)
+        dumped.set()
+        time.sleep(0.8)                 # the loop's 0.6s hold ends while the stacks are written
+
+    monkeypatch.setattr(loop_watchdog.faulthandler, "dump_traceback", slow_dump)
+    out = open(tmp_path / "stacks.txt", "w+")
+
+    async def main():
+        dog = LoopWatchdog(asyncio.get_running_loop(), stall_s=0.3, interval_s=0.05,
+                           on_stall=stopped.set, out=out).start()
+        await asyncio.sleep(0.2)
+        time.sleep(0.6)
+        await asyncio.sleep(1.0)
+        dog.stop()
+        return dog
+
+    dog = asyncio.run(main())
+    out.close()
+    assert dumped.is_set(), "the late loop's stacks were not written"
     assert not stopped.is_set() and not dog.stalled

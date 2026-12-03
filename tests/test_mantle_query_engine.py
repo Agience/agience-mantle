@@ -96,12 +96,6 @@ class TestValidation:
         _, engine = stack
         assert engine.search(_vec(0), [], req()) == []
 
-    def test_top_k_zero_returns_empty(self, stack):
-        indexer, engine = stack
-        indexer.index_artifact("o-1", "col-A", [_chunk("a", 0, vec_seed=1)], self_request("o-1", "update"))
-        result = engine.search(_vec(1), [("o-1", "col-A")], req(), top_k=0)
-        assert result == []
-
     def test_unknown_owner_yields_empty(self, stack):
         _, engine = stack
         assert engine.search(_vec(0), [("owner-ghost", "col-X")], req()) == []
@@ -156,18 +150,11 @@ class TestSingleCellSearch:
             assert -1.0 <= hit.score <= 1.0
         assert results[0].artifact_id == "art-1"
 
-    def test_top_k_truncates(self, stack):
-        indexer, engine = stack
-        chunks = [_chunk(f"art-{i}", 0, vec_seed=i) for i in range(10)]
-        indexer.index_artifact("o-1", "col-A", chunks, self_request("o-1", "update"))
-        results = engine.search(_vec(0), [("o-1", "col-A")], req(), top_k=3)
-        assert len(results) <= 3
-
     def test_results_ordered_by_descending_score(self, stack):
         indexer, engine = stack
         chunks = [_chunk(f"art-{i}", 0, vec_seed=i) for i in range(10)]
         indexer.index_artifact("o-1", "col-A", chunks, self_request("o-1", "update"))
-        results = engine.search(_vec(0), [("o-1", "col-A")], req(), top_k=10)
+        results = engine.search(_vec(0), [("o-1", "col-A")], req())
         scores = [h.score for h in results]
         assert scores == sorted(scores, reverse=True)
 

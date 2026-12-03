@@ -577,20 +577,47 @@ def _build_file_sse_store(sse_prefix: str) -> Optional[SqlitePostingStore]:
     ways a database file can be unusable are a superset of the ways a directory can — a corrupt
     header, a read-only WAL, an unsupported filesystem lock — and every one of them means the same
     thing to this caller.
+
+    One store per file for the life of the process. Every index write, remove and recall asks for
+    a store, and opening one is a new connection, a schema transaction and a generation check that
+    may scan every owner; under steady writes that cost was the server's CPU. The store keeps one
+    connection per thread and serializes its own writes, so sharing it is safe. A file that has
+    gone away since it was opened gets a fresh store, which creates it again.
     """
-    path = local_sse_path(sse_prefix)
-    try:
-        store = SqlitePostingStore(path)
-    except (OSError, sqlite3.Error) as exc:
-        logger.warning(
-            "MANTLE-SSE stores: local index %r is not usable (%s: %s) — encrypted search is "
-            "OFF until it is. Set MANTLE_SSE_DIR to a writable directory.",
-            path, type(exc).__name__, exc,
-        )
-        return None
-    logger.info("MANTLE-SSE stores: local index at %s", path)
-    _report_analyzer_generation(store, path)
-    return store
+    path = os.path.abspath(local_sse_path(sse_prefix))
+    with _file_sse_stores_lock:
+        cached = _file_sse_stores.get(path)
+        if cached is not None:
+            if os.path.exists(path):
+                return cached
+            del _file_sse_stores[path]
+            cached.close()
+        try:
+            store = SqlitePostingStore(path)
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning(
+                "MANTLE-SSE stores: local index %r is not usable (%s: %s) — encrypted search is "
+                "OFF until it is. Set MANTLE_SSE_DIR to a writable directory.",
+                path, type(exc).__name__, exc,
+            )
+            return None
+        logger.info("MANTLE-SSE stores: local index at %s", path)
+        _report_analyzer_generation(store, path)
+        _file_sse_stores[path] = store
+        return store
+
+
+_file_sse_stores: dict = {}
+_file_sse_stores_lock = threading.Lock()
+
+
+def reset_file_sse_stores() -> None:
+    """Close and forget every open local posting store, so the next request opens its file again."""
+    with _file_sse_stores_lock:
+        stores = list(_file_sse_stores.values())
+        _file_sse_stores.clear()
+    for store in stores:
+        store.close()
 
 
 def _report_analyzer_generation(store: Any, where: str) -> None:

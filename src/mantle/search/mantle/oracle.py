@@ -216,6 +216,10 @@ class LatticeMasterKeyStore:
     def __init__(self, key_provider: "KeyProvider", db_factory: Callable[[], object]) -> None:
         self._kek = key_provider
         self._db_factory = db_factory
+        #: Wrapped tokens this store's KEK could not unwrap, by principal: the same token under the
+        #: same KEK fails the same way, so a bulk pass over rows keyed to one principal pays for
+        #: that failure once, not once per row. A rewrapped key is a new token and is tried again.
+        self._unwrap_failed: dict[str, tuple[str, str]] = {}
 
     @staticmethod
     def _id(principal_id: str) -> str:
@@ -240,16 +244,19 @@ class LatticeMasterKeyStore:
         token = (doc or {}).get("token")
         if not token:
             return None                      # genuinely absent — first use, safe to generate
+        failed = self._unwrap_failed.get(principal_id)
+        if failed is not None and failed[0] == token:
+            raise MasterKeyUnavailable(failed[1])
         try:
             return _unframe_master_key(principal_id, self._kek.unwrap(token))
         except MasterKeyUnavailable:
             raise                            # already precise: the key names another principal
         except Exception as exc:
             logger.error("Failed to unwrap master key for %s: %s", principal_id, exc)
-            raise MasterKeyUnavailable(
-                f"a wrapped master key EXISTS for {principal_id!r} but could not be unwrapped "
-                f"(wrong KEK / rotated provider?); refusing to overwrite it with a new key: {exc}"
-            ) from exc
+            why = (f"a wrapped master key EXISTS for {principal_id!r} but could not be unwrapped "
+                   f"(wrong KEK / rotated provider?); refusing to overwrite it with a new key: {exc}")
+            self._unwrap_failed[principal_id] = (token, why)
+            raise MasterKeyUnavailable(why) from exc
 
     def put(self, principal_id: str, master_key: bytes) -> None:
         token = self._kek.wrap(_frame_master_key(principal_id, master_key))

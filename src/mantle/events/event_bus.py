@@ -266,6 +266,10 @@ class Event:
     containers: Tuple[str, ...] = ()
     origin: Optional[str] = None
     seq: Optional[int] = None
+    #: The principal ids the artifact's type names to hear this event without a subscribe call
+    #: (`type_offers.default_subscribers`). A selection like a filter's, never an authority: each
+    #: recipient still passes its own ACL. Carried on the back-plane, never written to the log.
+    subscribers: Tuple[str, ...] = ()
 
     # -- back-plane wire form ---------------------------------------------------------
 
@@ -279,6 +283,7 @@ class Event:
             "ts": self.ts, "event_id": self.event_id,
             "containers": list(self.containers),
             "origin": self.origin, "seq": self.seq,
+            "subscribers": list(self.subscribers),
         }
 
     @classmethod
@@ -303,6 +308,7 @@ class Event:
             containers=tuple(str(c) for c in (wire.get("containers") or []) if c),
             origin=wire.get("origin"),
             seq=wire.get("seq") if isinstance(wire.get("seq"), int) else None,
+            subscribers=tuple(str(s) for s in (wire.get("subscribers") or []) if s),
         )
 
 
@@ -322,8 +328,14 @@ class EventFilter:
     artifact_id: Optional[str] = None
     content_type: Optional[str] = None
     event_names: Optional[List[str]] = None
+    #: The principals a default subscription listens for: an event matches when its own
+    #: `Event.subscribers` names one of them. Set by the server for a socket's `@default`
+    #: subscription, never decoded from a client.
+    subscribers: Tuple[str, ...] = ()
 
     def matches(self, event: Event) -> bool:
+        if self.subscribers and not set(self.subscribers) & set(event.subscribers):
+            return False
         if self.container_id:
             # Container match is the propagation rule in one line: an event matches a container
             # subscription if it is addressed to that container directly OR reaches it through
@@ -670,6 +682,7 @@ def emit_artifact_event_sync(
     data: Dict[str, Any],
     *,
     actor_id: Optional[str] = None,
+    subscribers: Tuple[str, ...] = (),
 ) -> None:
     """Convenience helper for service-layer and write-path code.
 
@@ -686,6 +699,7 @@ def emit_artifact_event_sync(
         artifact_id=artifact_id,
         content_type=content_type,
         actor_id=actor_id,
+        subscribers=tuple(subscribers),
     )
     publish_event_sync(event)
 
@@ -909,11 +923,12 @@ class EventLog:
 
         Allocation and insert share one transaction, so a rolled-back append consumes no proper
         time and the next one reissues the same seq — the gap-freeness the cursor arithmetic rests
-        on. The process-level lock serializes allocation within this process; the store's own write
-        lock covers the cross-process case.
+        on. The store's write lock serializes allocation; the log's own lock is taken inside it, so
+        a caller already inside a write (an emit from a store method) and one outside it take the
+        two locks in the same order and cannot deadlock each other.
         """
         try:
-            with self._lock, self.conn.write() as cur:
+            with self.conn.write() as cur, self._lock:
                 row = cur.execute(
                     "SELECT _seq FROM event_log WHERE _origin = ? "
                     "ORDER BY _origin DESC, _seq DESC LIMIT 1", (self.origin,)).fetchone()
@@ -1011,7 +1026,7 @@ class EventLog:
         this is a call an operator makes rather than a default that makes it for them.
         """
         removed = 0
-        with self._lock, self.conn.write() as cur:
+        with self.conn.write() as cur, self._lock:
             for row in cur.execute("SELECT DISTINCT _origin FROM event_log").fetchall():
                 origin = str(row[0])
                 keep = cur.execute(

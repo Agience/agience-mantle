@@ -542,6 +542,27 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
             rows = rows[:capped]
         return [self._row(r) for r in rows]
 
+    def edges_between(self, src: str, dst: str) -> List[Dict[str, Any]]:
+        """Every edge from `src` to `dst`, ordered by `edge_key`: one indexed read of the few
+        parents `dst` has, not every member of `src` (B-1751)."""
+        rows = self.db.read().execute(
+            "SELECT src, dst, label, force, propagate, is_origin, order_key, "
+            "_origin, _seq, props FROM edge WHERE dst = ? AND src = ? ORDER BY edge_key",
+            (dst, src)).fetchall()
+        return [self._row(r) for r in rows]
+
+    def max_order_key(self, src: str, below: Optional[str] = None) -> Optional[str]:
+        """The largest non-empty `order_key` on an outbound edge of `src`, or the largest one
+        under `below`. SQLite answers it from the edge rows alone, with no props decoded, so a
+        create into a large collection does not read its members back (B-1751)."""
+        sql = "SELECT MAX(order_key) FROM edge WHERE src = ? AND order_key IS NOT NULL AND order_key != ''"
+        params: List[Any] = [src]
+        if below is not None:
+            sql += " AND order_key < ?"
+            params.append(below)
+        row = self.db.read().execute(sql, params).fetchone()
+        return row[0] if row and row[0] else None
+
     def edges_of_many(self, node_ids: Iterable[str], *, label: Optional[str] = None,
                       direction: str = "out", limit: int = EDGES_OF_LIMIT,
                       chunk: int = 500) -> Dict[str, List[Dict[str, Any]]]:

@@ -1424,10 +1424,12 @@ def reconcile_via_s3(store, *, max_leaves: int = 256,
     Driven by `op.mesh.reconcile`, called every cycle by the aggregator/daemon loop. Publish is the
     incremental path (no full rescan), so a round is cheap enough to run continuously. The time budget
     is split evenly: a slow publish must not starve reconcile, nor the reverse."""
+    from mantle.mesh import home_lane
     half = (max_seconds / 2.0) if max_seconds else 0.0
     pub = publish_merkle_incremental(store, max_seconds=half)
-    rec = reconcile_merkle(store, max_leaves=max_leaves, max_seconds=half)
-    from mantle.mesh import home_lane
+    # A home node is scoped to its owner: it takes its lane, never the peers' leaves.
+    rec = reconcile_merkle(store, max_leaves=0 if home_lane.is_home_node() else max_leaves,
+                           max_seconds=half)
     lane = home_lane.round_(store)
     return {"home_lane": lane, "published_leaves": pub.get("uploaded", 0), "publish_reason": pub.get("reason"),
             "root": pub.get("root") or rec.get("root"),

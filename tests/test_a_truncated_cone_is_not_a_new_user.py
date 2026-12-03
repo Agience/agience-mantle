@@ -139,3 +139,66 @@ async def test_a_typed_list_over_a_truncated_cone_reads_the_cone_at_its_candidat
     assert r.status_code == 200, r.text
     assert asked == {"targets": {"t-1", "t-2", "t-3"}, "action": "update"}
     assert r.json()["total"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_typed_list_whose_walk_up_truncates_falls_back_to_the_scan(client, monkeypatch):
+    """`visible_of` walks up from each candidate, and a node with more origin parents than one
+    edge read returns raises `EdgesTruncated` there. The listing then takes the scanning pager,
+    the path a truncated cone takes, rather than answer 500."""
+    import mantle.routers.artifacts_router as ar
+    import mantle.search.mantle.lightcone as lc
+
+    scanned = {}
+
+    class _TruncatingBothWays:
+        def __init__(self, *a, **kw):
+            pass
+
+        def resolve(self, *a, **kw):
+            raise EdgesTruncated("cone too large to materialise")
+
+        def visible_of(self, *a, **kw):
+            raise EdgesTruncated("a node above a candidate has too many parents")
+
+    def _scan(*a, **kw):
+        scanned["action"] = kw.get("action")
+        return []
+
+    monkeypatch.setattr(lc, "LightConeResolver", _TruncatingBothWays)
+    monkeypatch.setattr(lc, "authorized_page", _scan)
+    monkeypatch.setattr(ar, "_ids_of_content_type", lambda db, t: {"t-1": "1"})
+    r = await client.get("/artifacts/visible", params={"content_type": "application/x-test"})
+    assert r.status_code == 200, r.text
+    assert scanned == {"action": "read"}
+
+
+@pytest.mark.asyncio
+async def test_a_typed_list_for_another_action_whose_walk_up_truncates_resolves_the_cone(
+        client, monkeypatch):
+    """With a read cone in hand and another action asked, a truncated walk up resolves that
+    action's cone, as the listing did before it was read at its candidates."""
+    import mantle.routers.artifacts_router as ar
+    import mantle.search.mantle.lightcone as lc
+
+    class _WalkTruncates:
+        def __init__(self, *a, **kw):
+            pass
+
+        def resolve(self, principal_id, action="read", **kw):
+            return {"t-1", "t-2"} if action == "update" else {"seed"}
+
+        def sorted_last(self, *a, **kw):
+            return None
+
+        def visible_of(self, *a, **kw):
+            raise EdgesTruncated("a node above a candidate has too many parents")
+
+    monkeypatch.setattr(lc, "LightConeResolver", _WalkTruncates)
+    monkeypatch.setattr(lc, "authorized_page", lambda *a, **kw: [])
+    monkeypatch.setattr(ar, "_ids_of_content_type",
+                        lambda db, t: {"t-1": "1", "t-3": "3"})
+    r = await client.get("/artifacts/visible",
+                         params={"content_type": "application/x-test", "action": "update"})
+    assert r.status_code == 200, r.text
+    assert r.json()["total"] == 1

@@ -53,6 +53,15 @@ caller is authorized to see):
 A `container_id` filter also matches events on artifacts *inside* that container — see
 `event_bus.containers_of`. Watching a container is watching its contents.
 
+### Default subscription
+
+Each socket opens with one live subscription, `@default`, that the client did not ask for. It
+carries the events whose artifact's type names the socket's principal as a subscriber (the type's
+`events` block, `services/type_offers.py`): a ticket whose `context.holder` is this principal sends
+its updates here with no subscribe call. They arrive as any event does, with `"sub_id": "@default"`,
+and pass the same ACL. No `ack` is sent for it. A client that wants none sends
+`{"op": "unsubscribe", "id": "@default"}`; a client `subscribe` with that id is refused as existing.
+
 ### Server → Client (JSON messages)
 
 ```
@@ -128,6 +137,7 @@ import asyncio
 import logging
 import os
 import time
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
@@ -139,6 +149,7 @@ from mantle.events import event_bus
 from mantle.db.doc_boundary import CREATED as _CREATED
 from mantle.entities.grant import grant_is_deny
 from mantle.services.acting_principal import acting_from_auth, set_acting_principal
+from mantle.services import thread_lanes
 from mantle.services.dependencies import forwarded_credential
 from mantle.services.dependencies import get_store_db
 from mantle.services.dependencies import (
@@ -147,7 +158,6 @@ from mantle.services.dependencies import (
     check_access,
     enforce_token_bounds,
     get_auth,
-    offload_sync,
     resolve_auth,
 )
 
@@ -865,11 +875,17 @@ async def _authenticate_ws(ws: WebSocket) -> Optional["_Session"]:
         await ws.close(code=1011, reason="Database unavailable")
         return None
 
-    # In a worker thread, as `get_auth` does: resolution verifies a JWT (and may fetch an
-    # issuer's JWKS) or reads and writes the store for a grant key, and on the event loop that
-    # blocks every other request for the duration of each handshake.
+    # In a worker thread: resolution verifies a JWT (and may fetch an issuer's JWKS) or reads and
+    # writes the store for a grant key, and on the event loop that blocks every other request for
+    # the duration of each handshake. The thread is on the events lane (`thread_lanes.events_call`),
+    # never the default lane the page reads run on, so a burst of handshakes behind a held store
+    # lock cannot take their threads. A full or slow lane refuses with 1013, try again later.
     try:
-        auth = await offload_sync(resolve_auth, token, store_db, request=None)
+        auth = await thread_lanes.events_call(partial(resolve_auth, token, store_db, request=None))
+    except (thread_lanes.LaneFull, TimeoutError) as exc:
+        logger.warning("events WS refused, lane busy: %s", exc or "timed out")
+        await ws.close(code=1013, reason="Try again later")
+        return None
     except Exception as exc:
         logger.info("events WS auth rejected: %s", exc)
         await ws.close(code=4401, reason="Invalid token")
@@ -899,6 +915,10 @@ async def _authenticate_ws(ws: WebSocket) -> Optional["_Session"]:
     return _Session(token, auth, store_db)
 
 
+#: The id of the subscription each socket opens with: the events its principal's types name it for.
+DEFAULT_SUB_ID = "@default"
+
+
 @router.websocket("/events")
 async def events_ws(websocket: WebSocket) -> None:
     """Unified bidirectional event stream.
@@ -915,6 +935,15 @@ async def events_ws(websocket: WebSocket) -> None:
 
     subscriptions: Dict[str, _Subscription] = {}
     send_lock = asyncio.Lock()
+
+    principal = getattr(session.auth, "user_id", None) or getattr(session.auth, "principal_id", None)
+    if principal:
+        default_filter = event_bus.EventFilter(subscribers=(str(principal),))
+        default = _Subscription(DEFAULT_SUB_ID, default_filter,
+                                await event_bus.subscribe_live(default_filter))
+        default.task = asyncio.create_task(
+            _pump_subscription(default, websocket, session, send_lock))
+        subscriptions[DEFAULT_SUB_ID] = default
 
     async def close_all() -> None:
         for sub in list(subscriptions.values()):

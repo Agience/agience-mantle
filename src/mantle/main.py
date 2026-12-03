@@ -233,6 +233,33 @@ async def _run_phase4_search_async(*, is_post_setup: bool = False) -> None:
 # through its API. See .dev/features/mantle-beacon-saas-split.md.
 
 
+class _StartupClock:
+    """How long each phase of start-up took, logged once the node is ready to serve.
+
+    Every phase before `yield` runs on the event loop, so a slow one delays the first answer and a
+    restart is as slow as its slowest phase. The summary names the phases in the order they ran;
+    a start-up slower than `SLOW_S` logs at warning, so it shows at a production log level."""
+
+    SLOW_S = 10.0
+
+    def __init__(self) -> None:
+        import time
+        self._now = time.monotonic
+        self._start = self._last = self._now()
+        self._phases: list[tuple[str, float]] = []
+
+    def mark(self, phase: str) -> None:
+        t = self._now()
+        self._phases.append((phase, t - self._last))
+        self._last = t
+
+    def report(self) -> None:
+        total = self._last - self._start
+        parts = ", ".join(f"{name} {secs:.1f}s" for name, secs in self._phases)
+        level = logging.WARNING if total >= self.SLOW_S else logging.INFO
+        logger.log(level, "Mantle started in %.1fs: %s", total, parts)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Load MANTLE's own `.env` at startup (defaults only; the environment already set wins).
@@ -243,7 +270,9 @@ async def lifespan(app: FastAPI):
     # rotation of charged roots' keys refuses while it is held. On the production plane a server
     # that cannot take it does not start; elsewhere it is logged.
     from mantle.services import server_lock
+    _clock = _StartupClock()
     server_lock.take_for_server()
+    _clock.mark("server lock")
 
     # `load_env` is `override=False`, so `.env` only fills variables the shell left unset, and
     # `AUTHORITY_ISSUER` outranks the `ORIGIN_URI` fallback. A shell that sets only `ORIGIN_URI`
@@ -297,6 +326,10 @@ async def lifespan(app: FastAPI):
     # Initialize the lattice (creates collections/indexes) — needed early
     # because platform settings now live in the lattice.
     store_db = init_store()
+    _clock.mark("store open")
+    # Every thread's stack in the log when an offloaded store call stalls (services.stall_watchdog).
+    from mantle.services import stall_watchdog
+    stall_watchdog.start()
 
     # Load platform settings from the lattice into cache
     from mantle.services.platform_settings_service import settings as platform_settings
@@ -306,6 +339,7 @@ async def lifespan(app: FastAPI):
     # settings getter down rather than the core importing the app's settings service directly.
     config.set_settings_provider(platform_settings.get)
     config.load_settings_from_db()
+    _clock.mark("settings")
 
     # This is the one place this can be true: `load_settings_from_db` is what rebinds the config
     # module from the environment and the stored settings, so this is the first moment the node's
@@ -349,6 +383,8 @@ async def lifespan(app: FastAPI):
         # The operator's revocations and resolutions at Origin reach this store within 30 s.
         authority_ledger.start_feed(lambda: next(get_store_db()))
 
+    _clock.mark("authority ledger")
+
     # Re-initialize edge S3 clients now that config.CONTENT_URI is set from DB,
     # then eagerly ensure the content bucket exists.
     from mantle.services.content_service import reinit_edge_clients, ensure_content_bucket
@@ -357,6 +393,8 @@ async def lifespan(app: FastAPI):
         ensure_content_bucket()
     except Exception:
         logger.warning("Content bucket check at startup failed (non-fatal)", exc_info=True)
+
+    _clock.mark("content bucket")
 
     # OAuth provider registration (the /auth/authorize authorization endpoint) lives in Origin.
     # Mantle serves /auth/callback only as the browser document below — the code exchange happens
@@ -393,6 +431,8 @@ async def lifespan(app: FastAPI):
             type_offers.load_definitions(store_db)
     except Exception:
         logger.warning("Type definition load at startup failed (non-fatal)", exc_info=True)
+
+    _clock.mark("platform ids and type definitions")
 
     # Bootstrap-seeds the platform's own trust (manifest service anchors +
     # AUTHORITY_ISSUER as role=platform) and env AGIENCE_TRUSTED_ISSUERS (role=external)
@@ -453,6 +493,7 @@ async def lifespan(app: FastAPI):
         logger.warning("Platform operator provisioning failed (non-fatal)", exc_info=True)
     finally:
         _seeding.__exit__(None, None, None)
+    _clock.mark("seeds")
 
     # Load trusted-issuer artifacts into the token verifier. The authority manifest
     # + AGIENCE_TRUSTED_ISSUERS env are the bootstrap seed; governable issuer
@@ -475,6 +516,7 @@ async def lifespan(app: FastAPI):
         start_index_worker()
     except Exception as e:
         logger.error("Failed to start index worker before seeding: %s", e)
+    _clock.mark("issuers and index worker")
 
     # Mantle is a database layer — it does not seed itself. The application on
     # top (Agience/Origin) provisions platform collections, grants and type
@@ -511,6 +553,7 @@ async def lifespan(app: FastAPI):
     # Needs the running event loop; drained on shutdown so no witnessed access is lost.
     from mantle.services.audit_service import start_audit_worker
     start_audit_worker(store_db)
+    _clock.mark("event log and audit worker")
 
     # The mirror drain: retry the object-store leg this node still owes for content whose upload
     # succeeded locally while the mirror was unreachable (`op.content.mirror`, recorded by
@@ -586,6 +629,8 @@ async def lifespan(app: FastAPI):
             "conflicts). Set MANTLE_REINDEX_ON_BOOT=1 to restore, or call reindex_all_artifacts() "
             "explicitly. Search serves whatever is already indexed.")
     search_init_task = asyncio.create_task(_run_phase4_search_async(is_post_setup=_reindex_on_boot))
+    _clock.mark("background tasks")
+    _clock.report()
 
     yield
 
@@ -1379,17 +1424,52 @@ def _work_pool_status() -> dict:
         return {"work_pool": {"error": str(e)}}
 
 
-@app.get("/status", include_in_schema=False)
-def check_backend_status():
-    status = {
+def _backend_status() -> dict:
+    return {
         **check_store_health(),
         **_anchorset_status(),
         **_work_pool_status(),
     }
-    return status
+
+
+#: `/status` runs its store reads on two threads of its own, never on the shared worker pool. A
+#: pool held by stuck writers is exactly when an operator needs `/status`, so it must not queue
+#: behind them. Built on first use: a limiter belongs to the running event loop.
+_STATUS_THREADS = 2
+#: How long `/status` waits for those reads before it answers `busy` from the event loop.
+STATUS_TIMEOUT_S = 5.0
+_status_limiter = None
+
+
+def _status_lane():
+    global _status_limiter
+    if _status_limiter is None:
+        import anyio
+        _status_limiter = anyio.CapacityLimiter(_STATUS_THREADS)
+    return _status_limiter
+
+
+@app.get("/status", include_in_schema=False)
+async def check_backend_status():
+    """The node's health, answered from the event loop whatever the worker pool is doing.
+
+    The store reads run on `/status`'s own two threads. When they do not finish within
+    `STATUS_TIMEOUT_S` (the store's write lock is held, or both threads are already stuck), the
+    answer is `store_status: false` with `status: "busy"`, not a hang."""
+    import anyio
+    result = None
+    with anyio.move_on_after(STATUS_TIMEOUT_S):
+        result = await anyio.to_thread.run_sync(
+            _backend_status, limiter=_status_lane(), abandon_on_cancel=True)
+    if result is None:
+        lane = _status_lane()
+        return {"store": "lattice", "store_status": False, "status": "busy",
+                "error": f"store reads did not answer in {STATUS_TIMEOUT_S:g}s",
+                "status_threads_busy": lane.borrowed_tokens}
+    return result
 
 @app.get("/version", include_in_schema=False)
-def version():
+async def version():
     return {
         "version": BUILD_INFO.get("version") or "",
         "commit": BUILD_INFO.get("commit") or "",

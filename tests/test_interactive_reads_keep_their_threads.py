@@ -33,10 +33,62 @@ def test_the_middleware_sets_the_lane_for_the_whole_request_and_resets_it():
         await mw({"type": "http", "path": "/mcp"}, None, None)
         await mw({"type": "http", "path": "/artifacts/visible"}, None, None)
         await mw({"type": "websocket", "path": "/mcp"}, None, None)
+        await mw({"type": "websocket", "path": "/events"}, None, None)
+        await mw({"type": "lifespan"}, None, None)
         seen.append(thread_lanes.current())
 
     anyio.run(run)
-    assert seen == [thread_lanes.BULK, thread_lanes.INTERACTIVE, thread_lanes.INTERACTIVE, thread_lanes.INTERACTIVE]
+    assert seen == [thread_lanes.BULK, thread_lanes.INTERACTIVE, thread_lanes.INTERACTIVE, thread_lanes.EVENTS,
+                    thread_lanes.INTERACTIVE, thread_lanes.INTERACTIVE]
+
+
+def test_the_events_websocket_is_the_events_lane_and_an_events_request_is_not():
+    assert thread_lanes.lane_of("/events", "websocket") == thread_lanes.EVENTS
+    assert thread_lanes.lane_of("/events", "http") == thread_lanes.INTERACTIVE
+    assert thread_lanes.lane_of("/eventsx", "websocket") == thread_lanes.INTERACTIVE
+
+
+def test_a_storm_of_events_handshakes_leaves_an_interactive_read_a_thread():
+    """Many more blocked /events handshakes than the default limiter has threads, as when every listener connects
+    the moment Mantle starts: an interactive read still runs at once, and the handshakes hold no more than
+    EVENTS_THREADS threads between them."""
+    release = threading.Event()
+    lock = threading.Lock()
+    live, peak = [0], [0]
+
+    def resolve():
+        with lock:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+        release.wait(10)
+        with lock:
+            live[0] -= 1
+
+    async def handshake():
+        token = thread_lanes._lane.set(thread_lanes.lane_of("/events", "websocket"))
+        try:
+            await offload_sync(resolve)
+        finally:
+            thread_lanes._lane.reset(token)
+
+    took = []
+
+    async def run():
+        storm = int(anyio.to_thread.current_default_thread_limiter().total_tokens) + 10
+        async with anyio.create_task_group() as tg:
+            for _ in range(storm):
+                tg.start_soon(handshake)
+            while live[0] < thread_lanes.EVENTS_THREADS:
+                await anyio.sleep(0.01)
+            t0 = time.perf_counter()
+            assert await offload_sync(lambda a, b: a + b, 2, b=3) == 5
+            took.append(time.perf_counter() - t0)
+            assert live[0] == thread_lanes.EVENTS_THREADS, "the queued handshakes wait on their own lane"
+            release.set()
+
+    anyio.run(run)
+    assert peak[0] == thread_lanes.EVENTS_THREADS
+    assert took[0] < 1.0, "the interactive read waited behind the handshakes"
 
 
 def test_the_app_installs_the_lanes():
@@ -143,31 +195,45 @@ def test_bulk_work_gives_the_core_to_an_interactive_read():
     assert loaded < idle * 1.5, took
 
 
-def test_a_bulk_call_waits_at_most_the_yield_bound_and_not_in_a_write():
-    """A checkpoint holds a bulk thread for at most YIELD_S, so bulk work moves under steady interactive load; the
-    SQLite checkpoint never waits inside a transaction, where the thread would hold the write lock."""
-    import sqlite3
-
+def test_a_bulk_call_waits_at_most_the_yield_bound_and_only_before_it_starts():
+    """A checkpoint holds a bulk thread for at most YIELD_S, so bulk work moves under steady interactive load."""
     waited = {}
 
     def bulk_call():
         t0 = time.perf_counter()
         thread_lanes.checkpoint()
         waited["checkpoint"] = time.perf_counter() - t0
-        c = sqlite3.connect(":memory:", isolation_level=None)
-        c.execute("BEGIN IMMEDIATE")
-        t0 = time.perf_counter()
-        assert thread_lanes.sql_checkpoint(c) == 0
-        waited["in_write"] = time.perf_counter() - t0
-        c.execute("COMMIT")
-        t0 = time.perf_counter()
-        assert thread_lanes.sql_checkpoint(c) == 0
-        waited["outside"] = time.perf_counter() - t0
-        c.close()
 
+    t0 = time.perf_counter()
     with thread_lanes.interactive_call():
         thread_lanes.bulk_call(bulk_call)()
+        took = time.perf_counter() - t0
     assert thread_lanes._idle.is_set()
     assert thread_lanes.YIELD_S * 0.8 <= waited["checkpoint"] < thread_lanes.YIELD_S * 4, waited
-    assert waited["in_write"] < 0.05, waited
-    assert thread_lanes.YIELD_S * 0.8 <= waited["outside"] < thread_lanes.YIELD_S * 4, waited
+    assert took < thread_lanes.YIELD_S * 8, took
+
+
+def test_a_bulk_store_statement_never_waits_on_an_interactive_call(tmp_path):
+    """A long read on the store's connection in a bulk call runs through while an interactive call is in flight. A
+    statement can hold a lock the interactive call needs, so a wait inside it would hold both lanes back: an
+    interactive call waiting on a lock the bulk thread holds keeps the bulk thread waiting at every pause."""
+    from mantle.db.seq import LatticeConn
+
+    db = LatticeConn(str(tmp_path / "store.db"))
+    sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300000) SELECT sum(i) FROM n"
+
+    def read():
+        return db.read().execute(sql).fetchone()[0]
+
+    t0 = time.perf_counter()
+    assert read() == 300000 * 300001 // 2
+    idle = time.perf_counter() - t0
+
+    def bulk_read():
+        t0 = time.perf_counter()
+        read()
+        return time.perf_counter() - t0
+
+    with thread_lanes.interactive_call():
+        loaded = thread_lanes.bulk_call(bulk_read)()
+    assert loaded < idle * 3 + 0.2, (idle, loaded)

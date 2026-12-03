@@ -30,6 +30,7 @@ Design goals:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import threading
 from collections import deque
@@ -57,6 +58,7 @@ _dropped_total = 0
 _lost_total = 0        # events drained but never written (a failed flush) — see `stats()`
 _task: Optional[asyncio.Task] = None
 _stopping = False
+_exec: Optional[concurrent.futures.ThreadPoolExecutor] = None
 
 
 def record_access(
@@ -162,6 +164,20 @@ def prune_once(db: Database) -> int:
         return 0
 
 
+def _executor() -> concurrent.futures.ThreadPoolExecutor:
+    """The one thread the flusher writes from. A store write waits on the store's write
+    lock, which a long bulk write can hold for seconds; on the event loop that wait stalls
+    every request. One worker keeps the writes in order on one connection."""
+    global _exec
+    if _exec is None:
+        _exec = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="audit-flush")
+    return _exec
+
+
+async def _off_loop(fn, db: Database) -> int:
+    return await asyncio.get_running_loop().run_in_executor(_executor(), fn, db)
+
+
 async def _flusher(db: Database) -> None:
     logger.info("audit access-log flusher started (interval=%.1fs, batch=%d)", _FLUSH_INTERVAL_S, _BATCH)
     # Elapsed against the loop clock, not wall time: only the cadence depends on it, and a
@@ -170,12 +186,12 @@ async def _flusher(db: Database) -> None:
     while not _stopping:
         try:
             # Keep draining while batches are full (catch up under load), then sleep.
-            while flush_once(db) >= _BATCH:
-                await asyncio.sleep(0)
+            while await _off_loop(flush_once, db) >= _BATCH:
+                pass
             now = asyncio.get_running_loop().time()
             if now >= next_prune:
                 next_prune = now + _PRUNE_INTERVAL_S
-                prune_once(db)
+                await _off_loop(prune_once, db)
         except Exception:
             logger.debug("audit flusher iteration error", exc_info=True)
         await asyncio.sleep(_FLUSH_INTERVAL_S)
@@ -202,7 +218,7 @@ async def stop_audit_worker(db: Database, *, drain: bool = True) -> None:
         _task = None
     if drain:
         # Final best-effort drain so shutdown doesn't lose buffered events.
-        while flush_once(db) > 0:
+        while await _off_loop(flush_once, db) > 0:
             pass
 
 
@@ -232,7 +248,10 @@ def get_artifact_access_log(
 
 
 def _reset_for_tests() -> None:
-    global _buffer, _dropped_total, _lost_total, _task, _stopping
+    global _buffer, _dropped_total, _lost_total, _task, _stopping, _exec
+    if _exec is not None:
+        _exec.shutdown(wait=True)
+        _exec = None
     with _lock:
         _buffer = deque()
     _dropped_total = 0

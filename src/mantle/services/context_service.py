@@ -1,4 +1,4 @@
-"""The context lattice — one bounded walk that authorization and recall both take.
+"""The context lattice — one walk that authorization and recall both take.
 
 `entities/context.py` says what a context node is. This module says how the lattice made of
 them is written and walked, and it is where D16's actual claim lives:
@@ -96,12 +96,11 @@ exist in this store's idiom and both are reused: `seen` (as `list_origin_descend
 `GraphStore.descendants` use it) makes a cycle terminate rather than hang, and
 :func:`context_root` walks the origin chain the way `lattice_api.get_origin_root` does.
 
-`resolve()` has been able to say it "runs to exhaustion" because the containment lattice is
-shallow and engine-driven. The context lattice is deeper by construction, so this walk is
-bounded: :data:`DEFAULT_MAX_DEPTH` hops and :data:`DEFAULT_MAX_NODES` nodes. **A bound that
-truncates says so** — :class:`ContextReach` carries `truncated` and names which limit was
-hit, and the walk logs a warning naming it. Truncation only ever removes nodes, so it
-under-reaches: fail-closed for authority, visibly incomplete for recall, never widening.
+Every walk here stops at its aperture: the first hop that admits no new node. `seen` admits each
+node at most once, so on a finite store the walk always reaches that hop, and the store's size
+is the bound on its cost. There is no depth or node knob: one would only cut a complete answer
+short. :class:`ContextReach` carries the hop count at saturation, so a caller can see how deep
+a lattice runs.
 """
 
 from __future__ import annotations
@@ -127,8 +126,6 @@ __all__ = [
     "Context",
     "ContextReach",
     "DEFAULT_CONTEXT_PROPAGATE",
-    "DEFAULT_MAX_DEPTH",
-    "DEFAULT_MAX_NODES",
     "UNCONFINED",
     "clear_context",
     "context_root",
@@ -142,18 +139,6 @@ __all__ = [
     "set_context",
 ]
 
-
-#: Hops from a seed. A hand-authored nesting (org → division → project → workspace) is a
-#: handful deep; this leaves an order of magnitude of headroom and still stops a pathological
-#: chain from being walked one node at a time. It is a cost ceiling, not a policy cut — which
-#: is why hitting it is reported rather than absorbed.
-DEFAULT_MAX_DEPTH = 64
-
-#: Distinct nodes admitted beyond the seeds. The value is `db.constants.CT_FETCH_CAP`'s,
-#: and deliberately so: that cap answers the same question for a typed content-type fetch —
-#: how much will this pull before it stops claiming to be exhaustive — and two different
-#: numbers for one policy would be two things to reason about.
-DEFAULT_MAX_NODES = 10_000
 
 class _Unconfined:
     """The type of :data:`UNCONFINED`. A singleton value, not a set — so it can never be
@@ -183,27 +168,16 @@ ContainmentExpander = Callable[[Any, List[str], str], Iterable[str]]
 
 
 class ContextReach(NamedTuple):
-    """What a walk reached, and whether it is the whole answer.
-
-    `truncated` and `limit` are not diagnostics — they are part of the result. A caller that
-    drops them turns "I stopped early" into "there is nothing more", and those are different
-    answers in the same way `count_edges_by_label`'s `None` differs from `0`.
-    """
+    """What a walk reached, and how many hops it took to saturate."""
 
     #: Nodes reached, seeds EXCLUDED — the same contract as `list_origin_descendants`.
     ids: frozenset
-    #: Hops actually taken.
+    #: The hop count at saturation: hops that admitted at least one new node. The next hop
+    #: admitted none, which is what ended the walk.
     depth: int
-    #: True when a bound stopped the walk with a frontier still in hand. Conservative: it
-    #: means the answer is not PROVEN complete, not that something was certainly missed.
-    #: Erring the other way would let a walk that finished by luck claim a completeness it
-    #: cannot demonstrate.
-    truncated: bool
-    #: Which bound: ``"depth"``, ``"nodes"``, or None.
-    limit: Optional[str]
 
 
-EMPTY_REACH = ContextReach(frozenset(), 0, False, None)
+EMPTY_REACH = ContextReach(frozenset(), 0)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -323,7 +297,7 @@ def members_of(db: Any, context_id: str, *, origin_only: bool = False) -> List[s
     return out
 
 
-def context_root(db: Any, node_id: str, *, max_depth: int = DEFAULT_MAX_DEPTH) -> str:
+def context_root(db: Any, node_id: str) -> str:
     """The top of this node's defining context chain — the recursion's root.
 
     Deliberately shaped like `lattice_api.get_origin_root`, including its `visited` guard:
@@ -335,14 +309,13 @@ def context_root(db: Any, node_id: str, *, max_depth: int = DEFAULT_MAX_DEPTH) -
     """
     current = str(node_id)
     visited = {current}
-    for _ in range(max(0, int(max_depth))):
+    while True:
         parents = contexts_of(db, current, origin_only=True)
         nxt = next((p for p in parents if p and p not in visited), None)
         if nxt is None:
             return current
         visited.add(nxt)
         current = nxt
-    return current
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -352,8 +325,6 @@ def context_root(db: Any, node_id: str, *, max_depth: int = DEFAULT_MAX_DEPTH) -
 def reach(db: Any, seeds: Iterable[str], action: str, *,
           within: Any,
           authority: Optional[Mask] = None,
-          max_depth: int = DEFAULT_MAX_DEPTH,
-          max_nodes: int = DEFAULT_MAX_NODES,
           expand_containment: Optional[ContainmentExpander] = None) -> ContextReach:
     """Every node reachable from *seeds* for *action* through the context lattice, **without
     ever leaving *within***.
@@ -436,10 +407,7 @@ def reach(db: Any, seeds: Iterable[str], action: str, *,
 
     frontier: Dict[str, Mask] = {node: ceiling for node in walkable}
     reached: Set[str] = set()
-    max_depth = max(0, int(max_depth))
-    max_nodes = max(0, int(max_nodes))
     depth = 0
-    limit: Optional[str] = None
 
     #: What a containment-expanded node's authority is *known* to be. `list_origin_descendants`
     #: returns ids, having already pruned on the action, so this is exactly what it told us —
@@ -447,11 +415,9 @@ def reach(db: Any, seeds: Iterable[str], action: str, *,
     #: change a later prune the edge does not already make.
     via_containment = Mask.of((action,))
 
-    while frontier and limit is None:
-        if depth >= max_depth:
-            limit = "depth"
-            break
-        depth += 1
+    # The aperture stop: a hop that admits no new node leaves an empty frontier, and the walk
+    # ends there.
+    while frontier:
         nxt: Dict[str, Mask] = {}
 
         for node, held in frontier.items():
@@ -470,38 +436,25 @@ def reach(db: Any, seeds: Iterable[str], action: str, *,
                     # confers authority over it. `is_origin` and `propagate` both guard the
                     # EDGE; this guards the DESTINATION, which is the thing being acquired.
                     continue
-                if len(reached) >= max_nodes:
-                    limit = "nodes"
-                    break
                 seen.add(dst)
                 reached.add(dst)
                 nxt[dst] = composed
-            if limit is not None:
-                break
 
-        if limit is None and expand_containment is not None and nxt:
+        if expand_containment is not None and nxt:
             for dst in _containment(db, list(nxt), action, expand_containment):
                 if dst in seen:
                     continue
                 if universe is not None and dst not in universe:
                     continue               # the same ceiling, one lattice over
-                if len(reached) >= max_nodes:
-                    limit = "nodes"
-                    break
                 seen.add(dst)
                 reached.add(dst)
                 nxt[dst] = via_containment
 
+        if nxt:
+            depth += 1
         frontier = nxt
 
-    truncated = limit is not None
-    if truncated:
-        log.warning(
-            "context walk truncated at the %s bound (depth=%d, reached=%d, action=%r): the "
-            "result is incomplete, not empty — raise max_%s if this lattice is legitimately "
-            "this large", limit, depth, len(reached), action,
-            "depth" if limit == "depth" else "nodes")
-    return ContextReach(frozenset(reached), depth, truncated, limit)
+    return ContextReach(frozenset(reached), depth)
 
 
 def _containment(db: Any, roots: List[str], action: str,
@@ -524,9 +477,7 @@ def _containment(db: Any, roots: List[str], action: str,
 # events — the amplifying direction
 # ─────────────────────────────────────────────────────────────────────────────
 
-def fan_out_targets(db: Any, node_id: str, *,
-                    max_depth: int = DEFAULT_MAX_DEPTH,
-                    max_nodes: int = DEFAULT_MAX_NODES) -> ContextReach:
+def fan_out_targets(db: Any, node_id: str) -> ContextReach:
     """The contexts a change at `node_id` should be announced to — child → container, upward.
 
     **This is not attenuation and must not be given a mask.** Delivery fans out: one write
@@ -546,32 +497,19 @@ def fan_out_targets(db: Any, node_id: str, *,
     seen: Set[str] = {str(node_id)}
     frontier: List[str] = [str(node_id)]
     out: Set[str] = set()
-    max_depth = max(0, int(max_depth))
-    max_nodes = max(0, int(max_nodes))
     depth = 0
-    limit: Optional[str] = None
 
-    while frontier and limit is None:
-        if depth >= max_depth:
-            limit = "depth"
-            break
-        depth += 1
+    while frontier:
         nxt: List[str] = []
         for node in frontier:
             for container in contexts_of(db, node):
                 if container in seen:
                     continue               # a context cycle terminates here too
-                if len(out) >= max_nodes:
-                    limit = "nodes"
-                    break
                 seen.add(container)
                 out.add(container)
                 nxt.append(container)
-            if limit is not None:
-                break
+        if nxt:
+            depth += 1
         frontier = nxt
 
-    if limit is not None:
-        log.warning("context fan-out truncated at the %s bound from %r (depth=%d, targets=%d)",
-                    limit, node_id, depth, len(out))
-    return ContextReach(frozenset(out), depth, limit is not None, limit)
+    return ContextReach(frozenset(out), depth)

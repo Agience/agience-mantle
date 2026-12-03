@@ -469,7 +469,7 @@ def test_a_cone_held_at_a_later_generation_answers_an_earlier_reader(store, read
     r = LightConeResolver(store)
     r.resolve("alice", "read")
     early = reach_generation(store)
-    key = ("alice", "user", "read", r._max_depth, r._max_nodes)
+    key = ("alice", "user", "read")
     with lightcone._cones_lock:
         stale = lightcone._cones[store.conn][key]
     la.add_artifact_to_collection(store, "ws", "doc", origin=True, propagate=None)
@@ -519,3 +519,100 @@ def test_a_carried_cone_is_the_walked_cone_over_every_kind_of_write(store) -> No
             store.artifacts.relabel_state("draft")
         for who in ("alice", "bob"):
             assert r.resolve(who, "read") == r.resolve_uncached(who, "read"), (step, who)
+
+
+@pytest.fixture()
+def rereads(monkeypatch):
+    """Counts the times a carry or a walk reads every grant the principal holds."""
+    from mantle.db import lattice_api as la
+
+    n = {"rereads": 0}
+    real = la.get_active_grants_for_grantee
+
+    def counted(*a, **kw):
+        n["rereads"] += 1
+        return real(*a, **kw)
+
+    monkeypatch.setattr(la, "get_active_grants_for_grantee", counted)
+    return n
+
+
+def test_a_new_grant_to_the_principal_is_read_alone(store, reads, rereads) -> None:
+    from mantle.db import lattice_api as la
+
+    for i in range(5):
+        _grant(store, f"held{i}")
+    la.add_artifact_to_collection(store, "new0", "inside", origin=True, propagate=None)
+    r = LightConeResolver(store)
+    r.resolve("alice", "read")
+    base = rereads["rereads"]
+
+    _grant(store, "new0")
+    _grant(store, "new1")
+    _grant(store, "theirs", grantee="bob")
+    gen = reach_generation(store)
+    got = r.resolve("alice", "read")
+    assert r.read_of("alice") == ("carried", gen)
+    assert {"new0", "inside", "new1"} <= got and "theirs" not in got
+    assert reads["walks"] == 1 and rereads["rereads"] == base, "a new grant reread every grant"
+    assert got == r.resolve_uncached("alice", "read")
+
+
+def test_a_new_grant_that_seeds_nothing_carries_the_cone_unchanged(store, reads, rereads) -> None:
+    _grant(store, "ws")
+    r = LightConeResolver(store)
+    assert r.resolve("alice", "read") == {"ws"}
+    base = rereads["rereads"]
+
+    past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    _grant(store, "expired", expires_at=past)
+    _grant(store, "writes", can_read=False, can_update=True)
+    _grant(store, "keyed", grantee_type="grant_key")
+    assert r.resolve("alice", "read") == {"ws"}
+    assert reads["walks"] == 1 and rereads["rereads"] == base
+    assert r.resolve("alice", "read") == r.resolve_uncached("alice", "read")
+
+
+def test_a_new_deny_or_a_changed_grant_rereads_every_grant(store, reads, rereads) -> None:
+    from mantle.db import lattice_api as la
+
+    g = _grant(store, "ws")
+    la.add_artifact_to_collection(store, "ws", "doc", origin=True, propagate=None)
+    r = LightConeResolver(store)
+    assert r.resolve("alice", "read") == {"ws", "doc"}
+    base = rereads["rereads"]
+
+    g.expires_at = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+    la.update_grant(store, g)
+    assert r.resolve("alice", "read") == {"ws", "doc"}
+    assert rereads["rereads"] > base, "a grant changed in place was not reread"
+
+    _deny(store, "doc")
+    assert r.resolve("alice", "read") == {"ws"}
+    assert r.resolve("alice", "read") == r.resolve_uncached("alice", "read")
+
+
+def test_a_grant_moved_to_the_principal_carries_the_cone_and_one_moved_away_does_not(
+        store, reads) -> None:
+    from mantle.db import lattice_api as la
+
+    _grant(store, "ws")
+    g = _grant(store, "theirs", grantee="bob")
+    r = LightConeResolver(store)
+    assert r.resolve("alice", "read") == {"ws"}
+    assert r.resolve("bob", "read") == {"theirs"}
+
+    g.grantee_id = "alice"
+    la.update_grant(store, g)
+    assert r.resolve("alice", "read") == {"ws", "theirs"}
+    assert r.read_of("alice")[0] == "carried"
+    assert r.resolve("bob", "read") == set()
+    assert r.resolve("alice", "read") == r.resolve_uncached("alice", "read")
+    assert r.resolve("bob", "read") == r.resolve_uncached("bob", "read")
+
+
+def test_a_grant_step_names_the_grant(store) -> None:
+    g = _grant(store, "ws")
+    rows = store.conn.read().execute(
+        "SELECT src, dst, mask FROM reach_change WHERE kind = 'grant' ORDER BY gen").fetchall()
+    assert [tuple(x) for x in rows][-1] == ("alice", "", g.id)

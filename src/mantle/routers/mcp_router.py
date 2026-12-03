@@ -28,7 +28,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from mantle.db.store import Database
-from mantle.services.dependencies import AuthContext, get_auth, get_store_db, job_reach_of
+from mantle.services.dependencies import AuthContext, get_auth, get_store_db, job_reach_of, offload_sync
 from mantle.routers import artifacts_router as artifacts
 
 logger = logging.getLogger(__name__)
@@ -553,9 +553,10 @@ async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
     the same principal it would have seen over HTTP, so a caller cannot reach anything through MCP
     that they could not reach through the API.
 
-    This router issues no store call of its own, so it needs no `offload_sync` of its own either:
-    dispatching into the REST handler inherits that handler's thread offload along with its
-    authorization. A tool that read the store directly here would lose both at once.
+    This router issues no store read of its own: dispatching into the REST handler inherits that
+    handler's thread offload along with its authorization. A tool that read the store directly here
+    would lose both at once. What the router does itself (encoding the answer, the observation,
+    rendering the response) runs in `_answer` and `_respond`, off the event loop.
     """
     if name in _WHOLE_REACH_TOOLS and job_reach_of(auth) is not None:
         # Listing and recall answer from the person's whole reach, not from a credential's
@@ -755,25 +756,37 @@ async def _dispatch(msg: Dict[str, Any], *, auth: AuthContext, store_db: Databas
                 "content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}],
                 "isError": True,
             })
-        data = _jsonable(data)
-        # The observation is recorded here, the one place every tool meets.
-        # Every tool reaches its answer through `_call_tool` above and leaves through this line, so
-        # one emit is complete coverage of the MCP surface by construction — the same argument the
-        # change feed makes for `db.doc_boundary.emit_artifact_change`. Per-tool emits would be
-        # a place per tool to forget, and `tests/test_observation_events.py` asserts this one covers
-        # them all rather than trusting that it does.
-        #
-        # AFTER `_jsonable`, not before: the observation should describe what the caller was
-        # actually handed, and that is this shape. It is also why the refusal paths above do not
-        # reach here — a refused tool call produced no answer to describe, and the refusal is
-        # already the audited event on the access path.
-        _observe(name, args, data, auth=auth, store_db=store_db)
-        return _result(req_id, {
-            "content": [{"type": "text", "text": _as_text(data)}],
-            "structuredContent": data if isinstance(data, dict) else {"result": data},
-        })
+        return _result(req_id, await offload_sync(_answer, name, args, data, auth=auth,
+                                                  store_db=store_db))
 
     return _error(req_id, METHOD_NOT_FOUND, f"unknown method {method!r}")
+
+
+def _answer(name: str, args: Dict[str, Any], data: Any, *, auth: AuthContext,
+            store_db: Database) -> Dict[str, Any]:
+    """A tool's answer as its MCP result, with the call observed.
+
+    It runs in a worker thread (`offload_sync`), on the bulk lane: encoding a page of up to 1000
+    rows twice and writing the observation held the event loop, and every other request on the
+    process, for the whole of it (B-987). Items are encoded one at a time so the thread gives way
+    to interactive calls between them."""
+    data = _jsonable(data)
+    # The observation is recorded here, the one place every tool meets.
+    # Every tool reaches its answer through `_call_tool` and leaves through `_answer`, so one
+    # emit is complete coverage of the MCP surface by construction — the same argument the
+    # change feed makes for `db.doc_boundary.emit_artifact_change`. Per-tool emits would be
+    # a place per tool to forget, and `tests/test_observation_events.py` asserts this one covers
+    # them all rather than trusting that it does.
+    #
+    # AFTER `_jsonable`, not before: the observation should describe what the caller was
+    # actually handed, and that is this shape. It is also why the refusal paths in `_dispatch` do
+    # not reach here — a refused tool call produced no answer to describe, and the refusal is
+    # already the audited event on the access path.
+    _observe(name, args, data, auth=auth, store_db=store_db)
+    return {
+        "content": [{"type": "text", "text": _as_text(data)}],
+        "structuredContent": data if isinstance(data, dict) else {"result": data},
+    }
 
 
 #: The argument each tool carries its question in. Only `recall` has one — the others are
@@ -869,14 +882,34 @@ def _jsonable(data: Any) -> Any:
     REST path FastAPI is what turns that into a body. Running FastAPI's own encoder here is why
     a tool result IS the JSON a client would have received over HTTP, field for field, instead
     of a second shape maintained beside it.
+
+    A page's `items` are encoded one at a time, with a bulk-lane checkpoint before each, so a
+    1000-row page gives way to interactive calls as it goes; the encoding of a dict is the encoding
+    of each of its values, so the result is the same.
     """
     from fastapi.encoders import jsonable_encoder
-    return jsonable_encoder(data)
+    from mantle.services import thread_lanes
+
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return jsonable_encoder(data)
+    encoded = []
+    for item in items:
+        thread_lanes.checkpoint()
+        encoded.append(jsonable_encoder(item))
+    return {jsonable_encoder(k): encoded if k == "items" else jsonable_encoder(v)
+            for k, v in data.items()}
 
 
 def _as_text(data: Any) -> str:
     import json
     return json.dumps(data, indent=2, default=str)
+
+
+async def _respond(body: Any, headers: Dict[str, str]) -> Response:
+    """The JSON-RPC answer as a response, rendered in a worker thread: a page of up to 1000 rows
+    is a large body, and rendering it on the event loop holds every other request (B-987)."""
+    return await offload_sync(JSONResponse, body, headers=headers)
 
 
 @mcp_router.post(
@@ -936,7 +969,7 @@ async def mcp_post(request: Request,
         # A batch of nothing but notifications gets 202 and no body — same rule as a single one.
         if not out:
             return Response(status_code=202, headers=headers)
-        return JSONResponse(out, headers=headers)
+        return await _respond(out, headers)
 
     if not isinstance(body, dict):
         return JSONResponse(_error(None, INVALID_REQUEST, "expected an object or array"),
@@ -945,7 +978,7 @@ async def mcp_post(request: Request,
     resp = await _dispatch(body, auth=auth, store_db=store_db, request=request)
     if resp is None:
         return Response(status_code=202, headers=headers)
-    return JSONResponse(resp, headers=headers)
+    return await _respond(resp, headers)
 
 
 @mcp_router.get(
