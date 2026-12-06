@@ -93,10 +93,10 @@ def test_a_collection_origin_refuses_is_skipped_and_the_rest_are_searched(node, 
     _index(oracle, postings)
     real = oracle.get_or_create_collection_key
 
-    def refuse_c3(principal, collection, request):
+    def refuse_c3(principal, collection, request, **kw):
         if collection == "C3":
             raise ShareRefused("Origin refused the share for ck:C3")
-        return real(principal, collection, request)
+        return real(principal, collection, request, **kw)
 
     monkeypatch.setattr(oracle, "get_or_create_collection_key", refuse_c3)
     assert _search(oracle, postings, "alice") == {"c-1"}

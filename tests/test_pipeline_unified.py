@@ -431,9 +431,9 @@ class TestGetArtifactEmbeddings:
 
         artifact = _live_artifact()   # root_id="art-1", collection_id="ws-1", live
         idx = MagicMock()
-        idx.collection_chunks.return_value = [
+        # The indexer reads the root's chunks from the cells its record names.
+        idx.artifact_chunks.return_value = [
             {"artifact_id": "art-1", "chunk_id": 1, "embedding": [0.2], "model_id": "m"},
-            {"artifact_id": "other", "chunk_id": 0, "embedding": [9.9]},
             {"artifact_id": "art-1", "chunk_id": 0, "embedding": [0.1], "model_id": "m"},
         ]
         with (
@@ -445,7 +445,9 @@ class TestGetArtifactEmbeddings:
             # caller needs an identity — in production this comes from the router.
             with acting_as("prin", principal_type="user"):
                 chunks = pipeline_unified.get_artifact_embeddings(artifact, "ws-1")
-        # only art-1's chunks, sorted by chunk_id
+        # art-1's chunks, sorted by chunk_id
+        assert idx.artifact_chunks.call_args.args[:3] == ("prin", "ws-1", "art-1")
+        idx.collection_chunks.assert_not_called()
         assert [c["chunk_id"] for c in chunks] == [0, 1]
         assert chunks[0]["embedding"] == [0.1]
 

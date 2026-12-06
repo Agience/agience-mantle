@@ -48,8 +48,11 @@ def main() -> int:
                         datefmt="%H:%M:%S")
     from mantle.services.dependencies import get_store_db
 
+    from mantle.system.pace import Pace
+
     db = next(get_store_db())
-    counts = drop_ungranteed_grants(db, dry_run=args.dry_run)
+    with Pace.from_env("drop_ungranteed_grants").writes(db):
+        counts = drop_ungranteed_grants(db, dry_run=args.dry_run)
     logger.info("%s: %s", "would drop" if args.dry_run else "ungranteed grants", counts)
     return 0
 

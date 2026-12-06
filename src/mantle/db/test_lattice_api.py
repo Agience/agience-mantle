@@ -192,13 +192,15 @@ def test_current_in_any_collection_reads_the_lineage_once(db):
     """The point of the batch. Asking N collections must not read the lineage N times."""
     api.create_artifact(db, _version("n1", "root-N", collection="col-9"))
     calls = []
-    real = db.artifacts.versions_of
-    db.artifacts.versions_of = lambda rid, *a, **k: (calls.append(rid), real(rid, *a, **k))[1]
+    real = db.artifacts.newest_of_many
+    db.artifacts.newest_of_many = lambda rids, *a, **k: (calls.append(list(rids)),
+                                                         real(rids, *a, **k))[1]
     try:
-        api.get_current_in_any_collection(db, "root-N", ["col-1", "col-2", "col-3", "col-9"])
+        got = api.get_current_in_any_collection(db, "root-N", ["col-1", "col-2", "col-3", "col-9"])
     finally:
-        db.artifacts.versions_of = real
-    assert calls == ["root-N"]
+        db.artifacts.newest_of_many = real
+    assert calls == [["root-N"]]
+    assert got.id == "n1"
 
 
 def test_current_in_collection_many_answers_the_same_as_asking_one_root_at_a_time(db):
@@ -225,14 +227,14 @@ def test_current_in_any_collection_many_reads_every_lineage_in_one_call(db):
     api.create_artifact(db, _version("u1", "root-U", collection="col-3"))
 
     calls = []
-    real = db.artifacts.versions_of_many
-    db.artifacts.versions_of_many = lambda rids, *a, **k: (calls.append(list(rids)),
-                                                           real(rids, *a, **k))[1]
+    real = db.artifacts.newest_of_many
+    db.artifacts.newest_of_many = lambda rids, *a, **k: (calls.append(list(rids)),
+                                                         real(rids, *a, **k))[1]
     try:
         got = api.get_current_in_any_collection_many(
             db, ["root-T", "root-U", "root-T"], ["col-1", "col-2", "col-3"])
     finally:
-        db.artifacts.versions_of_many = real
+        db.artifacts.newest_of_many = real
 
     assert calls == [["root-T", "root-U", "root-T"]], "one call, the whole set"
     assert {k: v.id for k, v in got.items()} == {"root-T": "t1", "root-U": "u1"}
@@ -414,7 +416,8 @@ def test_light_cone_and_grants_for_collection(db):
     api.create_grant(db, _grant("g-a", resource_id="col-A"))
     api.create_grant(db, _grant("g-b", resource_id="col-B", can_read=False))   # unreadable
     api.create_grant(db, _grant("g-c", resource_id="col-C", grantee_id="user-2"))
-    assert api.get_active_collection_ids_for_user(db, "user-1") == ["col-A"]
+    from mantle.db import access
+    assert access.granted_resources(db, "user-1") == ["col-A"]
     api.create_grant(db, _grant("g-a2", resource_id="col-A", grantee_id="user-2", state="revoked"))
     assert sorted(g.id for g in api.get_grants_for_collection(db, "col-A")) == ["g-a", "g-a2"]
 
@@ -499,21 +502,26 @@ def test_a_seeking_grant_lookup_answers_exactly_what_the_whole_plane_scan_answer
         db, "col-A")) == ["g-key"]
     # A principal with nothing gets nothing, not everyone else's grants.
     assert api.get_active_grants_for_principal_resource(db, "nobody", "col-A") == []
-    assert api.get_active_collection_ids_for_user(db, "nobody") == []
+    from mantle.db import access
+    assert access.granted_resources(db, "nobody") == []
 
 
-def test_a_saturated_grant_seek_falls_back_rather_than_truncating(db, monkeypatch):
-    """A LIMIT that silently drops grants is a security defect, not a slow path.
-
-    The seek takes a ceiling far above any real fan-out; the guarantee is what happens if that
-    ceiling is ever reached. Squeezing it to 1 here makes the saturation real without needing
-    twenty thousand grants."""
+def test_a_grant_read_is_an_index_seek_never_cut_short_and_never_every_grant(db, monkeypatch):
+    """A LIMIT that silently drops grants is a security defect, so a grant read takes none; and it
+    is the index seek, never a read of every grant on the platform, which held an operator's
+    workspace lists for tens of seconds on production."""
     api.create_grant(db, _grant("g-1"))
     api.create_grant(db, _grant("g-2", resource_id="col-B"))
-    monkeypatch.setattr(api, "_GRANT_SEEK_CEILING", 1)
+    api.create_grant(db, _grant("g-other", grantee_id="user-2"))
 
-    assert sorted(g.id for g in api.get_active_grants_for_grantee(db, "user-1", "user")) == \
-        ["g-1", "g-2"]
+    def no_scan(*a, **kw):
+        raise AssertionError("every grant on the platform was read")
+    monkeypatch.setattr(db.artifacts, "list_artifacts", no_scan)
+
+    assert sorted(g.id for g in api.get_active_grants_for_grantee(db, "user-1", "user")) == [
+        "g-1", "g-2"]
+    assert [g.id for g in api.get_active_grants_for_principal_resource(db, "user-1", "col-B")] == [
+        "g-2"]
 
 
 def test_upsert_user_collection_grant(db):
@@ -527,6 +535,18 @@ def test_upsert_user_collection_grant(db):
         db, user_id="user-9", collection_id="col-A", granted_by="admin-1", can_update=True)
     assert changed is True and g3.id == g1.id
     assert api.get_grant_by_id(db, g1.id).can_update is True
+
+
+def test_upsert_user_collection_grant_without_create_changes_only_a_grant_that_exists(db):
+    assert api.upsert_user_collection_grant(
+        db, user_id="user-8", collection_id="col-A", granted_by="admin-1", create=False) == (
+        None, False)
+    assert api.get_active_grants_for_principal_resource(db, "user-8", "col-A") == []
+    g, _ = api.upsert_user_collection_grant(
+        db, user_id="user-8", collection_id="col-A", granted_by="admin-1", can_admin=True)
+    g2, changed = api.upsert_user_collection_grant(
+        db, user_id="user-8", collection_id="col-A", granted_by="admin-1", create=False)
+    assert changed is True and g2.id == g.id and g2.can_admin is False
 
 
 def test_grant_key_auth_by_token_hash(db):
@@ -599,12 +619,12 @@ def test_light_cone_propagation_mask(db):
     api.add_artifact_to_collection(db, "a", "b", propagate=["read"])      # read flows
     api.add_artifact_to_collection(db, "a", "c", propagate=["update"])    # read blocked
     api.add_artifact_to_collection(db, "b", "d")                          # behind b
-    cone = api.list_origin_descendants(db, ["ws-1"], "read")
+    cone = api.list_cone_descendants(db, ["ws-1"], "read")
     assert cone == {"a", "b", "d"}                 # c pruned, seeds excluded
-    assert api.list_origin_descendants(db, ["ws-1"], "update") == {"a", "c"}
+    assert api.list_cone_descendants(db, ["ws-1"], "update") == {"a", "c"}
     # a two-hop descendant still resolves: pruning stops the masked subtree, not the walk itself
-    assert "d" in api.list_origin_descendants(db, ["ws-1"], "read")
-    assert api.list_origin_descendants(db, [], "read") == set()
+    assert "d" in api.list_cone_descendants(db, ["ws-1"], "read")
+    assert api.list_cone_descendants(db, [], "read") == set()
 
 
 @needs_node_key

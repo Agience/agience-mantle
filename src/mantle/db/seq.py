@@ -31,13 +31,16 @@ Two consequences that catch people out, both load-bearing:
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import sqlite3
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional, Tuple
 
+from .. import atomic_file as _atomic
 from . import reach_journal as _journal
 from . import schema as _schema
 
@@ -45,50 +48,37 @@ _BUSY_TIMEOUT_MS = 30_000
 _BEGIN_RETRIES = 60
 _BEGIN_BACKOFF_S = 0.05
 
-
-class _RecordingCursor(sqlite3.Cursor):
-    """A cursor that, while its connection records, keeps every statement it runs and its
-    parameters exactly as given (`LatticeConn.write`'s co-sign path replays them)."""
-
-    def execute(self, sql, parameters=()):
-        log = self.connection.recording
-        if log is not None:
-            log.append(("one", sql, parameters))
-        return super().execute(sql, parameters)
-
-    def executemany(self, sql, seq_of_parameters):
-        log = self.connection.recording
-        if log is not None:
-            seq_of_parameters = [tuple(p) if not isinstance(p, dict) else dict(p)
-                                 for p in seq_of_parameters]
-            log.append(("many", sql, seq_of_parameters))
-        return super().executemany(sql, seq_of_parameters)
-
-    def executescript(self, sql_script):
-        if self.connection.recording is not None:
-            raise sqlite3.ProgrammingError("executescript inside a recorded write transaction")
-        return super().executescript(sql_script)
+#: How long a write started inside `bounded_write_wait` waits for the store's write lock: None
+#: (the default, every background job) waits for as long as it takes.
+_WRITE_WAIT: "contextvars.ContextVar[Optional[float]]" = contextvars.ContextVar(
+    "mantle_write_wait", default=None)
 
 
-class _RecordingConnection(sqlite3.Connection):
-    recording = None                     # a list while a write transaction records
+class StoreBusy(sqlite3.OperationalError):
+    """A write that could not take the store's write lock in the time it was allowed: another
+    write holds it. Nothing was written, so the write may be sent again after `retry_after_s`."""
 
-    def cursor(self, factory=_RecordingCursor):
-        return super().cursor(factory)
-
-    def execute(self, sql, parameters=()):
-        return self.cursor().execute(sql, parameters)
-
-    def executemany(self, sql, seq_of_parameters):
-        return self.cursor().executemany(sql, seq_of_parameters)
+    def __init__(self, message: str, retry_after_s: int = 1) -> None:
+        super().__init__(message)
+        self.retry_after_s = max(1, int(retry_after_s))
 
 
-def _replay(c: sqlite3.Connection, log: list) -> None:
-    for kind, sql, params in log:
-        if kind == "one":
-            c.execute(sql, params)
-        else:
-            c.executemany(sql, params)
+@contextmanager
+def bounded_write_wait(seconds: Optional[float]):
+    """Inside it, a write waits at most `seconds` for the write lock and then raises `StoreBusy`
+    (the request path: a busy store answers 503 with `Retry-After` rather than holding the
+    caller). None waits without limit."""
+    token = _WRITE_WAIT.set(seconds)
+    try:
+        yield
+    finally:
+        _WRITE_WAIT.reset(token)
+
+
+class UncosignedReachChange(RuntimeError):
+    """An outermost write block changed reach without being a co-signed store call
+    (`cosigned`, `lattice_api.cosigned_write`); it was rolled back and nothing was written. A fault
+    in the caller: the block must be run through `cosigned_write`."""
 
 
 class ReachChangeConflict(_journal.ReachChangeRefused):
@@ -116,7 +106,7 @@ def cosigned(conn_of):
     co-sign them with no lock held, then run it again under the lock and commit only if it makes
     exactly the changes Origin co-signed. Otherwise those are withdrawn and it is tried again, up
     to `COSIGN_ATTEMPTS`; then `ReachChangeConflict`. A call that changes no reach commits on its
-    first run, as it always did. `conn_of(args)` gives the `LatticeConn`."""
+    first run. `conn_of(args)` gives the `LatticeConn`."""
     import functools
 
     def deco(fn):
@@ -168,6 +158,31 @@ def _run_after_commit(fns) -> None:
             logging.getLogger(__name__).warning("an after-commit step failed", exc_info=True)
 
 
+def _run_before_commit(fns) -> None:
+    import logging
+    for fn in fns:
+        try:
+            fn()
+        except Exception:  # noqa: BLE001 — the write is the fact; a step riding on it is logged
+            logging.getLogger(__name__).warning("a before-commit step failed", exc_info=True)
+
+
+class HeldConnection:
+    """One thread's connection, in a form a weak set can hold (`sqlite3.Connection` cannot be
+    weakly referenced). The thread's own `threading.local` keeps it alive, so it goes with the
+    thread."""
+
+    __slots__ = ("c", "__weakref__")
+
+    def __init__(self, c):
+        self.c = c
+
+    def close(self) -> None:
+        c, self.c = self.c, None
+        if c is not None:
+            c.close()
+
+
 class LatticeConn:
     """One SQLite database, one connection per thread, one explicit write lock.
 
@@ -191,18 +206,31 @@ class LatticeConn:
         # exact lifetime we want and cannot leak.
         self._allocators: "dict[str, SeqAllocator]" = {}
         self._alloc_lock = threading.Lock()
+        # Every connection this handle has open, across threads, so `close()` reaches the ones a
+        # thread pool's long-lived workers hold and not only the calling thread's. Weak, so a
+        # connection whose thread has ended closes with it rather than being kept open here.
+        self._opened: "weakref.WeakSet[HeldConnection]" = weakref.WeakSet()
+        self._epoch = 0
+        self._open_lock = threading.Lock()
         with self.write() as cur:
             _schema.ensure_schema(cur)
 
     # ── connections ──────────────────────────────────────────────────────────
     def conn(self) -> sqlite3.Connection:
         c = getattr(self._local, "c", None)
-        if c is None:
+        if c is None or getattr(self._local, "epoch", None) != self._epoch:
+            # `check_same_thread=False` only so `close()` can close it from another thread; each
+            # connection is still used by the one thread that opened it.
             c = sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT_MS / 1000.0,
-                                isolation_level=None, factory=_RecordingConnection)
+                                isolation_level=None, check_same_thread=False)
             c.row_factory = sqlite3.Row
             _schema.apply_pragmas(c)
             c.execute("PRAGMA busy_timeout=%d" % _BUSY_TIMEOUT_MS)
+            held = HeldConnection(c)
+            with self._open_lock:
+                self._opened.add(held)
+                self._local.epoch = self._epoch
+            self._local.held = held
             self._local.c = c
             self._local.depth = 0
         return c
@@ -219,6 +247,26 @@ class LatticeConn:
             self._local.after_commit.append(fn)
             return
         _run_after_commit([fn])
+
+    def before_commit(self, fn) -> None:
+        """Run `fn` inside the write transaction open on this thread, just before it commits, or in
+        a write of its own when none is open. What `fn` writes commits with the transaction or not
+        at all, under the same lock, so of two transactions the one that commits first runs its
+        steps first. A run that is rolled back to be co-signed drops nothing: the steps run once,
+        in the run that commits. `fn` never fails the write; an error is logged."""
+        if self._depth() > 0 and getattr(self._local, "before_commit", None) is not None:
+            self._local.before_commit.append(fn)
+            return
+        with self.write():
+            _run_before_commit([fn])
+
+    def _commit(self, c) -> None:
+        """Run the steps waiting on this transaction (`before_commit`), then COMMIT."""
+        steps, self._local.before_commit = getattr(self._local, "before_commit", None), []
+        while steps:                              # a step may add a step of its own
+            _run_before_commit(steps)
+            steps, self._local.before_commit = self._local.before_commit, []
+        c.execute("COMMIT")
 
     def read(self) -> sqlite3.Cursor:
         """A cursor for read-only work. No transaction is opened."""
@@ -241,23 +289,25 @@ class LatticeConn:
             return
 
         # Changes to reach this transaction makes are recorded as it makes them
-        # (`reach_journal`). With an authority installed they are co-signed OUTSIDE the write
-        # lock, so ordinary writers never queue behind Origin:
-        #   1. reserve: run the transaction under the lock, keep every statement it ran, note the
-        #      store's write mark (`write_mark`: every origin's last `_seq`, and the vertex and
-        #      edge totals, which any write to the store moves, on this connection or another),
-        #      and roll it back;
-        #   2. ask: submit the recorded changes with no lock held;
-        #   3. commit: under the lock, only if no other connection committed since the
-        #      reservation, replay the statements and the receipts and commit. Otherwise nothing
-        #      is written, the co-signed entries are withdrawn, and `ReachChangeConflict` says so.
-        # A refusal at 2 writes nothing; a failure at 3 withdraws what 2 co-signed.
+        # (`reach_journal`). With an authority installed, an outermost transaction that changes
+        # reach must be a co-signed store call (`cosigned`, or `lattice_api.cosigned_write` for a
+        # caller's own block): its first run hands back what it would change and rolls back, Origin
+        # is asked with no lock held, and its second run commits only if it makes exactly what
+        # Origin co-signed. Any other outermost block that changes reach is refused with
+        # `UncosignedReachChange` and writes nothing: it cannot be run again, so a change landing
+        # while Origin was asked could never be told apart from one it depends on.
         allocs = self.allocators()
-        self._wlock.acquire()
-        held = True
+        wait = _WRITE_WAIT.get()
+        if not self._wlock.acquire(timeout=-1 if wait is None else max(0.0, wait)):
+            raise StoreBusy("the store is busy with another write; nothing was written. "
+                            "Send it again shortly.", retry_after_s=min(30, max(1, (wait or 0) / 2)))
         committed = False
         self._local.after_commit = []
+        self._local.before_commit = []
         _journal.begin()
+        # A file a store call writes is published at once and fsync'd once the lock is released,
+        # so a disk slow to flush holds up no other writer (`atomic_file`).
+        syncs = _atomic.defer_syncs()
         try:
             self._begin_immediate(c)
             self._local.depth = 1
@@ -267,20 +317,19 @@ class LatticeConn:
             # transactions while its counter never reaches disk.
             for a in allocs:
                 a.begin()
-            c.recording = [] if _journal.installed() else None
+            journaled = _journal.installed()
             try:
                 cur = c.cursor()
                 yield cur
                 for a in allocs:
                     a.flush(cur)
-                pending = _journal.take_pending() if c.recording is not None else []
+                pending = _journal.take_pending() if journaled else []
                 mode = getattr(self._local, "cosign_mode", None)
                 self._local.cosign_mode = None            # one transaction's worth
                 if mode == "expect":
                     # The second run of a `cosigned` store call: written only if it makes exactly
                     # the changes Origin co-signed for the first.
                     expected = self._local.cosign_expect
-                    c.recording = None
                     self._local.cosign_withdraw = expected    # withdrawn if not committed
                     basis = getattr(self._local, "cosign_basis", None) or {}
                     if [(e, k) for e, _r, k in expected] != pending or any(
@@ -288,30 +337,28 @@ class LatticeConn:
                         raise ReachChangeConflict(
                             "what this change depends on changed while Origin was asked")
                     _journal.write_receipts(cur, expected)
-                    c.execute("COMMIT")
+                    self._commit(c)
                     committed = True
                     self._local.to_confirm = expected
                     self._local.cosign_withdraw = None
                     return
                 if not pending:
-                    c.recording = None
                     _journal.flush(cur)
-                    c.execute("COMMIT")
+                    self._commit(c)
                     committed = True
                     return
                 if mode == "reserve":
                     # The first run of a `cosigned` store call: hand back what it would change.
-                    c.recording = None
                     self._local.cosign_reserved = pending
                     # What the change is made against: the co-signed change each row had then.
                     self._local.cosign_basis = {k: _receipt_seq(c, k) for _e, k in pending}
                     raise _Reserved()
-                log, c.recording = c.recording, None
-                outstanding = bool(_journal.due(cur))
-                c.execute("ROLLBACK")
-                version = write_mark(self)       # the store as it was, still under the lock
+                raise UncosignedReachChange(
+                    "this write block changes reach (%s) but is not a co-signed store call; "
+                    "nothing was written. Run it through `lattice_api.cosigned_write` so Origin is "
+                    "asked with no lock held and the block runs again when what it depends on "
+                    "changed meanwhile" % ", ".join(sorted({k for _e, k in pending})))
             except BaseException:
-                c.recording = None
                 try:
                     c.execute("ROLLBACK")
                 except Exception:
@@ -324,50 +371,15 @@ class LatticeConn:
                     self._local.cosign_withdraw = None
                     _journal.compensate([(e, r) for e, r, _k in withdraw], c)
                 raise
-            for a in allocs:
-                a.discard()
-            self._local.depth = 0               # no transaction is open while Origin is asked
-            self._wlock.release()
-            held = False
-
-            if outstanding:                       # retried first, still with no lock held
-                _journal.retry_due(c)
-                if _journal.required() and _journal.due(c):
-                    raise _journal.ReachChangeRefused(
-                        "a withdrawal the authority has not taken is outstanding; under "
-                        "threshold custody no change to reach is written until it clears")
-            done = _journal.cosign(pending, c)    # no lock held
-
-            self._wlock.acquire()
-            held = True
-            try:
-                self._begin_immediate(c)
-                self._local.depth = 1
-                if write_mark(self) != version:
-                    raise ReachChangeConflict(
-                        "the store changed while Origin was asked; the change was withdrawn "
-                        "and nothing was written; run it again")
-                _replay(c, log)
-                cur = c.cursor()
-                _journal.write_receipts(cur, done)
-                c.execute("COMMIT")
-                committed = True
-                self._local.to_confirm = done
-            except BaseException:
-                try:
-                    c.execute("ROLLBACK")
-                except Exception:
-                    pass
-                _journal.compensate([(e, r) for e, r, _k in done], c)
-                raise
         finally:
-            c.recording = None
+            self._local.before_commit = None
             _journal.end()
             self._local.depth = 0
             for a in allocs:
                 a.end()
-            if held:
-                self._wlock.release()
+            self._wlock.release()
+            if syncs:
+                _atomic.sync_deferred()
             # Committed: tell the authority, with no lock held, so the entries can no longer be
             # withdrawn. One it does not hear is recorded and told again (`confirm`).
             confirmed = getattr(self._local, "to_confirm", None)
@@ -396,15 +408,21 @@ class LatticeConn:
                     raise
                 last = e
                 time.sleep(_BEGIN_BACKOFF_S * min(8, attempt + 1))
-        raise sqlite3.OperationalError(
-            "could not acquire the lattice write lock after %d attempts: %s"
-            % (_BEGIN_RETRIES, last))
+        raise StoreBusy(
+            "could not acquire the lattice write lock after %d attempts (another process is "
+            "writing): %s" % (_BEGIN_RETRIES, last), retry_after_s=5)
 
     def close(self) -> None:
-        c = getattr(self._local, "c", None)
-        if c is not None:
-            c.close()
-            self._local.c = None
+        """Closes every connection this handle has open, in every thread. A thread that uses the
+        handle afterwards opens a fresh connection."""
+        with self._open_lock:
+            opened = list(self._opened)
+            self._opened = weakref.WeakSet()
+            self._epoch += 1
+        for held in opened:
+            held.close()
+        self._local.c = None
+        self._local.held = None
 
 
 # ── proper-time allocation ───────────────────────────────────────────────────

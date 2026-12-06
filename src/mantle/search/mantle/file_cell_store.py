@@ -67,6 +67,7 @@ logger = logging.getLogger(__name__)
 
 #: Same suffix as the S3 layout, so the two trees stay readable as one thing.
 _SUFFIX = ".cell"
+_RECORD_SUFFIX = ".rec"
 
 
 class FileCellStore:
@@ -109,6 +110,16 @@ class FileCellStore:
     def _collection_dir(self, principal_id: str, collection_id: str) -> str:
         return os.path.join(self._owner_dir(principal_id), encode_component(collection_id))
 
+    def _record_path(self, principal_id: str, collection_id: str, record_id: str) -> str:
+        """A record's file, in a tree beside the cells' (``<prefix>-records``), so no listing of
+        cells meets it."""
+        name = encode_component(record_id)
+        return os.path.join(
+            self._root, *[p for p in (self._prefix + "-records").split("/") if p],
+            encode_component(principal_id), encode_component(collection_id),
+            *_shard(name), name + _RECORD_SUFFIX,
+        )
+
     def _cell_path(self, principal_id: str, collection_id: str, cluster_id: str) -> str:
         name = encode_component(cluster_id)
         return os.path.join(
@@ -139,6 +150,18 @@ class FileCellStore:
         self, principal_id: str, collection_id: str, cluster_id: str = "",
     ) -> None:
         _unlink(self._cell_path(principal_id, collection_id, cluster_id))
+
+    def get_record(self, principal_id: str, collection_id: str, record_id: str) -> Optional[bytes]:
+        return _read(self._record_path(principal_id, collection_id, record_id))
+
+    def put_record(self, principal_id: str, collection_id: str, record_id: str,
+                   blob: bytes) -> None:
+        if not isinstance(blob, (bytes, bytearray)):
+            raise TypeError("FileCellStore.put_record expects bytes")
+        _atomic_write(self._record_path(principal_id, collection_id, record_id), bytes(blob))
+
+    def delete_record(self, principal_id: str, collection_id: str, record_id: str) -> None:
+        _unlink(self._record_path(principal_id, collection_id, record_id))
 
     def list_cells(self, principal_id: str) -> List[str]:
         """Distinct ``collection_id`` strings under ``principal_id``.

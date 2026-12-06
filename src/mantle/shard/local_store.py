@@ -38,7 +38,7 @@ class LocalStore:
         """Move each doc's inline ``content`` into the CAS, leaving the ADDRESS behind. Returns
         ``docs``.
 
-        WHY THIS IS A METHOD ON THE STORE [ruling 2, John 2026-08-26]. The chorus operator
+        WHY THIS IS A METHOD ON THE STORE [ruling 2]. The chorus operator
         registrars write inline ``content`` and are the last writers in the system that do —
         all 25 rows `artifacts_holding_inline_plaintext` reports are theirs. They receive a store
         and nothing else, and they must not grow an import of mantle: chorus does not depend on

@@ -156,8 +156,13 @@ def test_lattice_repo_self_provisions_collection(monkeypatch):
     monkeypatch.setattr(platform_topology, "register_id",
                         lambda slug, uid: registered.__setitem__(slug, uid))
     monkeypatch.setattr(db_store, "get_collection_by_id", lambda _db, cid: None)
-    monkeypatch.setattr(db_store, "create_collection",
-                        lambda _db, entity: created_cols.append(entity) or entity)
+    def fake_create_collection(_db, entity):
+        created_cols.append(entity)
+        return entity
+
+    monkeypatch.setattr(db_store, "create_collection", fake_create_collection)
+    # The repo makes its collection the way the seed does, through the loader's own name for it.
+    monkeypatch.setattr(loader, "db_create_collection", fake_create_collection)
     monkeypatch.setattr(loader, "_persist_seed_ids",
                         lambda _db, mapping: persisted.update(mapping))
     monkeypatch.setattr(peer_signing, "get_instance_namespace", lambda: None)  # → fallback ns

@@ -9,7 +9,7 @@ lands in.
 that is deliberate.** An anchor id is content-addressed over
 `(label, model_id, embedding)`, so a set fitted here would mint region ids no peer
 computes — an index that looks healthy and shares with nobody. The whole surface is
-therefore: seed a set (`python -m mantle.system.manage_anchors --action load`),
+therefore: seed a set (`mantle-anchors load`),
 supply a query vector in that set's space, get ranked results.
 
 INVARIANT (§1): this layer operates on plaintext vectors only. It never touches
@@ -29,10 +29,15 @@ from .repo import AnchorRepo, StoreAnchorRepo, InMemoryAnchorRepo
 from .store import (
     AnchorSetDiverged,
     AnchorSetNotProvisioned,
+    SpaceNotServed,
+    TooManySpaces,
+    default_space,
+    drop_space,
     get_anchor_repo,
     get_live_anchorset,
     indexed_geometry,
     live_fingerprint,
+    live_spaces,
     record_indexed_geometry,
     require_live_anchorset,
     reset_anchorset,
@@ -47,6 +52,7 @@ __all__ = [
     "route_query", "route_vector", "route_query_scored", "route_vector_scored",
     "RouteDecision", "QueryRoute",
     "AnchorSetNotProvisioned", "AnchorSetCorrupt", "AnchorSetDiverged",
+    "SpaceNotServed", "TooManySpaces", "default_space", "drop_space", "live_spaces",
     "anchor_content_hash", "anchor_id_for", "anchorset_fingerprint", "verify_anchor_id",
     "AnchorRepo", "StoreAnchorRepo", "InMemoryAnchorRepo",
     "get_anchor_repo", "set_anchor_repo",

@@ -32,6 +32,13 @@ _ANCHOR_CREATED_BY = "agience-mantle"
 _ANCHORSET_FALLBACK_NS = uuid.uuid5(uuid.NAMESPACE_DNS, "anchorset.mantle.agience")
 
 
+def space_slug(space_id: str) -> str:
+    """A collection-slug-safe name for an embedding space: a hash of its id, so any space name
+    gives a fixed-width slug."""
+    import hashlib
+    return hashlib.sha256(space_id.encode("utf-8")).hexdigest()[:16]
+
+
 class AnchorRepo(Protocol):
     """Persistence boundary for the AnchorSet."""
 
@@ -82,7 +89,7 @@ def _build_anchorset(anchors: List[Anchor]) -> Optional[AnchorSet]:
             + (f" | ... and {len(bad) - _REPORTED_OFFENDERS} more"
                if len(bad) > _REPORTED_OFFENDERS else "")
             + " -- one collection is one space. TO FIX: reset the anchorset collection and load "
-              "a single set with `python -m mantle.system.manage_anchors --action load`."
+              "a single set with `mantle-anchors load`."
         )
     return aset if len(aset) else None
 
@@ -125,9 +132,15 @@ class StoreAnchorRepo:
     through the light-cone or the oracle.
     """
 
-    def __init__(self, db) -> None:
+    def __init__(self, db, space_id: Optional[str] = None) -> None:
+        """``space_id`` names a second embedding space's set, kept in a collection of its own;
+        ``None`` is the node's first set, in the `agience-anchorset` collection."""
+        from mantle.services.bootstrap_types import ANCHORSET_COLLECTION_SLUG
         self._db = db
         self._cid: Optional[str] = None   # memoized AnchorSet collection id
+        self._space_id = space_id
+        self._slug = (ANCHORSET_COLLECTION_SLUG if space_id is None
+                      else "%s-%s" % (ANCHORSET_COLLECTION_SLUG, space_slug(space_id)))
 
     def _collection_id(self) -> Optional[str]:
         """The AnchorSet collection id for READING — resolved, never created.
@@ -149,10 +162,9 @@ class StoreAnchorRepo:
         has written an AnchorSet here yet".
         """
         from mantle.db import backend as db_store
-        from mantle.services.bootstrap_types import ANCHORSET_COLLECTION_SLUG
         from mantle.services.platform_topology import get_id_optional
 
-        cid = get_id_optional(ANCHORSET_COLLECTION_SLUG)
+        cid = get_id_optional(self._slug)
         if cid and db_store.get_collection_by_id(self._db, cid) is not None:
             return cid
         try:
@@ -162,7 +174,7 @@ class StoreAnchorRepo:
             from mantle.services.seed_provisioning.loader import derive_uuid
 
             ns = get_instance_namespace() or _ANCHORSET_FALLBACK_NS
-            derived = derive_uuid(ns, "agience", ANCHORSET_COLLECTION_SLUG)
+            derived = derive_uuid(ns, "agience", self._slug)
             if derived and db_store.get_collection_by_id(self._db, derived) is not None:
                 return derived
         except Exception:
@@ -185,11 +197,10 @@ class StoreAnchorRepo:
         if self._cid:
             return self._cid
 
-        from mantle.services.bootstrap_types import ANCHORSET_COLLECTION_SLUG
         from mantle.services.platform_topology import get_id_optional, register_id
         from mantle.db import backend as db_store
 
-        cid = get_id_optional(ANCHORSET_COLLECTION_SLUG)
+        cid = get_id_optional(self._slug)
         if cid and db_store.get_collection_by_id(self._db, cid) is not None:
             self._cid = cid
             return cid
@@ -198,12 +209,13 @@ class StoreAnchorRepo:
         # later platform seed is idempotent), register the slug, create the
         # collection if missing, and persist the mapping for future boots.
         from mantle.services.peer_signing import get_instance_namespace
-        from mantle.services.seed_provisioning.loader import derive_uuid, _persist_seed_ids
+        from mantle.services.seed_provisioning.loader import (
+            _create_platform_collection, _persist_seed_ids, derive_uuid)
 
         ns = get_instance_namespace() or _ANCHORSET_FALLBACK_NS
-        cid = cid or derive_uuid(ns, "agience", ANCHORSET_COLLECTION_SLUG)
-        register_id(ANCHORSET_COLLECTION_SLUG, cid)
-        register_id(f"agience/{ANCHORSET_COLLECTION_SLUG}", cid)
+        cid = cid or derive_uuid(ns, "agience", self._slug)
+        register_id(self._slug, cid)
+        register_id(f"agience/{self._slug}", cid)
 
         if db_store.get_collection_by_id(self._db, cid) is None:
             from datetime import datetime, timezone
@@ -212,9 +224,11 @@ class StoreAnchorRepo:
                 COLLECTION_CONTENT_TYPE,
             )
             now = datetime.now(timezone.utc).isoformat()
-            db_store.create_collection(self._db, CollectionEntity(
+            # As the seed makes a platform collection: the acting principal mints its first key and
+            # takes its creation grant, so the anchors written into it next are sealed under it.
+            _create_platform_collection(self._db, CollectionEntity(
                 id=cid,
-                name="AnchorSet",
+                name="AnchorSet" if self._space_id is None else "AnchorSet " + self._space_id,
                 description=(
                     "MANTLE geometry anchors — the shared coordinate system for "
                     "vector search. Public, non-authorizing geometry."
@@ -224,7 +238,7 @@ class StoreAnchorRepo:
                 state=CollectionEntity.STATE_LIVE,
                 created_time=now, modified_time=now,
             ))
-            _persist_seed_ids(self._db, {ANCHORSET_COLLECTION_SLUG: cid})
+            _persist_seed_ids(self._db, {self._slug: cid})
             logger.info("Created AnchorSet collection %s at runtime", cid)
         self._cid = cid
         return cid
@@ -322,7 +336,7 @@ class StoreAnchorRepo:
                 + (f" | ... and {len(unreadable) - _REPORTED_OFFENDERS} more"
                    if len(unreadable) > _REPORTED_OFFENDERS else "")
                 + " -- TO FIX: load the canonical set with "
-                "`python -m mantle.system.manage_anchors --action load --path PATH`, which "
+                "`mantle-anchors load PATH`, which "
                 "preserves ids; POST /artifacts assigns a fresh uuid4 and cannot."
             )
         return _build_anchorset(anchors)

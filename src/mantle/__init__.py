@@ -17,7 +17,7 @@ down in README.md ("Backing a node up") rather than anything that runs here.
 # `threadpoolctl.threadpool_info()` (the effect, not the string).
 #
 # It sits at package scope, not in the module that calls LAPACK, because Python initialises parent
-# packages before submodules: `import mantle.search.beacon.engine` runs this line first, so the
+# packages before submodules: `import mantle.search.mantle.engine` runs this line first, so the
 # whole semantic arm (`search/anchors/*`, `search/beacon/*`, `search/mantle/engine`, `shard/cache`,
 # `mesh/anchor_routing` — 14 modules, AST-measured as importing numpy) is covered by this one line.
 # That matters because the semantic arm runs SVD on any machine that installs it.

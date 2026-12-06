@@ -2,12 +2,13 @@
 and claims invites; Mantle has no route that takes a token to read an invite's context or details."""
 from __future__ import annotations
 
+from mantle.main import app
+
+from ._routes import api_routes
+
 
 def _paths():
-    from fastapi.routing import APIRoute
-
-    from mantle.main import app
-    return {(m, r.path) for r in app.routes if isinstance(r, APIRoute) for m in r.methods}
+    return {(m, r.path) for r in api_routes(app) for m in r.methods}
 
 
 def test_mantle_has_no_route_that_reads_an_invite_by_its_token():
@@ -17,13 +18,8 @@ def test_mantle_has_no_route_that_reads_an_invite_by_its_token():
 
 def test_no_mantle_route_takes_a_raw_invite_token_as_a_query():
     """Every route's declared parameters: none is an invite token in the query string."""
-    from fastapi.routing import APIRoute
-
-    from mantle.main import app
     bad = []
-    for r in app.routes:
-        if not isinstance(r, APIRoute):
-            continue
+    for r in api_routes(app):
         for p in r.dependant.query_params:
             if p.name == "token" and r.path.startswith("/grants"):
                 bad.append(r.path)

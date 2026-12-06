@@ -1,7 +1,7 @@
 """A light cone too large to materialise must not be read as "this principal has nothing".
 
 THE DEFECT. `list_visible` resolves the caller's read cone and, on `EdgesTruncated`, sets
-`read_authorized = set()` so the scanning pager can answer instead. The very next branch is
+`read_authorized = set()` so the pager (`visible_page`) can answer instead. The very next branch is
 
     if auth.user_id and not read_authorized:      # -> provision_user(...)
 
@@ -43,7 +43,7 @@ def truncating_cone(monkeypatch):
         return None
 
     monkeypatch.setattr(lc, "LightConeResolver", _Truncating)
-    monkeypatch.setattr(lc, "authorized_page", lambda *a, **kw: [])
+    monkeypatch.setattr(lc, "visible_page", lambda *a, **kw: [])
     monkeypatch.setattr(sp, "provision_user", _provision)
     return calls
 
@@ -87,7 +87,7 @@ def empty_cone(monkeypatch):
         return None
 
     monkeypatch.setattr(lc, "LightConeResolver", _Empty)
-    monkeypatch.setattr(lc, "authorized_page", lambda *a, **kw: [])
+    monkeypatch.setattr(lc, "visible_page", lambda *a, **kw: [])
     monkeypatch.setattr(sp, "provision_user", _provision)
     return calls
 
@@ -131,7 +131,7 @@ async def test_a_typed_list_over_a_truncated_cone_reads_the_cone_at_its_candidat
         raise AssertionError("the typed path scanned the store")
 
     monkeypatch.setattr(lc, "LightConeResolver", _TruncatingWithTargets)
-    monkeypatch.setattr(lc, "authorized_page", _no_scan)
+    monkeypatch.setattr(lc, "visible_page", _no_scan)
     monkeypatch.setattr(ar, "_ids_of_content_type",
                         lambda db, t: {"t-1": "1", "t-2": "2", "t-3": "3"})
     r = await client.get("/artifacts/visible",
@@ -144,7 +144,7 @@ async def test_a_typed_list_over_a_truncated_cone_reads_the_cone_at_its_candidat
 @pytest.mark.asyncio
 async def test_a_typed_list_whose_walk_up_truncates_falls_back_to_the_scan(client, monkeypatch):
     """`visible_of` walks up from each candidate, and a node with more origin parents than one
-    edge read returns raises `EdgesTruncated` there. The listing then takes the scanning pager,
+    edge read returns raises `EdgesTruncated` there. The listing then takes the pager (`visible_page`),
     the path a truncated cone takes, rather than answer 500."""
     import mantle.routers.artifacts_router as ar
     import mantle.search.mantle.lightcone as lc
@@ -166,7 +166,7 @@ async def test_a_typed_list_whose_walk_up_truncates_falls_back_to_the_scan(clien
         return []
 
     monkeypatch.setattr(lc, "LightConeResolver", _TruncatingBothWays)
-    monkeypatch.setattr(lc, "authorized_page", _scan)
+    monkeypatch.setattr(lc, "visible_page", _scan)
     monkeypatch.setattr(ar, "_ids_of_content_type", lambda db, t: {"t-1": "1"})
     r = await client.get("/artifacts/visible", params={"content_type": "application/x-test"})
     assert r.status_code == 200, r.text
@@ -195,7 +195,7 @@ async def test_a_typed_list_for_another_action_whose_walk_up_truncates_resolves_
             raise EdgesTruncated("a node above a candidate has too many parents")
 
     monkeypatch.setattr(lc, "LightConeResolver", _WalkTruncates)
-    monkeypatch.setattr(lc, "authorized_page", lambda *a, **kw: [])
+    monkeypatch.setattr(lc, "visible_page", lambda *a, **kw: [])
     monkeypatch.setattr(ar, "_ids_of_content_type",
                         lambda db, t: {"t-1": "1", "t-3": "3"})
     r = await client.get("/artifacts/visible",

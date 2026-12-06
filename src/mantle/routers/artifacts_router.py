@@ -42,15 +42,15 @@
 # Real-time event subscription is handled by the unified /events WebSocket
 # (see routers/events_router.py), not a per-container SSE endpoint.
 
+import base64
 import hashlib
 import itertools
 import json
+import re
 import logging
-#: Imported at module scope: the helpers below read the environment at call time, and a
-#: function-local import would make every call pay for it while leaving a missing name to
-#: surface as a NameError inside whatever exception handler happened to surround the call.
-import os
 import time
+import uuid
+from datetime import datetime
 from typing import (Annotated, Any, Dict, Iterable, Iterator, List, Literal, Optional, Set, Tuple,
                     Union)
 
@@ -82,9 +82,10 @@ from mantle.services.dependencies import (
     AuthContext,
     allowed_actions,
     check_access,
-    check_inbound_nonce,
     job_reach_of,
+    offload_search,
     offload_sync,
+    prefetch_access,
 )
 from mantle.search.field_filters import filterable_field_names as _filterable_field_names
 from mantle.api.errors import ERROR_DESCRIPTIONS as _ERROR_DESCRIPTIONS
@@ -130,9 +131,9 @@ logger = logging.getLogger(__name__)
 #: because the job is to remove the unbounded case rather than to tune a page size: a generous
 #: ceiling refuses no plausible caller.
 #:
-#: It bounds what a single call can cost. `POST /artifacts/batch` costs two store operations per id
-#: (see `_fetch_authorized_docs`), so an unbounded `artifact_ids` buys an unbounded number of store
-#: reads inside one request — and the per-client rate limiter in `main.py` counts that request once
+#: It bounds what a single call can cost. `POST /artifacts/batch` authorizes and opens every id it
+#: is given (see `_fetch_authorized_docs`), so an unbounded `artifact_ids` buys unbounded work
+#: inside one request — and the per-client rate limiter in `main.py` counts that request once
 #: against its 600/min, so it bounds arrival rate and not per-call cost. `recall.size` and
 #: `candidate_budget` reach the search path through the same clamp.
 _MAX_PAGE = 10_000
@@ -144,7 +145,7 @@ _EMBER_CHECKED: Set[str] = set()
 #: already answers 413 above this: AES-GCM accepts at most 2**31 - 1 bytes per message and that
 #: route encrypts the body whole, so it is the size at which the write stops being POSSIBLE rather
 #: than merely large. `upload-initiate` declares the same bound instead of inventing a second one.
-_MAX_CONTENT_BYTES = 2 ** 31 - 1
+from mantle.shard.content import MAX_CONTENT_BYTES as _MAX_CONTENT_BYTES, max_content_bytes  # noqa: E402
 
 
 def _refuse_oversize_inline(content, where: str) -> None:
@@ -176,38 +177,6 @@ def _refuse_oversize_inline(content, where: str) -> None:
          "PUT /artifacts/{artifact_id}/content instead." % n))
 
 
-def max_content_bytes() -> int:
-    """The largest body this node accepts, in bytes.
-
-    Reads `MANTLE_MAX_CONTENT_BYTES` and defaults to the cipher bound, so a node with nothing
-    configured accepts whatever AES-GCM can encrypt in one envelope. The operator-settable value
-    is what puts a smaller ceiling between "fine" and two gigabytes buffered in RAM.
-
-    The configured value is clamped, not trusted. Above the cipher bound it cannot be honoured —
-    AES-GCM will not encrypt it — so it is clamped down, and a non-integer or non-positive value
-    falls back to the cipher bound with a warning rather than failing the node on a config typo.
-    A ceiling that refuses to start is a ceiling nobody sets.
-
-    Read at call time rather than at import, matching `lazy_index_default`.
-    """
-    raw = (os.getenv("MANTLE_MAX_CONTENT_BYTES", "") or "").strip()
-    if not raw:
-        return _MAX_CONTENT_BYTES
-    try:
-        want = int(raw)
-    except ValueError:
-        logger.warning(
-            "MANTLE_MAX_CONTENT_BYTES=%r is not an integer — using the cipher bound %d", raw,
-            _MAX_CONTENT_BYTES)
-        return _MAX_CONTENT_BYTES
-    if want <= 0:
-        logger.warning(
-            "MANTLE_MAX_CONTENT_BYTES=%d is not positive — using the cipher bound %d", want,
-            _MAX_CONTENT_BYTES)
-        return _MAX_CONTENT_BYTES
-    return min(want, _MAX_CONTENT_BYTES)
-
-
 class CreateArtifactRequest(BaseModel):
     """Create an artifact.
 
@@ -217,32 +186,21 @@ class CreateArtifactRequest(BaseModel):
     gets a direct owner grant — ownership is a grant on the artifact, not a function
     of where it lives.
     """
-    #: Unknown fields are accepted, and logged by name.
-    #:
-    #: pydantic v2 defaults to `extra="ignore"`, so a typo'd `contentType` is dropped and the write
-    #: answers `201`. `extra="forbid"` is the end state this is measuring towards, and it is not
-    #: taken here because the population is unknown: `crystal/dispatcher.py` posts a caller-supplied
-    #: body verbatim to this route (`self.mantle.post("/artifacts", body or {})`), so the field
-    #: population is whatever arbitrary content-type operations send, and forbidding would convert
-    #: an unknown number of `201`s into `422`s with no way to know whose. The log below is what
-    #: turns that unknown into a count.
-    #:
-    #: The two surfaces onto this handler disagree: all seven MCP tools declare
-    #: `"additionalProperties": False`, so the same typo is refused over MCP and dropped over REST.
-    @model_validator(mode="before")
-    @classmethod
-    def _warn_about_unknown_fields(cls, data):
-        if isinstance(data, dict):
-            unknown = sorted(set(data) - set(cls.model_fields))
-            if unknown:
-                #: WARNING, not debug: a field the caller believed it sent and this API dropped is
-                #: exactly the class of silence that goes unnoticed at debug level.
-                logger.warning(
-                    "create_artifact ignored %d unknown field(s): %s — accepted with 201 and "
-                    "dropped (audit C2)", len(unknown), ", ".join(unknown))
-        return data
+    #: An unknown field is refused: 422 naming it (pydantic's `extra_forbidden`, at
+    #: `["body", FIELD]`), as the MCP tools refuse it (`"additionalProperties": False`). A typo'd
+    #: `contentType` or a field this API has no place for (`tags`) is never accepted and dropped.
+    #: Crystal's dispatcher posts a caller's body here verbatim, so its callers send only these
+    #: fields (`beside`, the naming's own, is taken off before the post).
+    model_config = ConfigDict(extra="forbid")
 
     container_id: Optional[str] = None   # optional: also add a membership edge into this collection
+    tags: Optional[List[str]] = Field(None, description=(
+        "Group artifacts to file the new artifact in as well: one membership edge from each, made "
+        "with the artifact. A tag is a membership, so recall's `tag:<group id>` finds it. Every "
+        "group must exist and the caller must be able to add to it, or nothing is created and "
+        "the answer names the group (404, 403). The edge lists the artifact in the group and "
+        "shares it with no one. Find or make a tag group as any artifact: list its type with "
+        "`GET /artifacts/visible?content_type=...`, create one with `POST /artifacts`."))
     before_id: Optional[str] = Field(
         None,
         description=(
@@ -264,6 +222,17 @@ class CreateArtifactRequest(BaseModel):
             "(`services/artifact_identity`), so storing the same thing again UPDATES the artifact rather"
             "than creating a second one, and the caller keeps no id map to lose.\n\n"
             "Omit it and nothing changes — a fresh `uuid4`, exactly as before."
+        ),
+    )
+    create_key: Optional[uuid.UUID] = Field(
+        None,
+        description=(
+            "A UUID the client picks for this one create, so sending it again is safe. The id is "
+            "derived from the caller and the key (`services/artifact_identity`). A create whose "
+            "key already made an artifact answers `200` with that artifact, unchanged, and makes "
+            "nothing. The first create is titled as a keyless one is. A create of the same key "
+            "still in progress answers `409`, as does a key whose artifact the caller may not "
+            "read. Not a UUID: `422`. Not with `identity` or `source_artifact_id`: `422`."
         ),
     )
     name: Optional[str] = None
@@ -294,7 +263,7 @@ class CreateArtifactRequest(BaseModel):
         #:
         #: Runtime acceptance is deliberately looser than the published enum: `resolve_lazy` falls
         #: an unrecognised value through to the deployment default rather than refusing it.
-        #: Tightening that is one `field_validator` and is John's call to make.
+        #: Tightening that is one `field_validator` and is a product decision.
         #:
         #: The hint is read at exactly one call site. A top-level artifact is the navigable frame
         #: and is always eager; an `identity` member is always eager too, because
@@ -325,12 +294,46 @@ class CreateArtifactRequest(BaseModel):
     )
     space_id: Optional[str] = None
 
+    @model_validator(mode="after")
+    def _create_key_stands_alone(self) -> "CreateArtifactRequest":
+        """A ``create_key`` names a new artifact, so it is refused (422) beside an ``identity``,
+        which names one by what it is of, and beside a ``source_artifact_id``, which makes none."""
+        if self.create_key is not None:
+            if self.identity is not None:
+                raise ValueError("create_key and identity are mutually exclusive: send one")
+            if self.source_artifact_id:
+                raise ValueError("create_key names a new artifact; a link (source_artifact_id) "
+                                 "makes none")
+        return self
+
 
 #: Every settable PATCH field repeats this, because a caller reads one field's description and not
 #: the class docstring. `null` is not a clear: `update_workspace` leaves `None` fields alone, so an
 #: absent field and an explicit null are the same request, and a field can be set but never unset.
 _PATCH_LEAVE = (" Omitted — or `null`, which is the same request — leaves it unchanged; there is "
                 "no way to CLEAR a field.")
+
+
+class MoveCheckRequest(CountsUnknownFields):
+    """A move to ask about: the state to move to, and the context and content the write would send."""
+    to: str = Field(..., min_length=1, description="The state the write would set the type's "
+                    "workflow field to.")
+    context: Optional[Union[Dict[str, Any], str]] = Field(
+        None, description="The context the write would send, as `PATCH` takes it (your keys "
+                          "replace your stored keys). Omitted: the stored context. `to` is set over "
+                          "its workflow field either way.")
+    content: Optional[str] = Field(None, description="The content the write would send. Omitted: "
+                                   "the stored content.")
+
+
+class MoveCheckResponse(BaseModel):
+    allowed: bool
+    field: Optional[str] = Field(None, description="The workflow's state field; null when the type "
+                                 "has no workflow, so nothing guards the write.")
+    current: Optional[Any] = Field(None, description="The state as stored.")
+    to: str
+    reason: Optional[str] = Field(None, description="The refusal the write would answer.")
+    status: Optional[int] = Field(None, description="The status the write would answer it with.")
 
 
 class UpdateArtifactRequest(CountsUnknownFields):
@@ -573,10 +576,16 @@ class ArtifactRecallRequest(BaseModel):
         description="How many hits to return." + _IGNORED_IN_CANDIDATES
                     + " `candidate_budget` sets the size there.",
     )
-    sort: Optional[Literal["relevance", "recency"]] = Field(
+    sort: Optional[Literal["relevance", "recency", "fused"]] = Field(
         None,
         description=(
             "Which ordering you want back.\n\n"
+            "`fused` asks for reciprocal rank fusion of the query's coverage order and its cosine "
+            "order, and needs both `query_text` terms and a `vector`. The cosine half ranks "
+            "everything you can read within the filters and scope, so a hit near the vector that "
+            "carries none of the terms can come back; that is the difference from `relevance`. "
+            "Each hit's `score` is the fused value, with `rank_lexical` and `rank_vector` beside "
+            "it.\n\n"
             "`recency` asks for most-recently-updated first and gets it, vector or no vector — and gets"
             "it without decrypting a cell, since the ordering is decided before the ranker runs."
             "`relevance` (the default when unset) asks for the best ordering this recall can produce: a"
@@ -606,6 +615,15 @@ class ArtifactRecallRequest(BaseModel):
             "`rrf_score` / `source` were a BM25 score, a rank-fusion constant's output and a which-arm-"
             "found-it flag; none of those quantities exists any more, so the keys are gone rather than"
             "null. `model_id` is `null`: nothing here retrieves by embedding."
+        ),
+    )
+    with_links: bool = Field(
+        False,
+        description=(
+            "Give each hit `links`: the typed links its artifact holds, each `{relationship, id}`, as"
+            " `GET /artifacts/{id}/children?with_links=true` gives them. An end you may not read is"
+            " left out. With `artifacts`, each artifact read whole carries the same `links`."
+            + _IGNORED_IN_CANDIDATES
         ),
     )
     artifacts: bool = Field(
@@ -639,9 +657,17 @@ class ArtifactRecallRequest(BaseModel):
         return data
 
 
+#: A recall hit's title when the artifact has none the caller can open.
+UNTITLED = "Untitled"
+
+
 class RecallHitResponse(BaseModel):
     """One recalled artifact, with content fields for downstream consumers."""
     id: str
+    links: Optional[List[Dict[str, str]]] = Field(
+        None,
+        description="The typed links this artifact holds, each `{relationship, id}`, when the "
+                    "request set `with_links`. An end the caller may not read is left out.")
     score: Optional[float] = Field(
         None,
         description=(
@@ -664,13 +690,27 @@ class RecallHitResponse(BaseModel):
     root_id: str
     version_id: str
     collection_id: Optional[str] = None
-    title: Optional[str] = None
+    title: str = Field(UNTITLED, description=(
+        "The artifact's title, else its name. `Untitled` when it has neither that the caller can "
+        "open (a title sealed under keys the caller does not hold), so a hit is never untitled."))
     description: Optional[str] = None
     content: Optional[str] = None
     tags: Optional[List[str]] = None
     highlights: Optional[Dict[str, List[str]]] = None
     created_by: Optional[str] = Field(None, description="Who created the artifact.")
     modified_time: Optional[str] = Field(None, description="When the artifact last changed.")
+    rank_lexical: Optional[int] = Field(
+        None, description="On `ordering: \"fused\"`: this hit's place in the coverage order"
+                          " (1 is first), or null when the query's terms did not match it.")
+    rank_vector: Optional[int] = Field(
+        None, description="On `ordering: \"fused\"`: this hit's place in the cosine order"
+                          " (1 is first), or null when the vector arm did not rank it.")
+    source_uri: Optional[str] = Field(
+        None, description="Where the content lives, for an artifact that holds it by reference.")
+    source_sha256: Optional[str] = Field(
+        None, description="The SHA-256 of the referenced content, as the writer stated it.")
+    content_locator: Optional[str] = Field(
+        None, description="Where in `source_uri` the content is, when the writer named a part.")
     matched: Optional[List[str]] = Field(
         None,
         description="The query stems the narrowing found this artifact under, on every"
@@ -728,9 +768,11 @@ class ArtifactRecallResponse(BaseModel):
         ),
     )
     corrections: List[str] = Field(default_factory=list)
-    ordering: Literal["semantic", "reach", "coverage", "recency"] = Field(
+    ordering: Literal["semantic", "reach", "coverage", "recency", "fused"] = Field(
         description=(
-            "What ordered these hits — what happened, not what was asked for. `semantic`: a "
+            "What ordered these hits — what happened, not what was asked for. `fused`: the caller "
+            "asked for `sort: \"fused\"`, and each hit's `score` is its reciprocal rank fusion "
+            "value over the coverage and cosine orders. `semantic`: a "
             "query vector reached the ranker, it ranked the narrowed set by cosine, and each "
             "hit's `score` is that cosine. `reach`: no cosine could, but this node has an "
             "ontology bound, so the hits were re-ordered by how far each one reaches toward "
@@ -839,7 +881,7 @@ def _normalize_artifact_doc(doc: Dict[str, Any], *, strict: bool = True,
 
     Sets defaults for missing fields and strips the lattice internal keys. `strict` is the
     decrypt's: a list page passes False, so a body it could not read stays dropped rather than
-    being tried again strictly and failing the page (BUG-059, 2026-11-10: on staging, which holds
+    being tried again strictly and failing the page (on staging, which holds
     none of production's bodies, every typed `/artifacts/visible` answered 500). `decrypt=False`
     is for a caller that has already decided the body (`_hydrate_batch`): a dropped body has its
     address and no content, which a second decrypt would fetch and be refused again.
@@ -883,13 +925,58 @@ def _context_as_stored(context: Optional[Union[Dict[str, Any], str]]) -> Optiona
     `ci_runner`, and the Claude Code memory hooks. The object is preferred; the string is
     deprecated and retires when those callers move.
 
-    Both forms normalise to the same stored shape, so the two cannot disagree.
+    Both forms normalise to the same stored shape, so the two cannot disagree. A context that names
+    where its content lives (`source_uri`, `source_sha256`, `content_locator`) is checked here, for
+    create and update alike (`_check_content_reference`).
     """
     if context is None:
         return None
     if isinstance(context, dict):
+        _check_content_reference(context)
         return json.dumps(context)
+    try:
+        parsed = json.loads(context)
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict):
+        _check_content_reference(parsed)
     return context
+
+
+#: Schemes a `source_uri` may not use: each is content or script in its own right, not a place.
+_REFUSED_SOURCE_SCHEMES = frozenset({"javascript", "data", "vbscript"})
+_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _check_content_reference(ctx: Dict[str, Any]) -> None:
+    """An artifact may hold its content by reference, as its writer states it in `context`:
+    `source_uri` names where the content lives (its system of record), `source_sha256` the hex
+    SHA-256 of the bytes there, and `content_locator` (optional) a URI to fetch them by, such as a
+    store that signs URLs. With no stored body, `GET /content` answers with this reference
+    (`CONTENT_REFERENCE_TYPE`) rather than failing. `source_sha256` is the writer's claim about the
+    source, kept apart from `content_sha256`, which only the server writes about bytes it stores.
+    Each URI must be absolute (a scheme, then a place) and not one of `_REFUSED_SOURCE_SCHEMES`;
+    `source_sha256` must be 64 lowercase hex digits. A wrong one is a 422, so a reference nobody can
+    follow is never stored."""
+    from urllib.parse import urlsplit
+    for key in ("source_uri", "content_locator"):
+        uri = ctx.get(key)
+        if uri is None:
+            continue
+        parts = urlsplit(uri) if isinstance(uri, str) else None
+        if (parts is None or not re.fullmatch(r"[a-z][a-z0-9+.-]*", parts.scheme or "")
+                or parts.scheme in _REFUSED_SOURCE_SCHEMES or not (parts.netloc or parts.path)):
+            raise HTTPException(status_code=422, detail=(
+                "context.%s must be an absolute URI naming where the content lives, such as "
+                "https://host/path; %r is not one" % (key, uri)))
+    sha = ctx.get("source_sha256")
+    if sha is not None and not (isinstance(sha, str) and _SHA256_HEX.match(sha)):
+        raise HTTPException(status_code=422, detail=(
+            "context.source_sha256 must be the source's SHA-256 as 64 lowercase hex digits"))
+
+
+#: The media type of `GET /content`'s answer for an artifact that holds its content by reference.
+CONTENT_REFERENCE_TYPE = "application/vnd.agience.content-reference+json"
 
 
 #: Published to callers on the two parameter descriptions whose routes filter before paging:
@@ -906,7 +993,8 @@ _FILTER_BEFORE_PAGE = (
     "from the number of items, since `total` is `null` where the count is genuinely unknown."
 )
 
-def _page(items: list, *, total: Optional[int], has_more: bool) -> Dict[str, Any]:
+def _page(items: list, *, total: Optional[int], has_more: bool,
+          next_cursor: Optional[str] = None) -> Dict[str, Any]:
     """The one list-response shape: `{items, total, has_more}`, on every list route.
 
     `total` is `None` where the count is genuinely unknown rather than zero. On `/visible` with a
@@ -918,9 +1006,11 @@ def _page(items: list, *, total: Optional[int], has_more: bool) -> Dict[str, Any
     known the caller's `has_more` is `offset + limit < total`; where `total` is `None` — `/visible`
     on a truncated cone — page length is the only signal left and is used instead.
 
+    `next_cursor` is set only on a page read by cursor (`/visible?cursor=`), and null elsewhere.
+
     The items reach it already named by `_named`.
     """
-    return {"items": items, "total": total, "has_more": has_more}
+    return {"items": items, "total": total, "has_more": has_more, "next_cursor": next_cursor}
 
 
 def _named(items: list) -> list:
@@ -928,7 +1018,7 @@ def _named(items: list) -> list:
 
     A page is up to 1000 rows, so this is per-row work that callers run in a worker thread: on the
     event loop it would hold every other request behind it, and the bulk lane's give-way reaches
-    only worker threads (B-987).
+    only worker threads.
     """
     from mantle.services import thread_lanes
     for item in items:
@@ -953,74 +1043,24 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _without_body(doc: dict) -> None:
-    """The doc with its sealed fields opened for this reader and no body read: an addressed body
-    stays at its address, and an inline encrypted one is dropped with its flag kept, so a write-back
-    cannot encrypt it twice."""
-    from mantle.db.doc_boundary import unseal_artifact_fields
-    unseal_artifact_fields(doc)
-    if doc.get("content_encrypted"):
-        doc["content"] = None
-    elif doc.get("content_ref"):
-        doc["content"] = ""
-
-
 def _hydrate_batch(db: Database, artifact_ids: List[str], *, bodies: bool = True) -> Dict[str, dict]:
     """Load a page of artifacts by id — ``{id: normalized doc}``.
 
-    Two reads for the whole page: the keyed read for every distinct id
-    (``backend.get_raw_artifacts``, one chunked ``WHERE id IN (...)``), then the lineage read
-    for the ids it missed (``backend.find_newest_by_roots``). A duplicated id is read once.
-
-    The bodies are opened inside one ``oracle.one_read()`` scope, so the caller's grants are
-    read once for the page rather than twice per artifact (the sealed fields and the body
-    each ask the oracle for a key). Every key is still checked against those grants.
+    Read through the one batch reader (`db.batch_read.read_many`): two store reads for the whole
+    page, the keyed read for every distinct id and the lineage read for the ids it missed, and every
+    body opened inside one ``one_read()`` scope, so the caller's grants are read once for the page.
+    A body this caller cannot open is dropped from its row, and the page still answers.
 
     ``list_visible`` pages the authorized set before calling here, so the page size
     (at most 1000) bounds the work, not the caller's whole reach.
 
     Ids absent from the result did not resolve (or are archived); callers skip them.
-    `bodies=False` reads no body: each doc comes back as `_without_body` leaves it.
+    `bodies=False` reads no body: each doc comes back as `batch_read.without_body` leaves it.
     """
-    out: Dict[str, dict] = {}
-    if not artifact_ids:
-        return out
-
-    from mantle.db.backend import get_raw_artifacts, find_newest_by_roots
-    from mantle.db.backend import _decrypt_artifact_content as _decrypt_doc
-    from mantle.search.mantle.oracle import one_read
-    # A page of many: a body this caller cannot open is dropped from its row, as the boundary
-    # does for every list, and the page answers (BUG-051, 2026-11-10: one artifact a persona's
-    # delegation could not decrypt failed `/artifacts/visible` whole, 500, for every reader).
-
-    ids = list(dict.fromkeys(artifact_ids))
-    try:
-        found = get_raw_artifacts(db, ids) or {}
-    except Exception:
-        logger.warning("_hydrate_batch: keyed read failed for %d ids", len(ids), exc_info=True)
-        found = {}
-    docs: Dict[str, dict] = {}
-    misses: List[str] = []
-    for aid in ids:
-        doc = found.get(aid)
-        if doc and doc.get("state") != "archived":
-            docs[aid] = doc
-        else:
-            misses.append(aid)
-    if misses:
-        try:
-            docs.update(find_newest_by_roots(db, misses) or {})
-        except Exception:
-            logger.warning("_hydrate_batch: lineage read failed for %d ids", len(misses),
-                           exc_info=True)
-
-    with one_read():
-        for aid in ids:
-            doc = docs.get(aid)
-            if doc:
-                _decrypt_doc(doc, strict=False) if bodies else _without_body(doc)
-                out[aid] = _normalize_artifact_doc(doc, strict=False, decrypt=False)
-    return out
+    from mantle.db.batch_read import read_many
+    docs = read_many(db, artifact_ids, bodies=bodies)
+    return {aid: _normalize_artifact_doc(doc, strict=False, decrypt=False)
+            for aid, doc in docs.items()}
 
 
 # =============================================================================
@@ -1097,10 +1137,12 @@ class WarmResponse(BaseModel):
                     "to do' from 'could not tell'.")
 
 
-def _delete_counts(counts: Any) -> "tuple[int, int, int]":
-    """`(detached, destroyed, refused)` from whatever the delete service handed back.
+def _delete_counts(counts: Any) -> "tuple[int, Dict[str, int], int, Dict[str, int]]":
+    """`(detached, destroyed, refused, kept)` from whatever the delete service handed back.
 
-    Three named integers, never the service's dict. One delete call path returns an artifact rather
+    `detached` and `refused` are integers; `destroyed` is `{members, blobs, versions, embeddings,
+    edges, index_entries}` and `kept` is `{shared_blobs}`, every value an integer, every key always
+    present. Never the service's dict. One delete call path returns an artifact rather
     than counts, so spreading the return into the response body would put the whole artifact
     document in a delete response: the shape becomes whatever the callee returns that day, and
     nothing declares it.
@@ -1109,13 +1151,26 @@ def _delete_counts(counts: Any) -> "tuple[int, int, int]":
     is what `test_response_envelopes_match_the_handlers` needs — it reads `return {...}` literals
     out of each handler and cannot check an envelope built somewhere else.
     """
+    from mantle.services.artifact_erasure import DESTROYED_KEYS
+
     c = counts if isinstance(counts, dict) else {}
 
-    def _n(key: str) -> int:
-        v = c.get(key, 0)
-        return v if isinstance(v, int) else 0
+    def _n(src: Any, key: str) -> int:
+        v = src.get(key, 0) if isinstance(src, dict) else 0
+        return v if isinstance(v, int) and not isinstance(v, bool) else 0
 
-    return _n("detached"), _n("destroyed"), _n("refused")
+    erased = c.get("erased") if isinstance(c.get("erased"), dict) else {}
+    gone = erased.get("destroyed") if isinstance(erased.get("destroyed"), dict) else {}
+    destroyed = {k: _n(gone, k) for k in DESTROYED_KEYS}
+    # The members a cascade destroyed: the service's own count, which is what `destroyed` meant
+    # before the erase reported anything else.
+    destroyed["members"] = _n(c, "destroyed")
+    kept = {"shared_blobs": _n(erased.get("kept"), "shared_blobs")}
+    return _n(c, "detached"), destroyed, _n(c, "refused"), kept
+
+
+#: What every delete leaves, by design (`services/artifact_erasure.REMAINS`).
+_DELETE_REMAINS = ("tombstone", "history", "change_feed")
 
 
 class CredentialUseResponse(BaseModel):
@@ -1133,6 +1188,30 @@ class CredentialUseResponse(BaseModel):
         "without it."))
 
 
+class DeleteDestroyedCounts(BaseModel):
+    """What a delete erased. Every count is exact for this node's store and content tiers."""
+    members: int = Field(0, description=(
+        "Members of a collection that a `cascade=true` delete erased (each one as below). `0` on "
+        "an ordinary delete."))
+    blobs: int = Field(0, description=(
+        "Content blobs removed from this node's content store: the body of the current version "
+        "and of every earlier one, unless another artifact still references it (`kept`)."))
+    versions: int = Field(0, description=(
+        "Rows removed: the current version and every earlier version an update kept."))
+    embeddings: int = Field(0, description=(
+        "Vector-index cells the artifact's embeddings were removed from."))
+    edges: int = Field(0, description="Links and memberships removed with the artifact.")
+    index_entries: int = Field(0, description=(
+        "Search posting lists the artifact's entries were removed from."))
+
+
+class DeleteKeptCounts(BaseModel):
+    """What a delete left in place because something else still needs it."""
+    shared_blobs: int = Field(0, description=(
+        "Content blobs left in place because another artifact or version still references the "
+        "same content. The deleted artifact no longer references them."))
+
+
 class DeleteArtifactResponse(BaseModel):
     """What the delete did, not merely that it happened.
 
@@ -1141,9 +1220,27 @@ class DeleteArtifactResponse(BaseModel):
     detached is recoverable, destroyed is not.
     """
     id: str
-    deleted: bool
-    detached: int = 0
-    destroyed: int = 0
+    deleted: bool = Field(description="`true`: the artifact is gone from every container and listing.")
+    detached: int = Field(0, description=(
+        "Members of a collection this delete took out of it and left in place: every member "
+        "with `cascade=false`, and with `cascade=true` each one also reachable through another "
+        "collection. Recoverable: each still exists. `0` on an ordinary delete."))
+    destroyed: DeleteDestroyedCounts = Field(
+        default_factory=DeleteDestroyedCounts,
+        description=(
+            "What was erased: the artifact's versions, the content blobs they held, its "
+            "embeddings, its edges and its search-index entries, and with `cascade=true` the "
+            "members erased with it (`members`). Not recoverable."))
+    kept: DeleteKeptCounts = Field(
+        default_factory=DeleteKeptCounts,
+        description="Content left in place because another artifact still references it.")
+    remains: List[str] = Field(
+        default_factory=list,
+        description=(
+            "What a delete deliberately keeps, none of which holds content: `tombstone` (the "
+            "record that the row was deleted, so replicas delete it too), `history` (the access "
+            "log: who read which id, when) and `change_feed` (the delete event: an id and a "
+            "verb)."))
     refused: int = Field(
         0,
         description=(
@@ -1154,6 +1251,43 @@ class DeleteArtifactResponse(BaseModel):
             "grant covers. Always present; `0` on an ordinary delete."
         ),
     )
+
+
+class PruneVersionsRequest(BaseModel):
+    """How many earlier versions to keep."""
+    model_config = ConfigDict(extra="forbid")
+    keep: int = Field(ge=0, description=(
+        "The number of earlier versions to keep, newest first. `0` erases every earlier version. "
+        "The current version is always kept."))
+
+
+class RetentionRequest(BaseModel):
+    """When the artifact expires."""
+    model_config = ConfigDict(extra="forbid")
+    expires_at: Optional[datetime] = Field(description=(
+        "The time (ISO-8601) the expiry run erases the artifact, as a delete erases it. `null` "
+        "clears it. An artifact whose type declares `retention_days` also expires that many days "
+        "after it was created; the earlier time holds."))
+
+
+class RetentionResponse(BaseModel):
+    """The artifact's expiry as set."""
+    id: str
+    expires_at: Optional[str] = Field(None, description="The expiry set, in UTC; `null` when cleared.")
+
+
+class PruneVersionsResponse(BaseModel):
+    """What a prune erased. The artifact and its current version stay."""
+    id: str
+    kept_versions: int = Field(description="Earlier versions left after the prune.")
+    destroyed: DeleteDestroyedCounts = Field(
+        default_factory=DeleteDestroyedCounts,
+        description=(
+            "What was erased: each pruned version's row, the edges on it and each content blob no "
+            "version still references. Not recoverable. `members` is always `0`."))
+    kept: DeleteKeptCounts = Field(
+        default_factory=DeleteKeptCounts,
+        description="Content left in place because a kept version or another artifact references it.")
 
 
 class RemoveItemResponse(BaseModel):
@@ -1179,6 +1313,9 @@ class PageResponse(BaseModel):
     items: List[Any]
     total: Optional[int] = None
     has_more: bool
+    next_cursor: Optional[str] = Field(
+        None, description="On a route paged by cursor: where the next page starts, passed back as "
+                          "`cursor`. Null on the last page, and on a route paged by offset.")
 
 
 class ArtifactResponse(BaseModel):
@@ -1250,15 +1387,15 @@ def _without_seal(d: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _attach_allowed_actions(store_db: Database, auth: AuthContext, docs: List[dict]) -> None:
-    """Give each document the actions the caller may take on it, one grant and read memo per call."""
-    memo: Dict[str, list] = {}
+    """Give each document the actions the caller may take on it, one read memo per call, filled
+    for the whole list first (`prefetch_access`)."""
     reads: Dict[str, dict] = {}
+    prefetch_access(auth, [d.get("id") for d in docs], store_db, read_memo=reads)
     for doc in docs:
         aid = doc.get("id")
         if not aid:
             continue
-        doc["allowed_actions"] = allowed_actions(auth, aid, store_db, grant_memo=memo,
-                                                 read_memo=reads)
+        doc["allowed_actions"] = allowed_actions(auth, aid, store_db, read_memo=reads)
 
 
 def _artifact_body(doc: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1482,6 +1619,113 @@ def _ids_of_content_type(store_db, content_type: str) -> Dict[str, str]:
     return ids
 
 
+def _field_of_content_type(store_db, content_type: str, field: str) -> Dict[str, Any]:
+    """Every live artifact id of this content type mapped to its value of `field` (its own, else its
+    context's), for `sort`. The lattice store answers in one pass over the type's rows; a store
+    without `typed_field` streams its docs."""
+    read = getattr(store_db.artifacts, "typed_field", None)
+    if read is not None:
+        return read(content_type, field)
+    out: Dict[str, Any] = {}
+    for doc in store_db.artifacts.list_artifacts(content_type=content_type):
+        if doc.get("state") == "archived" or not doc.get("id"):
+            continue
+        value = doc.get(field)
+        if value is None:
+            ctx = doc.get("context")
+            if isinstance(ctx, str):
+                try:
+                    ctx = json.loads(ctx)
+                except ValueError:
+                    ctx = None
+            value = ctx.get(field) if isinstance(ctx, dict) else None
+        out[doc["id"]] = value
+    return out
+
+
+def _by_field(ids, values: Dict[str, Any], created: Dict[str, str], descending: bool = False) -> List[str]:
+    """ids by their value in values (numbers before text, each in its own order; highest first when
+    descending), then oldest first by created, then by id. An id with no value comes last."""
+    def rank(v: Any):
+        return (0, float(v), "") if isinstance(v, (int, float)) and not isinstance(v, bool) else (1, 0.0, str(v))
+    out = sorted(ids, key=lambda a: (created.get(a, ""), a))
+    have = [a for a in out if values.get(a) is not None]
+    have.sort(key=lambda a: rank(values[a]), reverse=descending)
+    return have + [a for a in out if values.get(a) is None]
+
+
+def _cursor_text(paged_by: str, key: List[Any]) -> str:
+    """A cursor: the order it pages by and the last item's key there (`vertex.typed_page`)."""
+    raw = json.dumps({"by": paged_by, "key": key}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _cursor_key(cursor: str, paged_by: str) -> List[Any]:
+    """The key a cursor resumes after, refused (400) when it is not one this route wrote for the
+    same order."""
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        got = json.loads(raw.decode("utf-8"))
+        by, key = got["by"], got["key"]
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="cursor is not one this route answered")
+    if by != paged_by or not isinstance(key, list):
+        raise HTTPException(status_code=400,
+                            detail="cursor pages by %s, not %s" % (by, paged_by))
+    return key
+
+
+async def _typed_page_by_cursor(store_db, types: List[str], paged_by: str,
+                                after: Optional[List[Any]], limit: int, authorized: Set[str],
+                                resolver, auth: AuthContext, action: str):
+    """The page of a typed listing after the key `after`, and the cursor of the page after it (None
+    on the last page).
+
+    Rows are read from the type's index onward (`vertex.typed_page`) and only they are authorized:
+    against `authorized` when the caller's cone is in hand, else (`resolver` given) through
+    `visible_of` at those rows. The page is filled to `limit + 1` readable rows, as
+    `_fill_readable_page` fills one, so a short page is only ever a last one and the rows the caller
+    may not read are neither shown nor counted."""
+    typed_page = getattr(store_db.artifacts, "typed_page", None)
+    if typed_page is None:
+        raise HTTPException(status_code=400, detail="this store pages a listing by offset only")
+    if paged_by.startswith("sort:"):
+        sort = paged_by[len("sort:"):]
+        how = dict(order="field", field=sort.lstrip("-"), descending=sort.startswith("-"))
+    else:
+        how = dict(order=paged_by)
+    from mantle.db.edge import EdgesTruncated
+    visible_of = getattr(resolver, "visible_of", None) if resolver is not None else None
+    held = None if visible_of is not None else authorized
+
+    async def readable(ids: List[str]) -> Set[str]:
+        nonlocal held
+        if held is None:
+            try:
+                return (await offload_sync(visible_of, auth.user_id, set(ids), action)
+                        | (authorized & set(ids)))
+            except EdgesTruncated:
+                logger.info("visible_of truncated for %s; paging by the cone instead", auth.user_id)
+                held = authorized | await offload_sync(resolver.resolve, auth.user_id, action)
+        return held & set(ids)
+
+    rows: List[Tuple[str, List[Any]]] = []
+    key = after
+    while len(rows) <= limit:
+        want = limit + 1 - len(rows)
+        chunk = await offload_sync(typed_page, types, after=key, limit=want, **how)
+        if not chunk:
+            break
+        key = chunk[-1][1]
+        ok = await readable([aid for aid, _ in chunk])
+        rows.extend(r for r in chunk if r[0] in ok)
+        if len(chunk) < want:
+            break
+    page = rows[:limit]
+    more = len(rows) > limit
+    return [aid for aid, _ in page], (_cursor_text(paged_by, page[-1][1]) if more else None)
+
+
 @router.get(
     "/trash",
     summary="List the caller's Trash",
@@ -1549,8 +1793,22 @@ async def list_visible(
                     "`content_type`: the typed index carries the time, so nothing is hydrated "
                     "to sort.",
     ),
+    sort: Optional[str] = Query(
+        None,
+        description="A field to page by, lowest first, then oldest first, then by id: the "
+                    "artifact's own field, else its context's. `-field` pages it highest first. An "
+                    "artifact without the field comes last. Needs `content_type`, and wins over "
+                    "`order`.",
+    ),
     limit: int = Query(100, ge=1, le=1000, description="Page size."),
     offset: int = Query(0, ge=0, description="How many authorized artifacts to skip."),
+    cursor: Optional[str] = Query(
+        None,
+        description="Page by cursor: empty for the first page, then the `next_cursor` the page "
+                    "before answered. Needs `content_type`, and wins over `offset`. The page is read "
+                    "from the type's index onward and only it is authorized, so a deep page costs "
+                    "what the first does; `total` is null.",
+    ),
     bodies: bool = Query(
         True,
         description="`false` lists each artifact without its stored body: no body is read or "
@@ -1562,11 +1820,22 @@ async def list_visible(
 ):
     if not auth.user_id and not auth.bearer_grant:
         raise HTTPException(status_code=401, detail="Missing authorization")
+    cursor = cursor if isinstance(cursor, str) else None  # a direct call passes the Query default
     named = [content_type] if isinstance(content_type, str) else list(content_type or ())
     types = list(dict.fromkeys(t for t in named if t))
     content_type = types[0] if len(types) == 1 else None
     if order == "created" and not types:
         raise HTTPException(status_code=400, detail="order=created needs content_type")
+    sort = sort if isinstance(sort, str) and sort else None  # a direct call passes the Query default
+    by_field = (sort or "").lstrip("-")
+    if sort and not types:
+        raise HTTPException(status_code=400, detail="sort needs content_type")
+    if sort and not by_field.replace("_", "").isalnum():
+        raise HTTPException(status_code=400, detail=f"sort names no plain field: {sort}")
+    paged_by = ("sort:" + sort) if sort else order
+    if cursor is not None and not types:
+        raise HTTPException(status_code=400, detail="cursor needs content_type")
+    after = _cursor_key(cursor, paged_by) if cursor else None
 
     from mantle.entities.grant import mask_of
 
@@ -1574,7 +1843,7 @@ async def list_visible(
         raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
 
     from mantle.db.edge import EdgesTruncated
-    from mantle.search.mantle.lightcone import LightConeResolver, authorized_page
+    from mantle.search.mantle.lightcone import LightConeResolver, visible_page
 
     resolver = LightConeResolver(store_db)
 
@@ -1591,8 +1860,8 @@ async def list_visible(
     # `stage.0.lexicon` (1.85M members), it raises `EdgesTruncated` after 34-51s, and the raise
     # costs that principal this endpoint for every other collection it holds too.
     #
-    # `authorized_page` answers the same question by walking UP per candidate instead — the same
-    # check, never the whole set. It is the fallback rather than the default because it scans, so
+    # `visible_page` answers the same question a batch of ids at a time through `visible_of` —
+    # the same rule, never the whole set. It is the fallback rather than the default because it scans, so
     # it is fast exactly when `resolve` is slow (a dense cone) and slow when `resolve` is fast.
     truncated_cone = False
     _t0 = time.perf_counter()
@@ -1686,7 +1955,7 @@ async def list_visible(
     # The `content_type` filter is applied here, before paging, and the order is load-bearing.
     # Filtering within the hydrated page instead returns whichever artifacts of that type happen to
     # fall inside the first `limit` ids of a set sorted by id, which at scale is almost none of
-    # them. Measured on node 71/home over 10,393 artifacts: `sensor+json` returned 0 of 4 matches
+    # them. Measured on a home node over 10,393 artifacts: `sensor+json` returned 0 of 4 matches
     # at `limit=3` and 1 of 4 at `limit=1000`, and `host.71` sits at offset ~10,300 because `h`
     # orders after every hex-leading UUID, so no reasonable page size reached it.
     #
@@ -1695,7 +1964,8 @@ async def list_visible(
     # type rather than to how much the caller can see, and intersecting two id sets costs nothing.
     _t1 = time.perf_counter()
     typed: Dict[str, str] = {}
-    if types:
+    next_cursor: Optional[str] = None
+    if types and cursor is None:
         for t in types:
             typed.update(await offload_sync(_ids_of_content_type, store_db, t))
         if by_target:
@@ -1713,16 +1983,21 @@ async def list_visible(
         authorized = authorized & typed.keys()
         if truncated_cone and not by_target:
             # The cone was truncated, so `authorized` is empty and so is the intersection above.
-            # Fall back to the scanning pager: correct but slow.
+            # Fall back to the pager (`visible_page`): the same rule, a batch at a time.
             authorized = set()
-    if by_target:
+    if by_target and cursor is None:
         truncated_cone = False
 
-    if truncated_cone and not types:
+    if cursor is not None:
+        page, next_cursor = await _typed_page_by_cursor(
+            store_db, types, paged_by, after, limit, authorized,
+            resolver if by_target or truncated_cone else None, auth, action)
+        total = None
+    elif truncated_cone and not types:
         # The set was never built, so there is nothing to sort: the page comes back already in id
         # order, which is the order `sorted(authorized)` produced.
         page = await offload_sync(
-            authorized_page, store_db, resolver, auth.user_id,
+            visible_page, store_db, resolver, auth.user_id,
             action=action, offset=offset, limit=limit,
         )
         #: Unknown, and reported as unknown. Counting it means building the set the truncation
@@ -1730,10 +2005,16 @@ async def list_visible(
         total: Optional[int] = None
     elif truncated_cone:
         page = await offload_sync(
-            authorized_page, store_db, resolver, auth.user_id,
+            visible_page, store_db, resolver, auth.user_id,
             action=action, offset=offset, limit=limit,
         )
         total = None
+    elif sort:
+        values: Dict[str, Any] = {}
+        for t in types:
+            values.update(await offload_sync(_field_of_content_type, store_db, t, by_field))
+        page = _by_field(authorized, values, typed, descending=sort.startswith("-"))[offset:offset + limit]
+        total = len(authorized)
     elif order == "created":
         page = sorted(authorized, key=lambda a: (typed.get(a, ""), a))[offset:offset + limit]
         total = len(authorized)
@@ -1755,14 +2036,10 @@ async def list_visible(
     _t2 = time.perf_counter()
     hydrated = await offload_sync(_hydrate_batch, store_db, page, bodies=bodies)
     _t3 = time.perf_counter()
-    from mantle.search.mantle.lightcone import shadow_counts
-    shadow = shadow_counts()
-    logger.info("visible %s: cone %d %s at gen %s in %.0f ms, typed %d in %.0f ms, page %d hydrated in %.0f ms, "
-                "shadow checked %d mismatched %d",
+    logger.info("visible %s: cone %d %s at gen %s in %.0f ms, typed %d in %.0f ms, page %d hydrated in %.0f ms",
                 ",".join(types) or "*", len(read_authorized), cone_how,
                 "-" if cone_gen is None else cone_gen, (_t1 - _t0) * 1000, len(typed),
-                (_t2 - _t1) * 1000, len(page), (_t3 - _t2) * 1000,
-                shadow["checked"], shadow["mismatched"])
+                (_t2 - _t1) * 1000, len(page), (_t3 - _t2) * 1000)
 
     # A safety net rather than the filter: the narrowing happened before paging, above. It is kept
     # because the two answers come from different places — an id set from the `ix_v_ct` index, and
@@ -1784,8 +2061,12 @@ async def list_visible(
     #: The truncated-cone path has no `total`, because the set it would count is the one the
     #: truncation exists to avoid building, so page length is the only signal available there.
     await offload_sync(_attach_allowed_actions, store_db, auth, results)
-    more = (offset + limit < total) if total is not None else (len(page) == limit)
-    return _page(await offload_sync(_named, results), total=total, has_more=more)
+    if cursor is not None:
+        more = next_cursor is not None
+    else:
+        more = (offset + limit < total) if total is not None else (len(page) == limit)
+    return _page(await offload_sync(_named, results), total=total, has_more=more,
+                 next_cursor=next_cursor)
 
 
 class PlatformOperator(BaseModel):
@@ -1839,7 +2120,7 @@ async def list_platform_operators(
         items.append({"id": op_id, "slug": op["slug"], "server": op["server"], "tool": op["tool"],
                       "may_invoke": may})
     # The Search is named only to a caller who may run it, so a client never invokes one it is
-    # refused (B-580: an account without the grant got a 404 on every search) and recalls instead.
+    # refused (an account without the grant got a 404 on every search) and recalls instead.
     search = platform_ops.platform_search_id() or None
     if search:
         try:
@@ -1864,12 +2145,14 @@ async def list_platform_operators(
 
     responses=_errors(
         400, 401, 403, 404, 409, 413, 500,
-        updated=("NOTHING WAS CREATED — the write resolved to an existing artifact. Two "
+        updated=("NOTHING WAS CREATED — the write resolved to an existing artifact. Three "
                  "requests produce this. (1) An `identity` that already names an artifact makes "
                  "the write an UPDATE, which is the whole reason to supply one. (2) A "
                  "`source_artifact_id` LINKS an artifact that already exists into the collection: "
-                 "a membership edge is created, no artifact is. In both cases the body is the "
-                 "artifact document, and only this status distinguishes them from a `201`."),
+                 "a membership edge is created, no artifact is. (3) A `create_key` an earlier "
+                 "create already used: the artifact it made is returned unchanged. In every case "
+                 "the body is the artifact document, and only this status distinguishes it from "
+                 "a `201`."),
         ok=ArtifactResponse, created=ArtifactResponse,
     ),
 )
@@ -1886,10 +2169,6 @@ async def create_artifact(
     ``type.json``, dispatches through the operation dispatcher. Otherwise
     falls back to default artifact creation via ``workspace_service``.
     """
-    # Bot protection: keys flagged `requires_nonce` (inbound website keys) must
-    # present a valid X-Agience-Challenge. No-op for users / non-nonce keys.
-    check_inbound_nonce(request, auth)
-
     if not auth.user_id and _key_issuer(auth, body.container_id) is None:
         raise HTTPException(status_code=401, detail="User identification required")
     # A delegation for Ember creates only in the caller's own memory collection (review 8, R3).
@@ -1908,10 +2187,13 @@ async def create_artifact(
     # to as this caller: 403 without it, 409 when none is found or its values are allocated on
     # another node.
     from mantle.services import on_create
+    tags = await offload_sync(_tag_groups, store_db, auth, body)
     _t0 = time.perf_counter()
     with on_create.creating_as(auth):
         result = await _default_create_artifact(body, auth, store_db, report=outcome)
         issued = on_create.issued_tokens()
+    if tags and not outcome.get("repeat"):
+        await offload_sync(_file_in_tags, store_db, result, tags)
     _t1 = time.perf_counter()
     if outcome.get("created") is False:
         response.status_code = status.HTTP_200_OK
@@ -1926,10 +2208,11 @@ async def create_artifact(
         out["issued"] = issued
     await offload_sync(_attach_allowed_actions, store_db, auth, [out])
     _t2 = time.perf_counter()
-    # The timing line B-1751 asked for: the write, then the actions read for the answer.
+    # The timing line: the write, then the actions read for the answer.
     logger.info("create %s: %s in %.0f ms, actions in %.0f ms",
                 "into a collection" if body.container_id else "top-level",
-                "created" if outcome.get("created") is not False else "updated",
+                "created" if outcome.get("created") is not False
+                else "repeated" if outcome.get("repeat") else "updated",
                 (_t1 - _t0) * 1000, (_t2 - _t1) * 1000)
     return out
 
@@ -1939,6 +2222,68 @@ async def _default_create_artifact(
     auth: AuthContext,
     store_db: Any,
     report: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Create an artifact (:func:`_write_create`), once per ``create_key``.
+
+    Without a ``create_key`` this is :func:`_write_create`. With one, the id is derived from the
+    caller and the key (`services/artifact_identity.derive_create_key_id`), and:
+
+    - an artifact already at that id that the caller may read is the answer, unchanged: nothing
+      is written, and ``report`` gets ``created: False`` and ``repeat: True``;
+    - one the caller may not read, or one archived, is a 409, so a key never reveals another
+      caller's artifact;
+    - another create of the same id still running is a 409 (`artifact_identity.claim_create`);
+    - otherwise the create runs as a keyless one would, titling included, with the derived id.
+    """
+    if body.create_key is None:
+        return await _write_create(body, auth, store_db, report)
+    from mantle.services.artifact_identity import claim_create, derive_create_key_id
+
+    owner_id = auth.user_id or _key_issuer(auth, body.container_id)
+    keyed_id = derive_create_key_id(str(auth.principal_id or owner_id), str(body.create_key))
+    with claim_create(keyed_id) as free:
+        if not free:
+            raise HTTPException(status_code=409, detail=(
+                "a create with this create_key is still in progress; send it again once it "
+                "has finished"))
+        made = await offload_sync(_made_by_create_key, store_db, auth, keyed_id)
+        if made is not None:
+            if report is not None:
+                report["created"] = False
+                report["repeat"] = True
+            return made
+        return await _write_create(body, auth, store_db, report, keyed_id=keyed_id)
+
+
+def _made_by_create_key(store_db: Any, auth: AuthContext, artifact_id: str) -> Optional[Dict[str, Any]]:
+    """The artifact an earlier create with the same key made, or ``None`` when there is none.
+
+    The caller must be able to read it: an artifact at that id the caller may not read (or one
+    archived) answers 409, the same answer whatever the reason, so the key tells the caller
+    nothing about an artifact it cannot open.
+    """
+    if not _artifact_exists(store_db, artifact_id):
+        return None
+    refused = HTTPException(status_code=409, detail=(
+        "this create_key already names an artifact this caller cannot open; send a new key"))
+    try:
+        check_access(auth, artifact_id, "read", store_db)
+    except HTTPException as exc:
+        if exc.status_code in (401, 403, 404):
+            raise refused from exc
+        raise
+    doc = _find_artifact(store_db, artifact_id)
+    if not doc:
+        raise refused
+    return _normalize_artifact_doc(doc)
+
+
+async def _write_create(
+    body: CreateArtifactRequest,
+    auth: AuthContext,
+    store_db: Any,
+    report: Optional[Dict[str, Any]] = None,
+    keyed_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create an artifact. One path for everything — a collection is just an
     artifact with child edges, so there's no separate container-create:
@@ -1950,6 +2295,9 @@ async def _default_create_artifact(
 
     Either way the creator gets a direct owner grant (see workspace_service) — access
     is a grant on the artifact, independent of where it sits.
+
+    ``keyed_id`` is the id a ``create_key`` derived (:func:`_default_create_artifact`): the new
+    artifact takes it, top-level or as the first version of a member.
     """
     # The body is declared as `CreateArtifactRequest` on the route signature rather than taken as
     # a raw dict and parsed here. Three properties follow from that:
@@ -1964,8 +2312,8 @@ async def _default_create_artifact(
     #
     # Acceptance is unchanged by the declaration: `CreateArtifactRequest(**body)` and
     # `CreateArtifactRequest.model_validate(body)`, which is what FastAPI calls, produce identical
-    # results and both ignore unknown keys (`model_config` is empty and pydantic v2 defaults to
-    # `extra="ignore"`). Neither this function nor `create_artifact` reads a raw key off the dict.
+    # results and both refuse an unknown key (`extra="forbid"`). Neither this function nor
+    # `create_artifact` reads a raw key off the dict.
     parsed = body
     #: Who owns what this call creates: the caller, or for a grant key the person who issued it.
     owner_id = auth.user_id or _key_issuer(auth, parsed.container_id)
@@ -2016,7 +2364,7 @@ async def _default_create_artifact(
     context_str, minted = _mint_context(
         context_str,
         db=store_db,
-        artifact_id=_derived_identity_id(owner_id, parsed.identity),
+        artifact_id=_derived_identity_id(owner_id, parsed.identity) or keyed_id,
         content_type=parsed.content_type,
         content=parsed.content,
         container_id=parsed.container_id,
@@ -2039,10 +2387,10 @@ async def _default_create_artifact(
     if not parsed.container_id:
         if job_reach_of(auth) is not None:
             # A timer's delegation creates only inside what it reaches, where `check_access`
-            # decides: a top-level write has no container to hold it to (John, 2026-11-10).
+            # decides: a top-level write has no container to hold it to.
             raise HTTPException(status_code=403, detail="a timer's delegation creates only "
                                 "inside the items it was granted")
-        derived_id = _derived_identity_id(owner_id, parsed.identity)
+        derived_id = _derived_identity_id(owner_id, parsed.identity) or keyed_id
 
         # An `identity` that already names an artifact makes this write an UPDATE. That is the
         # whole point of supplying one — the caller is saying "this is the same thing I stored
@@ -2050,7 +2398,7 @@ async def _default_create_artifact(
         # exists to prevent. The update runs through the ordinary top-level path, so it takes
         # the same `update` grant check every other rewrite takes: a caller whose grant was
         # revoked gets that path's 404, not a silent second copy.
-        if derived_id and await offload_sync(_artifact_exists, store_db, derived_id):
+        if parsed.identity and await offload_sync(_artifact_exists, store_db, derived_id):
             updated = await offload_sync(
                 workspace_service.update_workspace,
                 store_db,
@@ -2163,6 +2511,7 @@ async def _default_create_artifact(
         workspace_id=parsed.container_id,
         context=context_str or "",
         content=parsed.content or "",
+        root_id=keyed_id,
         content_type=parsed.content_type,
         name=parsed.name,
         description=parsed.description,
@@ -2174,6 +2523,40 @@ async def _default_create_artifact(
     )
     return entity.to_dict()
 
+
+
+def _tag_groups(store_db: Any, auth: AuthContext, body: CreateArtifactRequest) -> List[str]:
+    """The groups `body.tags` names, each checked before anything is written: the caller can add
+    to it (`create`, as `container_id` needs: 403 naming it) and it exists (404 naming it). A
+    link (`source_artifact_id`) takes no tags: it makes no artifact to file."""
+    tags = list(dict.fromkeys(t for t in (body.tags or []) if t))
+    if tags and body.source_artifact_id:
+        raise HTTPException(status_code=400, detail="tags file a new artifact; a link "
+                            "(source_artifact_id) makes none. Link it into each group instead.")
+    for gid in tags:
+        try:
+            check_access(auth, gid, "create", store_db)
+        except HTTPException as e:
+            if e.status_code in (401, 403, 404):
+                raise HTTPException(status_code=e.status_code, detail=(
+                    "tag group %s: the caller cannot add to it, or it does not exist; nothing "
+                    "was created" % gid)) from e
+            raise
+        if not _artifact_exists(store_db, gid):
+            raise HTTPException(status_code=404, detail=(
+                "tag group %s not found; nothing was created" % gid))
+    return tags
+
+
+def _file_in_tags(store_db: Any, created: Dict[str, Any], tags: List[str]) -> None:
+    """One membership edge from each tag group to the new artifact's root. Not its creation edge,
+    and it conducts nothing: a tag lists the artifact in the group and shares it with no one."""
+    from mantle.db.backend import add_artifact_to_collection
+
+    root = str((created or {}).get("root_id") or (created or {}).get("id") or "")
+    for gid in tags:
+        if root and gid != root:
+            add_artifact_to_collection(store_db, gid, root, origin=False, propagate=[])
 
 
 def _key_issuer(auth: AuthContext, container_id: Optional[str]) -> Optional[str]:
@@ -2255,13 +2638,15 @@ def _link_source_artifact(
       2. The link is written with `origin=False`, so it never becomes the source's
          creation edge: its creation lineage, and the key it is held under, stay where it was
          made.
-      3. What the link conducts (BUG-074, John 2026-11-14): every `contains` edge conducts by
+      3. What the link conducts: every `contains` edge conducts by
          its mask, so a link that propagates shares the source with everyone who reaches the
-         container. It is written with no mask (propagate) only when the caller holds Share on
-         the source, since linking it is then the share they could make anyway. Otherwise it is
-         written blocked (`propagate=[]`): the source is listed in the container and opens only
-         for those who already reach it. A link that names a relationship (an operator, an
-         authorizer) stays blocked until John decides how relationship edges flow.
+         container. Its mask is `dependencies.link_mask`: what the caller holds on the source,
+         less Share and Admin, and only when the caller holds Share, since linking it is then the
+         share they could make anyway. Otherwise it is written blocked (`propagate=[]`): the
+         source is listed in the container and opens only for those who already reach it. A link
+         is never written with no mask, which would conduct every action. A link that names a
+         relationship (an operator, an authorizer) stays blocked: relationship edges conduct
+         nothing yet.
     """
     from mantle.db.backend import (
         get_artifact as _get_artifact,
@@ -2290,13 +2675,8 @@ def _link_source_artifact(
     if not source:
         raise HTTPException(status_code=404, detail="Source artifact not found")
     root_id = source.root_id or source.id
-    propagate: Optional[list] = []
-    if not parsed.relationship:
-        try:
-            check_access(auth, parsed.source_artifact_id, "share", store_db)
-            propagate = None                      # the linker could share it: the link conducts
-        except HTTPException:
-            propagate = []                        # listed, and conducts nothing
+    from mantle.services.dependencies import link_mask
+    propagate = [] if parsed.relationship else link_mask(auth, parsed.source_artifact_id, store_db)
     add_artifact_to_collection(
         store_db,
         parsed.container_id,
@@ -2461,7 +2841,7 @@ async def use_credential(
 ):
     """A credential's secret, handed to the persona that will use it, sealed to that persona's key.
 
-    Use is Invoke (John, 2026-11-02), and it takes two ordinary grants:
+    Use is Invoke, and it takes two ordinary grants:
 
     - **The caller holds Invoke** on the credential (and on the card it is used for). Invoke
       releases no key.
@@ -2729,7 +3109,11 @@ async def warm_collection_endpoint(
         "Order is the container's own child order — the ascending `order_key` on each "
         "membership edge, which is what `PATCH /artifacts/{artifact_id}/children/order` writes. "
         "It is stable across calls while nobody reorders. There is no `sort` parameter because "
-        "the order is a property of the container rather than of the query."
+        "the order is a property of the container rather than of the query. "
+        "Page by `cursor`: each page of members returns `next_cursor`, and sending it back "
+        "starts the next page right after the last member shown, so a page deep in a large "
+        "container costs what the first one does. `offset` still works and costs every member "
+        "before it."
     ),
 
     responses=_errors(401, 404, 500, ok=PageResponse),
@@ -2756,6 +3140,10 @@ async def list_children(
     ),
     limit: int = Query(100, ge=1, le=1000, description="Page size."),
     offset: int = Query(0, ge=0, description="How many children to skip."),
+    cursor: Optional[str] = Query(
+        None, max_length=2048,
+        description="The `next_cursor` of the page before: the next page starts right after the "
+                    "last member that page showed. Not with `offset` or `links`."),
     links: Optional[str] = Query(
         None, pattern=r"^(\*|[A-Za-z0-9_.:-]{1,64})$",
         description="Deprecated: use `GET /artifacts/{artifact_id}/links?direction=out`, which "
@@ -2793,16 +3181,23 @@ async def list_children(
 
     archived = state == "archived"
     members = not (isinstance(links, str) and links)  # called directly, an unset Query is its default
+    after = None
+    if isinstance(cursor, str) and cursor:
+        if not members or offset:
+            raise HTTPException(status_code=400,
+                                detail="cursor pages members alone, and not with offset")
+        after = _member_position(cursor)
     if not members:
         # The typed links, through the one path `GET /{artifact_id}/links?direction=out` takes.
         listed = await offload_sync(store.list_links, store_db, artifact_id, direction="out",
                                     relationship=links, include_archived=archived)
     else:
-        # Members only (relationship == null is containment), walked lazily in order: the page
-        # fill below reads lineages only as far as the page needs, and their bodies stay sealed
-        # until the page is known.
+        # Members only (relationship == null is containment), walked lazily in order from the
+        # cursor: the page fill below reads lineages only as far as the page needs, and their
+        # bodies stay sealed until the page is known.
         listed = store.iter_collection_artifacts(store_db, artifact_id, include_archived=archived,
-                                                 relationship=lambda r: not r, decrypt=False)
+                                                 relationship=lambda r: not r, decrypt=False,
+                                                 after=after, positions=True)
     # Archived, not trashed: an artifact in Trash is listed in its owner's Trash instead.
     children = ((c for c in listed if c.get("state") == "archived" and not c.get("trashed_by"))
                 if archived else listed)
@@ -2813,8 +3208,15 @@ async def list_children(
 
     # Every member is authorized separately: `_fill_readable_page` says why the page is filled.
     children, has_more = await _fill_readable_page(children, offset, limit, auth, store_db)
+    next_cursor = None
     if members:
-        await offload_sync(_decrypt_page, children)
+        # The position of the last member shown: the next page resumes right after it, so a
+        # member the fill read past it (the one that proves `has_more`) is shown on that page.
+        positions = [c.pop(store.WALK_POSITION, None) for c in children]
+        if has_more and positions and positions[-1] is not None:
+            next_cursor = _cursor_text("members", list(positions[-1]))
+    # Bodies stay sealed until the page is known: only the rows shown are opened.
+    await offload_sync(_decrypt_page, children)
 
     #: `total` is `null` here by design. The authorized count is only knowable by authorizing
     #: every member, which is the cost the per-page authorization above avoids, so reporting a
@@ -2828,21 +3230,51 @@ async def list_children(
     if with_links is True:  # called directly, an unset Query is its default
         await offload_sync(_attach_out_links, store_db, auth, children)
 
-    return _page(await offload_sync(_named, children), total=None, has_more=has_more)
+    if not members:
+        return _page(await offload_sync(_named, children), total=None, has_more=has_more)
+    return _page(await offload_sync(_named, children), total=None, has_more=has_more,
+                 next_cursor=next_cursor)
+
+
+def _member_position(cursor: str):
+    """The member walk position a `members` cursor names (`_cursor_key`), refused (400) when it is
+    not one."""
+    key = _cursor_key(cursor, "members")
+    order, edge = key if len(key) == 2 else (None, None)
+    try:
+        if (order is not None and not isinstance(order, str)) or not isinstance(edge, str):
+            raise ValueError
+        bytes.fromhex(edge)
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="cursor is not one this route answered")
+    return (order, edge)
 
 
 # ---------- PATCH /artifacts/{artifact_id} — Update ----------
 
 def _write_if_match(store_db: Database, artifact_id: str, header: Optional[str], fn, *args, **kw):
     """Run the update `fn` in one transaction with the `If-Match` check on `artifact_id`, and
-    return `(entity, its ETag after the write)`. A tag that does not hold is 412, carrying the
-    current `ETag` so the caller can re-read and retry; nothing is written."""
-    try:
+    return `(entity, its ETag after the write)`. A tag that does not hold is 412; nothing is
+    written. The 412 carries the current `ETag` and, as `detail.current`, the artifact at that
+    version: the change that landed first is what the late editor sees before anything of theirs
+    is applied.
+
+    With a tag, the check and the update are one transaction, co-signed as one store call
+    (`store.cosigned_write`): when what it changes moved while Origin was asked, the check and the
+    update run again. Without one, each store call the update makes is its own."""
+    def write():
         with store.if_match(store_db, artifact_id, header):
             out = fn(*args, **kw)
             return out, store.version_tag(store_db, getattr(out, "id", None) or artifact_id)
+
+    try:
+        return write() if header is None else store.cosigned_write(store_db, write)
     except store.VersionMismatch as e:
-        raise HTTPException(status_code=412, detail="The artifact changed since that version.",
+        detail: Dict[str, Any] = {"message": "The artifact changed since that version."}
+        current = _find_artifact(store_db, artifact_id)
+        if current:
+            detail["current"] = _artifact_body(_normalize_artifact_doc(current))
+        raise HTTPException(status_code=412, detail=detail,
                             headers={"ETag": e.current} if e.current else None) from None
 
 
@@ -2998,6 +3430,59 @@ async def update_artifact(
     return out
 
 
+# ---------- POST /artifacts/{artifact_id}/move-check ----------
+
+@router.post(
+    "/{artifact_id}/move-check",
+    summary="Ask whether a workflow move would be allowed",
+    description=(
+        "Answers whether `PATCH /artifacts/{artifact_id}` setting the type's workflow field to "
+        "`to` would be allowed, and the refusal it would answer when not, from the same guard code "
+        "the write runs. Nothing is written and no event is sent. Asked with the same rights the "
+        "write needs (update on the artifact)."
+    ),
+    responses=_errors(401, 403, 404, 500, ok=MoveCheckResponse),
+)
+async def move_check(
+    artifact_id: Annotated[str, Path(description=_ARTIFACT_PARAM)],
+    body: MoveCheckRequest,
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    owner_id = auth.user_id or _key_issuer(auth, artifact_id)
+    if not owner_id:
+        raise HTTPException(status_code=401, detail="User identification required")
+    await offload_sync(check_access, auth, artifact_id, "update", store_db)
+    doc = await offload_sync(_find_artifact, store_db, artifact_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Not found")
+
+    def ask() -> dict:
+        import copy as _copy
+        from mantle.services import mint_context, on_create, workflow
+        target = store.get_artifact(store_db, doc.get("id") or artifact_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Not found")
+        if target.collection_id:
+            # The write edits the lineage's current version in its collection; so does the ask.
+            current = store.get_current_in_collection(store_db, target.collection_id,
+                                                      target.root_id or target.id)
+            target = current or target
+        entity = _copy.deepcopy(target)
+        if body.context is not None:
+            context = _strip_immutable_context_fields(doc, _context_as_stored(body.context))
+            entity.context = mint_context.merge_caller_update(target.context, context)
+        if body.content is not None:
+            entity.content = body.content
+        with on_create.creating_as(auth):
+            return workflow.ask_move(store_db, entity, body.to)
+
+    verdict = await offload_sync(ask)
+    return {"allowed": verdict["allowed"], "field": verdict["field"],
+            "current": verdict["current"], "to": verdict["to"], "reason": verdict["reason"],
+            "status": verdict["status"]}
+
+
 # ---------- POST /artifacts/{artifact_id}/trash ----------
 
 @router.post("/{artifact_id}/trash", status_code=status.HTTP_200_OK,
@@ -3045,6 +3530,182 @@ async def trash_artifact(
     body["trashed_time"] = marked.get("trashed_time")
     body["purge_after"] = trash.purge_after(marked.get("trashed_time"))
     return body
+
+
+# ── a collection as a work queue (`services/work_queue`) ─────────────────────────────────────
+
+class QueueLease(BaseModel):
+    """A claim's lease: who holds it, since when, when it ends, and how often to renew it."""
+    claimed_by: Optional[str] = None
+    claimed_at: Optional[str] = None
+    lease_ends: Optional[str] = None
+    claimed_in: Optional[str] = None
+    renew_every_s: Optional[float] = None
+
+
+class QueueClaim(BaseModel):
+    """The item claimed, as its claimer reads it, and its lease."""
+    artifact: Dict[str, Any]
+    lease: QueueLease
+
+
+class QueueRenewal(BaseModel):
+    """The item whose lease moved, and the lease as it now stands."""
+    artifact_id: str
+    lease: QueueLease
+
+
+class QueueRelease(BaseModel):
+    """The item, back on its queue."""
+    artifact: Dict[str, Any]
+
+
+class QueueSettle(BaseModel):
+    """How the holder finishes its claim."""
+    outcome: Literal["done", "failed"] = Field(
+        description="done: the item is finished; failed: back on its queue for another try.")
+    result: Optional[Any] = Field(default=None, description=(
+        "done: the item's result, kept on it; failed: why, kept as its `last_error`."))
+    retry_after_s: Optional[float] = Field(default=None, ge=0, description=(
+        "failed only: seconds before the item may be claimed again; at once when none."))
+
+
+class QueueSettled(BaseModel):
+    """The item as settled."""
+    artifact: Dict[str, Any]
+
+
+#: The runtime a queue call names: each start of an agent's process names itself, so its claims are
+#: its own and not those of another start on the same key (`work_queue.holder_of`).
+_RUNTIME_HEADER = Header(default=None, alias="X-Agience-Runtime", description=(
+    "The caller's runtime: letters, digits and ._:- (at most 80). A claim taken under it is "
+    "renewed, released and settled only under it."))
+
+
+
+@router.post("/{artifact_id}/claim", status_code=status.HTTP_200_OK,
+    summary="Claim the next item of a collection's queue",
+    description=(
+        "Take the top pending item of the collection the caller may work (highest `priority`, "
+        "then oldest) and hold it under a lease. Needs `update` on the collection; an item "
+        "whose `operator` names a Role artifact needs a grant on the collection, allowing "
+        "update, named for that Role. Answers the item and its lease, or 204 when there is "
+        "none. Of concurrent claimers exactly one takes each item, on the node that holds the "
+        "collection. Renew the lease with `POST /{id}/lease` before it ends; one that ends "
+        "returns the item to the queue and announces `queue.lease_lapsed`."
+    ),
+    responses=_errors(401, 404, 500, ok=QueueClaim,
+                      no_content="No item the caller may take is pending."),
+)
+async def claim_next(
+    artifact_id: Annotated[str, Path(description=_CONTAINER_PARAM)],
+    response: Response = None,
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+    runtime: Optional[str] = _RUNTIME_HEADER,
+):
+    from mantle.services import work_queue
+    got = await offload_sync(work_queue.claim, store_db, auth, artifact_id,
+                             work_queue.runtime_of(runtime))
+    if got is None:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    _set_etag(response, await offload_sync(store.version_tag, store_db, got["artifact"].get("id")))
+    return {"artifact": got["artifact"], "lease": got["lease"]}
+
+
+@router.post("/{artifact_id}/claim/{item_id}", status_code=status.HTTP_200_OK,
+    summary="Claim one named item of a collection's queue",
+    description=(
+        "Take this item of the collection's queue, the one the caller was shown, and hold it "
+        "under a lease. Needs what `POST /{id}/claim` needs. 404 when the item is not a work "
+        "item of the collection. 409 when it may not be taken now; the detail says why "
+        "(`reason`): `claimed` names the holder and its lease, `not_pending`, `retry` or "
+        "`role`. Of concurrent claimers of one item exactly one wins."
+    ),
+    responses=_errors(401, 404, 409, 500, ok=QueueClaim),
+)
+async def claim_item(
+    artifact_id: Annotated[str, Path(description=_CONTAINER_PARAM)],
+    item_id: Annotated[str, Path(description=_ARTIFACT_PARAM)],
+    response: Response = None,
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+    runtime: Optional[str] = _RUNTIME_HEADER,
+):
+    from mantle.services import work_queue
+    got = await offload_sync(work_queue.claim_item, store_db, auth, artifact_id, item_id,
+                             work_queue.runtime_of(runtime))
+    _set_etag(response, await offload_sync(store.version_tag, store_db, got["artifact"].get("id")))
+    return {"artifact": got["artifact"], "lease": got["lease"]}
+
+
+@router.post("/{artifact_id}/lease", status_code=status.HTTP_200_OK,
+    summary="Renew the caller's lease on a claimed item",
+    description=(
+        "Move the lease the caller holds on this item forward. 409 when the caller does not "
+        "hold it (it lapsed, or another claimer holds it). A renewal does not change the "
+        "item's version and is not announced."
+    ),
+    responses=_errors(401, 404, 409, 500, ok=QueueRenewal),
+)
+async def renew_lease(
+    artifact_id: Annotated[str, Path(description=_ARTIFACT_PARAM)],
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+    runtime: Optional[str] = _RUNTIME_HEADER,
+):
+    from mantle.services import work_queue
+    got = await offload_sync(work_queue.renew, store_db, auth, artifact_id,
+                             work_queue.runtime_of(runtime))
+    return {"artifact_id": got["artifact_id"], "lease": got["lease"]}
+
+
+@router.post("/{artifact_id}/release", status_code=status.HTTP_200_OK,
+    summary="Give a claimed item back to its queue",
+    description=(
+        "Return the item the caller holds to `pending`, so the next claim may take it. 409 "
+        "when the caller does not hold it."
+    ),
+    responses=_errors(401, 404, 409, 500, ok=QueueRelease),
+)
+async def release_claim(
+    artifact_id: Annotated[str, Path(description=_ARTIFACT_PARAM)],
+    response: Response = None,
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+    runtime: Optional[str] = _RUNTIME_HEADER,
+):
+    from mantle.services import work_queue
+    out = await offload_sync(work_queue.release, store_db, auth, artifact_id,
+                             work_queue.runtime_of(runtime))
+    _set_etag(response, await offload_sync(store.version_tag, store_db, artifact_id))
+    return {"artifact": out["artifact"]}
+
+
+@router.post("/{artifact_id}/settle", status_code=status.HTTP_200_OK,
+    summary="Finish a claimed item: done, or failed back to its queue",
+    description=(
+        "The holder finishes its claim, inside its lease. `done` marks the item done and keeps "
+        "its `result`; `failed` returns it to `pending`, claimable again after `retry_after_s`, "
+        "and keeps the `result` as its `last_error`. Both move the item's version and announce "
+        "`artifact.updated`. 409 when the caller does not hold the claim, or its lease ran out."
+    ),
+    responses=_errors(400, 401, 404, 409, 500, ok=QueueSettled),
+)
+async def settle_claim(
+    artifact_id: Annotated[str, Path(description=_ARTIFACT_PARAM)],
+    body: QueueSettle,
+    response: Response = None,
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+    runtime: Optional[str] = _RUNTIME_HEADER,
+):
+    from mantle.services import work_queue
+    out = await offload_sync(work_queue.settle, store_db, auth, artifact_id, body.outcome,
+                             result=body.result, retry_after_s=body.retry_after_s,
+                             runtime=work_queue.runtime_of(runtime))
+    _set_etag(response, await offload_sync(store.version_tag, store_db, artifact_id))
+    return {"artifact": out["artifact"]}
 
 
 class AdoptNumbersRequest(BaseModel):
@@ -3161,6 +3822,11 @@ async def delete_artifact(
 ):
     """Delete an artifact — destroying or detaching what it contains.
 
+    The artifact is erased, not hidden: its current version and every earlier one, the content
+    blob each held, its embeddings, its edges and its search-index entries
+    (`services/artifact_erasure`). A blob another artifact still references is kept and counted
+    in `kept.shared_blobs`. What stays is named in `remains` and holds no content.
+
     This route does not archive. `STATE_ARCHIVED` is set in exactly one place,
     `update_workspace`, so archiving an artifact is `PATCH {"state": "archived"}`.
 
@@ -3196,17 +3862,19 @@ async def delete_artifact(
             workspace_service.delete_workspace, store_db, auth.user_id, artifact_id,
             cascade=cascade, auth=auth,
         )
-        detached, destroyed, refused = _delete_counts(counts)
+        detached, destroyed, refused, kept = _delete_counts(counts)
         return {"id": artifact_id, "deleted": True,
-                "detached": detached, "destroyed": destroyed, "refused": refused}
+                "detached": detached, "destroyed": destroyed, "refused": refused,
+                "kept": kept, "remains": list(_DELETE_REMAINS)}
 
     counts = await offload_sync(
         workspace_service.delete_artifact, store_db, auth.user_id, container_id, artifact_id,
         cascade=cascade, auth=auth,
     )
-    detached, destroyed, refused = _delete_counts(counts)
+    detached, destroyed, refused, kept = _delete_counts(counts)
     return {"id": artifact_id, "deleted": True,
-            "detached": detached, "destroyed": destroyed, "refused": refused}
+            "detached": detached, "destroyed": destroyed, "refused": refused,
+            "kept": kept, "remains": list(_DELETE_REMAINS)}
 
 
 @router.delete("/{artifact_id}/children/{child_id}", status_code=status.HTTP_200_OK,
@@ -3295,9 +3963,11 @@ async def list_links(
     rows = await offload_sync(store.list_links, store_db, artifact_id, direction=direction,
                               relationship=relationship)
     items, has_more = await _fill_readable_page(rows, offset, limit, auth, store_db)
+    # Bodies stay sealed until the page is known: only the rows shown are opened, as `children`
+    # opens them, and each carries what the caller may do with it.
+    await offload_sync(_decrypt_page, items)
     await offload_sync(_attach_memberships, store_db, auth, items)
-    for item in items:
-        _normalize_artifact_doc(item, strict=False)
+    await offload_sync(_attach_allowed_actions, store_db, auth, items)
     return _page(await offload_sync(_named, items), total=None, has_more=has_more)
 
 
@@ -3388,7 +4058,7 @@ async def recall_artifacts(
 
     ``word:value`` is a filter only when ``word`` is one of those fields. Any other word keeps
     its colon and searches as an ordinary term, so ``https://example.com``, ``meeting at 3:30``,
-    ``C:\\Users\\example`` and ``ratio 16:9`` are ordinary queries rather than 400s. The cost is
+    ``C:/example`` and ``ratio 16:9`` are ordinary queries rather than 400s. The cost is
     deliberate and worth stating to a caller: a misspelled field is a search term, not an error
     — ``titel:foo`` searches for that text and finds nothing rather than naming ``titel``. Check
     the field list above when a ``field:value`` query comes back empty.
@@ -3396,8 +4066,12 @@ async def recall_artifacts(
     A word that IS a field and cannot be honoured is still a 400 naming it, never a silent drop:
     an unsupported operator (``field:~value``, a range on an unordered field), and ``state:`` and
     ``content:`` specifically — ``state`` selects the index segment and is the ``state`` request
-    field's job, ``content`` is encrypted at rest. A query of nothing but filters is also a 400 —
-    a filter narrows a recall, it does not constitute one.
+    field's job, ``content`` is encrypted at rest. A query of nothing but filters is a listing:
+    the artifacts the caller can read that the filters name, newest first (``ordering:
+    "recency"``, no score), as ``/artifacts/visible`` lists a type. ``candidates: true`` still
+    refuses one, since a listing has nothing for a flavor to rank within. ``owner_id:me`` names
+    the caller: it keeps what the caller made and leaves out what the platform seeded and others
+    shared (``!owner_id:me`` keeps only those).
 
     Filter tokens do not reach the index. Retrieval sees the query's terms only, so
     ``budget type:pdf`` searches for ``budget`` and filters on the type, rather than
@@ -3531,11 +4205,13 @@ async def recall_artifacts(
     # Build and execute search query. Imported here, not at module scope, for the same reason
     # `SearchQuery` is: the router must not drag the search package in at import time.
     from mantle.search.field_filters import QueryFilterError
+    from mantle.search.mantle.sse.router_accessor import FusedNeedsBoth
     from mantle.search.types import SearchQuery
 
     query = SearchQuery(
         query_text=body.query_text or "",
         query_embedding=query_embedding,
+        query_space_id=query_vector.space_id if query_vector is not None else None,
         user_id=user_id or "",
         scope=scope,
         from_=body.from_,
@@ -3563,7 +4239,7 @@ async def recall_artifacts(
         )
     # Wiring the accessor opens the lattice segment and the key oracle — synchronous, and on
     # the first request of a process it is the whole cost of the call.
-    accessor = await offload_sync(build_sse_search_accessor, store_db, segment=segment)
+    accessor = await offload_search(build_sse_search_accessor, store_db, segment=segment)
     if accessor is None:
         raise HTTPException(
             status_code=503,
@@ -3581,7 +4257,7 @@ async def recall_artifacts(
         try:
             # THE blocking call of this handler: lattice reads, key derivation and decryption,
             # none of it awaitable. Offloaded whole — the accessor owns its own transactions.
-            return await offload_sync(
+            return await offload_search(
                 accessor.candidates,
                 query, candidate_budget=body.candidate_budget, include_vectors=False,
             )
@@ -3596,10 +4272,11 @@ async def recall_artifacts(
             raise HTTPException(status_code=500, detail="Recall failed")
 
     try:
-        result = await offload_sync(accessor.search, query)
+        result = await offload_search(accessor.search, query)
+    except FusedNeedsBoth as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except QueryFilterError as e:
-        # A filter naming a field this node refuses, an operator it does not support, or a
-        # query that is nothing but filters. Caught BEFORE the blanket 500 below and ahead of
+        # A filter naming a field this node refuses, or an operator it does not support. Caught BEFORE the blanket 500 below and ahead of
         # it in the except chain: a caller who wrote `state:archived` needs to be told to send the
         # `state` request field, and a 500 would read as "the server broke" for a fixable
         # request. A MISTYPED field (`typ:pdf`) does not arrive here at all — it is not a field,
@@ -3613,13 +4290,20 @@ async def recall_artifacts(
 
     artifacts = None
     if body.artifacts:
-        #: One version per root, at the first hit that names the root.
+        #: One version per root, at the first hit that names the root. The documents are the
+        #: ones the recall already read and opened for its hits; nothing reads them again.
         picked: dict = {}
         for hit in result.hits:
-            picked.setdefault(hit.root_id or hit.doc_id, hit.version_id or hit.doc_id)
-        artifacts = await offload_sync(_fetch_authorized_docs, store_db, auth,
-                                       list(picked.values()), segment == "archived")
+            picked.setdefault(hit.root_id or hit.doc_id, hit)
+        artifacts = await offload_sync(_authorized_hit_docs, store_db, auth,
+                                       list(picked.values()))
         await offload_sync(_attach_memberships, store_db, auth, artifacts)
+
+    links = None
+    if body.with_links:
+        held = [{"id": hit.doc_id, "root_id": hit.root_id} for hit in result.hits]
+        await offload_sync(_attach_out_links, store_db, auth, held + list(artifacts or []))
+        links = [h["links"] for h in held]
 
     return ArtifactRecallResponse(
         hits=[
@@ -3629,12 +4313,12 @@ async def recall_artifacts(
                 root_id=hit.root_id,
                 version_id=hit.version_id,
                 collection_id=hit.collection_id,
-                title=hit.title or None,
+                title=hit.title or UNTITLED,
                 description=hit.description or None,
                 # Where this hit matched, not a blind prefix and not the document's
                 # densest spans regardless of the question — see `beacon.density`.
                 # Length is never capped: it is exactly as long as
-                # `beacon.cut.top_break` found signal for. Passing the query's stems is
+                # `entroptics_context.lock.top_break` found signal for. Passing the query's stems is
                 # what makes two different questions about one artifact return two
                 # different excerpts; without them every question got the same bytes.
                 content=dense_excerpt(hit.content or "") or None,
@@ -3649,9 +4333,13 @@ async def recall_artifacts(
                 ),
                 created_by=getattr(hit, "created_by", None),
                 modified_time=getattr(hit, "modified_time", None),
+                **(getattr(hit, "reference", None) or {}),
+                rank_lexical=getattr(hit, "rank_lexical", None),
+                rank_vector=getattr(hit, "rank_vector", None),
                 matched=(getattr(hit, "metadata", None) or {}).get("matched"),
+                links=links[i] if links is not None else None,
             )
-            for hit in result.hits
+            for i, hit in enumerate(result.hits)
         ],
         total=result.total,
         query_text=query.query_text,
@@ -3896,8 +4584,10 @@ async def _fill_readable_page(rows: Iterable, offset: int, limit: int, auth: Aut
 
 
 def _take(rows: Iterator, n: int) -> list:
-    """The next `n` rows off `rows`. Sync, so a lazy walk's store reads run off the loop."""
-    return list(itertools.islice(rows, n))
+    """The next `n` rows off `rows`. Sync, so a lazy walk's store reads run off the loop. A member
+    walk (`store.MemberWalk`) is asked for exactly `n`, so it reads no lineage past them."""
+    take = getattr(rows, "take", None)
+    return take(n) if callable(take) else list(itertools.islice(rows, n))
 
 
 def _decrypt_page(rows: list) -> None:
@@ -3927,15 +4617,13 @@ def _readable_members(children: list, auth: AuthContext, store_db: Database) -> 
     for you" and "not in this container" are one answer, so the route cannot be used to test
     whether a member id exists.
 
-    One grant lookup per resource rather than per member. Every member's origin chain passes
-    through the same container and the same ancestors, so without a memo the container's grant
-    row is fetched once per member for a single page. `grant_memo` caches the per-resource grant
-    list for the length of this call, and `read_memo` each node's document and inbound edges.
+    One read per node rather than per member. Every member's origin chain passes through the
+    same container and the same ancestors, so `read_memo` holds each node's document and inbound
+    edges for the length of this call; the caller's grants are the resolver's, read once.
 
-    The memo holds the lookup and never the verdict: deny-first, the flag test and the walk order
-    still run per artifact, so a member carrying its own deny is refused under a container the
-    caller may read. It is scoped to this one call, because a memo that outlived the request
-    would serve a revoked grant to the next one.
+    The memo holds rows and never the verdict: deny-first, the flag test and the walk order still
+    run per artifact, so a member carrying its own deny is refused under a container the caller
+    may read.
     """
     from mantle.services.authority_ledger import prefetch_allows
 
@@ -3943,15 +4631,15 @@ def _readable_members(children: list, auth: AuthContext, store_db: Database) -> 
     # the whole chunk, and `check_access` below still decides each member.
     prefetch_allows([c.get("root_id") or c.get("id") for c in children], "read")
     keep = []
-    grant_memo: dict = {}
     read_memo: dict = {}
+    # The page's documents and first edges in a few batched reads, not two per member.
+    prefetch_access(auth, [c.get("id") for c in children], store_db, read_memo=read_memo)
     for child in children:
         child_id = child.get("id")
         if not child_id:
             continue
         try:
-            check_access(auth, child_id, "read", store_db, grant_memo=grant_memo,
-                         read_memo=read_memo)
+            check_access(auth, child_id, "read", store_db, read_memo=read_memo)
         except HTTPException:
             continue
         keep.append(child)
@@ -4001,34 +4689,58 @@ def _attach_out_links(store_db: Database, auth: AuthContext, docs: list) -> None
 
 def _fetch_authorized_docs(store_db: Database, auth: AuthContext, artifact_ids: List[str],
                            include_archived: bool = False) -> list:
-    """Resolve each id and keep only what the caller may read.
+    """Keep the ids the caller may read, then load them, in the caller's order.
 
-    One sync pass so the handler pays a single thread hop for the whole request: the body is two
-    store operations per id, and awaiting each separately would spend more time hopping than
-    reading. Unlike:func:`_hydrate_batch` this authorizes per id, so the two cannot be shared —
-    the batch endpoint takes caller-supplied ids and must not become an existence oracle.
+    Access is decided first, through the check a page of members uses (:func:`_readable_members`),
+    so an id the caller may not read is never opened. The readable ids are then loaded together
+    (:func:`_hydrate_batch`), so the store reads stay flat as the list grows. Each id is still
+    authorized on its own: the route takes caller-supplied ids and is not an existence oracle,
+    and a refused id and a missing one are both skipped, silently.
+
+    Ids are deduplicated with first-seen order kept: the response is a page whose `total` counts
+    artifacts, not mentions. With `include_archived`, a readable id that resolves to no live
+    version is looked up among the archived ones.
     """
-    #: Deduplicated with first-seen order preserved. The response is a page whose `total` the
-    #: caller reads, so one document per distinct id is what makes that count artifacts rather
-    #: than mentions: the same id three times would otherwise cost six store operations and come
-    #: back as three identical documents under `total: 3`. The contract already permits fewer
-    #: results than ids, so this needs no further caveat. `max_length` bounds a hostile list and
-    #: says nothing about a merely repetitive one.
+    ids = list(dict.fromkeys(artifact_ids))
+    readable = [c["id"] for c in _readable_members([{"id": a} for a in ids], auth, store_db)]
+    docs = _hydrate_batch(store_db, readable) if readable else {}
     results: list = []
-    for aid in dict.fromkeys(artifact_ids):
-        doc = _find_artifact(store_db, aid)
-        if not doc and include_archived:
-            doc = _find_archived_artifact(store_db, aid)
-        if not doc:
-            continue
+    for aid in readable:
+        doc = docs.get(aid)
+        if doc is None and include_archived:
+            raw = _find_archived_artifact(store_db, aid)
+            doc = _normalize_artifact_doc(raw) if raw else None
+        if doc:
+            results.append(doc)
+    return results
 
-        # Verify read access silently — skip inaccessible artifacts.
+
+def _authorized_hit_docs(store_db: Database, auth: AuthContext, hits: list) -> list:
+    """The documents recall hydration already read for *hits*, kept only where *auth* may read.
+
+    Each hit carries the document the recall read and opened for it (`SearchHit.document`), so this
+    reads no artifact and decrypts nothing. A hit with no document is left out. Authorization is
+    the same per-id `check_access` that `_fetch_authorized_docs` runs, with the same silent skip:
+    the hit's document seeds the request's ``read_memo`` under its version id, which is the row
+    `check_access` reads for that id, and `prefetch_access` reads the edges each walk starts from
+    in one batch.
+    """
+    docs: Dict[str, dict] = {}
+    for hit in hits:
+        doc = getattr(hit, "document", None)
+        if doc:
+            docs.setdefault(str(hit.version_id or hit.doc_id), doc)
+    if not docs:
+        return []
+    read_memo: dict = {"doc": dict(docs)}         # one request: the caller's grants and cone once
+    prefetch_access(auth, list(docs), store_db, read_memo=read_memo)
+    results: list = []
+    for vid, doc in docs.items():
         try:
-            check_access(auth, aid, "read", store_db)
+            check_access(auth, vid, "read", store_db, read_memo=read_memo)
         except HTTPException:
             continue
-
-        results.append(_normalize_artifact_doc(doc))
+        results.append(_normalize_artifact_doc(doc, strict=False, decrypt=False))
     return results
 
 
@@ -4352,9 +5064,10 @@ async def content_url(
     # this route returns is the path to that route, so a pointer that refused on a condition its
     # target does not use would be a broken pointer rather than a stricter one — it would answer
     # "no content" for every artifact whose bytes are in the local CAS without a `content_key`.
+    # A `source_uri` passes too: `GET /content` answers it with the reference.
     content_key = ctx.get("content_key")
     cas_ref = ctx.get("content_cas_ref")
-    if not content_key and not cas_ref:
+    if not content_key and not cas_ref and not ctx.get("source_uri"):
         raise HTTPException(status_code=404, detail="No downloadable content for this artifact")
 
     # S3 is invisible to callers and holds only ciphertext, so no presigned S3 URL
@@ -4369,7 +5082,13 @@ async def content_url(
         401, 404, 500,
         binary="The artifact's stored bytes, decrypted. The `Content-Type` header carries the "
                "artifact's own media type; `application/octet-stream` is the published floor, "
-               "not what every response will say.",
+               "not what every response will say. An artifact that holds its content by reference "
+               "(no stored bytes, a `source_uri` in its context) answers with the reference instead: "
+               "an `application/vnd.agience.content-reference+json` document naming `source_uri`, "
+               "and `source_sha256` and `content_locator` when it has them. It is never a redirect. "
+               "With `check_source=true` this node fetches the source once and adds "
+               "`reference_state`: `ok` (its bytes hash to `source_sha256`), `changed`, "
+               "`unreachable` (with `reference_detail`), or `unverified` (no `source_sha256`).",
     ) | {
         304: {"description": "Your `If-None-Match` matches the stored `content_sha256`, so the "
                              "bytes are unchanged and none are sent. The `ETag` header is "
@@ -4410,6 +5129,13 @@ async def get_artifact_content(
             " is no filename, because `Content-Disposition` is only sent with one."
         ),
     ),
+    check_source: Annotated[bool, Query(
+        description=(
+            "For an artifact held by reference: fetch the source once and report whether its"
+            " bytes still hash to `source_sha256`, as `reference_state`. The check changes"
+            " nothing the artifact holds. Ignored for an artifact with stored bytes."
+        ),
+    )] = False,
     auth: AuthContext = Depends(get_auth),
     store_db: Database = Depends(get_store_db),
 ):
@@ -4445,6 +5171,21 @@ async def get_artifact_content(
     # own writes carry, so a context edited to name another object yields an error, not bytes.
     cas_ref = ctx.get("content_cas_ref")
     if not content_key and not cas_ref:
+        if ctx.get("source_uri"):
+            # Content held by reference: this node stores no bytes, so the answer is the
+            # reference, as a document of its own type. Never a redirect: the address is the
+            # writer's, and a 303 from here would send each reader to it as though it were this
+            # artifact's own download. The reader decides whether to follow it, with its own
+            # access at the source, and checks what it fetches against `source_sha256`; or asks
+            # this node to check with `check_source`, which only reads (`content_reference`).
+            from fastapi.responses import JSONResponse
+            if check_source:
+                from mantle.services import content_reference
+                reference = await offload_sync(content_reference.check, ctx)
+            else:
+                reference = {k: ctx[k] for k in ("source_uri", "source_sha256", "content_locator")
+                             if ctx.get(k)}
+            return JSONResponse(reference, media_type=CONTENT_REFERENCE_TYPE)
         raise HTTPException(status_code=404, detail="No downloadable content for this artifact")
 
     # Conditional GET, keyed on the `content_sha256` the PUT side already stores to make an
@@ -4654,7 +5395,9 @@ async def put_artifact_content(
     if (ctx.get("content_sha256") == digest
             and content_service.is_cas_ref(prior_ref)
             and await offload_sync(content_service.local_content_has, prior_ref)):
-        # A dedup wrote nothing, so no mirror leg was created and none can be owed.
+        # A dedup wrote nothing, so no mirror leg was created and none can be owed. An upload
+        # its earlier copy left open is finished now.
+        await _finish_upload(store_db, auth, artifact_id, doc, ctx)
         return {"stored": True, "size": len(body), "content_key": content_key,
                 "content_ref": prior_ref, "deduplicated": True,
                 "mirror_pending": False}
@@ -4717,10 +5460,26 @@ async def put_artifact_content(
     # download route reading `ctx["content_key"] is None` — a 404 on content that was stored.
     await offload_sync(_record_content_ref, store_db, doc, content_key, ref, digest, ctype,
                        len(body))
+    # The bytes of an upload in progress finish it here: the upload no longer waits on a second
+    # call the client may never make (a reload, a closed tab, a lost answer).
+    await _finish_upload(store_db, auth, artifact_id, doc, ctx)
 
     return {"stored": True, "size": len(body), "content_key": content_key,
             "content_ref": ref, "deduplicated": False,
             "mirror_pending": deferred["pending"]}
+
+
+async def _finish_upload(store_db: Database, auth: AuthContext, artifact_id: str, doc: dict,
+                         ctx: dict) -> None:
+    """Complete the upload `doc` holds open, as `PATCH /upload-status {complete}` does. An
+    artifact with no open upload, or none in a collection, is left as it is."""
+    if not isinstance(ctx.get("upload"), dict) or not doc.get("collection_id") or not auth.user_id:
+        return
+    from mantle.services.workspace_service import update_upload_status as svc_update_upload
+
+    await offload_sync(svc_update_upload, db=store_db, user_id=auth.user_id,
+                       workspace_id=doc["collection_id"], upload_id=artifact_id,
+                       status_value="complete")
 
 
 # ── the mirror leg this node still owes ──────────────────────────────────────────────────────
@@ -5089,11 +5848,29 @@ class VersionsResponse(PageResponse):
     artifact_id: str
 
 
+def _lineage_by_id(db: Database, head: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """`{id: doc as stored}` for every version under `head`'s root, in one lineage read. Every
+    version an edit keeps shares its artifact's root, so this holds the whole line. A failed read
+    gives `{}`, and the walk then reads each parent by id."""
+    root = str(head.get("root_id") or head.get("id") or "")
+    if not root:
+        return {}
+    try:
+        rows = (db.artifacts.versions_of_many([root]) or {}).get(root) or []
+    except Exception:  # noqa: BLE001 — store reads raise broadly
+        logger.warning("versions: lineage read failed for %r; reading parents by id", root,
+                       exc_info=True)
+        return {}
+    return {str(d.get("id")): d for d in rows if d.get("id")}
+
+
 def _version_line(db: Database, head: Dict[str, Any]):
-    """The line back from `head` through `parent_id`, newest first, each doc as stored. Stops at
-    a version with no parent, one this store does not hold, a cycle, or the walk limit; the second
-    value says whether the limit cut it short."""
-    from mantle.db.backend import get_raw_artifact
+    """The line back from `head` through `parent_id`, newest first, each doc as stored. The
+    parents come from one lineage read (`_lineage_by_id`); a parent outside it is read by id
+    (`get_raw_artifacts`). Stops at a version with no parent, one this store does not hold, a
+    cycle, or the walk limit; the second value says whether the limit cut it short."""
+    from mantle.db.backend import get_raw_artifacts
+    by_id = _lineage_by_id(db, head)
     line, seen, doc = [], set(), head
     while doc and len(line) < _VERSION_WALK_LIMIT:
         vid = str(doc.get("id") or "")
@@ -5101,14 +5878,18 @@ def _version_line(db: Database, head: Dict[str, Any]):
             break
         seen.add(vid)
         line.append(doc)
-        parent = doc.get("parent_id")
-        doc = get_raw_artifact(db, parent) if parent else None
+        parent = str(doc.get("parent_id") or "")
+        doc = None
+        if parent:
+            doc = by_id.get(parent)
+            if doc is None:
+                doc = (get_raw_artifacts(db, [parent]) or {}).get(parent)
     return line, bool(doc) and len(line) >= _VERSION_WALK_LIMIT
 
 
 def _visible(auth: AuthContext, version_id: str, db: Database, memo: dict) -> bool:
     try:
-        check_access(auth, version_id, "read", db, grant_memo=memo)
+        check_access(auth, version_id, "read", db, read_memo=memo)
         return True
     except HTTPException:
         return False
@@ -5128,34 +5909,108 @@ def _title_of(doc: Dict[str, Any]) -> Optional[str]:
     return str(title) if title is not None else None
 
 
+def _summary_title(doc: Dict[str, Any]) -> Optional[str]:
+    """A version's title for a list: its sealed fields opened on a copy, its body not read. A
+    title this reader cannot open is `None`, as in other lists, and the version is still listed."""
+    from mantle.db.doc_boundary import unseal_content_fields
+    out = dict(doc)
+    try:
+        unseal_content_fields(out)
+        return _title_of(out)
+    except Exception:  # noqa: BLE001 — one unreadable version must not fail the listing
+        logger.debug("versions: title of %s not opened", doc.get("id"), exc_info=True)
+        return None
+
+
 def _visible_versions(db: Database, auth: AuthContext, head: Dict[str, Any]):
     """The line back from `head` as the versions `auth` can read, each summarised, and whether the
-    walk limit cut it short. The head is listed unchecked: the caller has already read it."""
+    walk limit cut it short. The head is listed unchecked: the caller has already read it. The
+    older versions' access checks share one read memo, seeded with the rows the walk read and
+    filled by `prefetch_access`, as other list pages do."""
     line, cut = _version_line(db, head)
-    memo: dict = {}
+    older = {str(d.get("id")): d for d in line[1:]}
+    memo: dict = {"doc": dict(older)}
+    prefetch_access(auth, list(older), db, read_memo=memo)
     items = []
     for i, doc in enumerate(line):
         vid = str(doc.get("id"))
         if i and not _visible(auth, vid, db, memo):
             continue
-        opened = _opened(doc)
         items.append(VersionSummary(
             id=vid, parent_id=doc.get("parent_id"), current=(i == 0),
-            title=_title_of(opened), modified_time=doc.get("modified_time"),
+            title=_summary_title(doc), modified_time=doc.get("modified_time"),
             modified_by=doc.get("modified_by")).model_dump())
     return items, cut
 
 
 def _version_of(db: Database, artifact_id: str, version_id: str):
-    """`(head, version)` when `version_id` is on `artifact_id`'s line, else 404."""
+    """`(head, version)` when `version_id` is a version of `artifact_id` (the head itself, or a row
+    under the head's root), else 404. The version is read by its id, not found by walking the
+    line."""
+    from mantle.db.backend import get_raw_artifact
     head = _find_artifact(db, artifact_id)
     if not head:
         raise HTTPException(status_code=404, detail="Not found")
-    line, _ = _version_line(db, head)
-    version = next((d for d in line if str(d.get("id")) == version_id), None)
-    if version is None:
+    if str(head.get("id")) == version_id:
+        return head, head
+    version = get_raw_artifact(db, version_id)
+    root = str(head.get("root_id") or head.get("id"))
+    if not version or str(version.get("root_id") or version.get("id")) != root:
         raise HTTPException(status_code=404, detail="Not found")
     return head, version
+
+
+@router.put("/{artifact_id}/retention",
+    summary="Set when an artifact expires",
+    description=(
+        "Sets the time the expiry run erases the artifact, as a delete erases it: every version, "
+        "its content blobs, embeddings, edges and index entries. The run goes hourly, so an "
+        "expired artifact is erased within the hour. `expires_at: null` clears it. Needs `delete` "
+        "on the artifact, since an expiry is a delete set for later."
+    ),
+    responses=_errors(401, 403, 404, 500, ok=RetentionResponse),
+)
+async def set_retention(
+    artifact_id: Annotated[str, Path(description=_ARTIFACT_PARAM)],
+    body: RetentionRequest,
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    if not auth.user_id:
+        raise HTTPException(status_code=401, detail="User identification required")
+    await offload_sync(check_access, auth, artifact_id, "delete", store_db)
+    from mantle.services import retention
+    doc = await offload_sync(retention.set_expiry, store_db, auth.user_id, artifact_id, body.expires_at)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    return {"id": artifact_id, "expires_at": doc.get("expires_at")}
+
+
+@router.post("/{artifact_id}/versions/prune",
+    summary="Erase earlier versions beyond a count",
+    description=(
+        "Keeps the newest `keep` earlier versions and erases the rest, as a delete erases: the "
+        "row, its edges and each content blob no version still references. The artifact and its "
+        "current version stay. Needs `delete` on the artifact."
+    ),
+    responses=_errors(401, 403, 404, 500, ok=PruneVersionsResponse),
+)
+async def prune_versions(
+    artifact_id: Annotated[str, Path(description=_ARTIFACT_PARAM)],
+    body: PruneVersionsRequest,
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    if not auth.user_id:
+        raise HTTPException(status_code=401, detail="User identification required")
+    await offload_sync(check_access, auth, artifact_id, "delete", store_db)
+    if not await offload_sync(_find_artifact, store_db, artifact_id):
+        raise HTTPException(status_code=404, detail="Not found")
+    from mantle.services import artifact_erasure
+    counts = await offload_sync(artifact_erasure.prune_versions, store_db, artifact_id, body.keep)
+    _, destroyed, _, kept = _delete_counts({"erased": counts})
+    return {"id": artifact_id, "kept_versions": int(counts.get("kept_versions") or 0),
+            "destroyed": destroyed, "kept": kept}
 
 
 @router.get("/{artifact_id}/versions",
@@ -5204,15 +6059,11 @@ async def read_version(
 def _restore_would_widen(db: Database, version_id: str, artifact_id: str) -> bool:
     """Whether restoring would show the version's content to someone it is denied to: a deny on
     the version's own id, held by a principal who can read the artifact now."""
-    from mantle.db import lattice_api
-    from mantle.entities.grant import grant_is_deny
-    for grant in lattice_api.get_grants_for_collection(db, version_id):
-        if getattr(grant, "state", "active") != "active" or not grant_is_deny(grant):
+    from mantle.search.mantle.lightcone import LightConeResolver
+    for holder, kind in LightConeResolver(db).holders(version_id, "read", "deny"):
+        if kind != "user":
             continue
-        if not getattr(grant, "can_read", False) or grant.grantee_type != "user":
-            continue
-        reader = AuthContext(principal_id=grant.grantee_id, principal_type="user",
-                             user_id=grant.grantee_id)
+        reader = AuthContext(principal_id=holder, principal_type="user", user_id=holder)
         if _visible(reader, artifact_id, db, {}):
             return True
     return False
@@ -5256,3 +6107,154 @@ async def restore_version(
     return await update_artifact(
         artifact_id=artifact_id, auth=auth, store_db=store_db,
         body=UpdateArtifactRequest(content=old.get("content") or "", context=context))
+
+
+# ---------- Streams: segments appended to an artifact, then finalised ----------
+#
+# A live transcript grows for an hour or more, an append every few seconds. Each append is a
+# SEGMENT: a member of the stream artifact with its own text, its own times and its own vector,
+# written like any member, so it is indexed and found on its own and the stream is never
+# rewritten, re-hashed or re-embedded by an append. The stream is the unit a reader sees: every
+# segment's recall hit names it as `collection_id`. The first append marks the stream
+# `context.stream.state: "open"`, so a client that crashes mid-stream leaves a readable artifact
+# marked open, its segments in order. Finalise joins the segments in order into the stream's
+# content once, and fixes its hash.
+
+#: The content type of a segment: its text, as plain text.
+SEGMENT_CONTENT_TYPE = "text/plain"
+
+
+class AppendSegmentRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1_000_000,
+                      description="The segment's text, stored as the segment's content.")
+    start: Optional[float] = Field(None, ge=0, description="Seconds from the stream's start.")
+    end: Optional[float] = Field(None, ge=0, description="Seconds from the stream's start.")
+    vector: Optional[List[float]] = Field(
+        None, description="The segment's own embedding. Requires `space_id`.")
+    space_id: Optional[str] = Field(None, description="The space `vector` is in.")
+
+
+class StreamFinalised(BaseModel):
+    id: str = Field(..., description="The stream artifact.")
+    stream: Dict[str, Any] = Field(
+        ..., description="`{state: \"final\", segments, sha256}`: the stream's record, as its "
+                         "context now holds it.")
+
+
+class FinaliseStreamRequest(BaseModel):
+    vector: Optional[List[float]] = Field(
+        None, description="An embedding of the whole stream, for the stream artifact itself.")
+    space_id: Optional[str] = Field(None, description="The space `vector` is in.")
+
+
+def _context_of(doc: dict) -> dict:
+    ctx = (doc or {}).get("context")
+    if isinstance(ctx, str):
+        try:
+            ctx = json.loads(ctx or "{}")
+        except ValueError:
+            ctx = {}
+    return dict(ctx) if isinstance(ctx, dict) else {}
+
+
+async def _stream_doc(artifact_id: str, auth, store_db) -> dict:
+    doc = await read_artifact(artifact_id=artifact_id, response=None, auth=auth, store_db=store_db)
+    return doc if isinstance(doc, dict) else doc.model_dump()
+
+
+async def _stream_head(artifact_id: str, auth, store_db) -> dict:
+    """The stream as an append needs it: its id, root and context, under the same read check as
+    `read_artifact`. Not the full read: that counts the stream's members and works out the
+    caller's actions on it, a cost that grows with every segment and that an append, made every
+    few seconds for an hour, does not use."""
+    await offload_sync(check_access, auth, artifact_id, "read", store_db)
+    doc = await offload_sync(_find_artifact, store_db, artifact_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Not found")
+    return _normalize_artifact_doc(doc)
+
+
+@router.post(
+    "/{artifact_id}/segments",
+    status_code=status.HTTP_201_CREATED,
+    summary="Append a segment to a stream",
+    responses=_errors(400, 401, 403, 404, 409, 500, created=ArtifactResponse),
+)
+async def append_segment(
+    artifact_id: Annotated[str, Path(description=_ARTIFACT_PARAM)],
+    request: Request,
+    response: Response,
+    body: AppendSegmentRequest,
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    """Append one segment to the stream `artifact_id`: a member holding `text`, its times and its
+    own vector. The stream itself is not rewritten; the first append marks it
+    `context.stream.state: "open"`. A finalised stream refuses appends (409)."""
+    stream = await _stream_head(artifact_id, auth, store_db)
+    ctx = _context_of(stream)
+    state = (ctx.get("stream") or {}).get("state") if isinstance(ctx.get("stream"), dict) else None
+    if state == "final":
+        raise HTTPException(status_code=409, detail="the stream is finalised; it takes no appends")
+    if body.start is not None and body.end is not None and body.end < body.start:
+        raise HTTPException(status_code=400, detail="a segment's end is before its start")
+    segment = {k: v for k, v in (("start", body.start), ("end", body.end)) if v is not None}
+    made = await create_artifact(
+        request=request, response=response, auth=auth, store_db=store_db,
+        body=CreateArtifactRequest(
+            container_id=stream.get("root_id") or stream.get("id") or artifact_id,
+            content=body.text, content_type=SEGMENT_CONTENT_TYPE,
+            context=json.dumps({"segment": segment}),
+            vector=body.vector, space_id=body.space_id))
+    if state != "open":
+        ctx["stream"] = {"state": "open"}
+        await update_artifact(artifact_id=artifact_id, auth=auth, store_db=store_db,
+                              body=UpdateArtifactRequest(context=json.dumps(ctx)))
+    return made
+
+
+def _segment_texts(store_db, stream_id: str) -> tuple:
+    """The stream's segments' texts, in append order."""
+    rows = [r for r in store.iter_collection_artifacts(store_db, stream_id,
+                                                       relationship=lambda r: not r, decrypt=True)
+            if "segment" in _context_of(r)]
+    return [str(r.get("id") or "") for r in rows], [r.get("content") for r in rows]
+
+
+@router.post(
+    "/{artifact_id}/finalise",
+    summary="Finalise a stream",
+    responses=_errors(401, 403, 404, 500, ok=StreamFinalised),
+)
+async def finalise_stream(
+    artifact_id: Annotated[str, Path(description=_ARTIFACT_PARAM)],
+    request: Request,
+    body: FinaliseStreamRequest = FinaliseStreamRequest(),
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    """Join the stream's segments, in append order, into its content, and fix its hash:
+    `context.stream` becomes `{state: "final", segments: N, sha256}`, the SHA-256 of that
+    content, and is returned with the stream's id. Finalising a finalised stream changes
+    nothing and returns the same."""
+    import hashlib
+
+    stream = await _stream_doc(artifact_id, auth, store_db)
+    ctx = _context_of(stream)
+    if isinstance(ctx.get("stream"), dict) and ctx["stream"].get("state") == "final":
+        return {"id": str(stream.get("id") or artifact_id), "stream": ctx["stream"]}
+    stream_id = stream.get("root_id") or stream.get("id") or artifact_id
+    ids, texts = await offload_sync(_segment_texts, store_db, stream_id)
+    parts = []
+    for seg_id, text in zip(ids, texts):
+        if text is None:
+            text = (await _stream_doc(seg_id, auth, store_db)).get("content") or ""
+        parts.append(text)
+    content = "\n".join(parts)
+    ctx["stream"] = {"state": "final", "segments": len(parts),
+                     "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest()}
+    await update_artifact(
+        artifact_id=artifact_id, auth=auth, store_db=store_db,
+        body=UpdateArtifactRequest(content=content, context=json.dumps(ctx),
+                                   vector=body.vector, space_id=body.space_id))
+    return {"id": str(stream.get("id") or artifact_id), "stream": ctx["stream"]}

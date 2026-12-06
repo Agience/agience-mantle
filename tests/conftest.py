@@ -16,10 +16,14 @@ _os.environ.setdefault("MANTLE_AUTHORITY_LEDGER", "off")
 for _name in ("EMAIL_PROVIDER", "PLATFORM_EMAIL_ADDRESS", "GMAIL_OAUTH_CLIENT_ID",
               "GMAIL_OAUTH_CLIENT_SECRET", "GMAIL_OAUTH_REFRESH_TOKEN"):
     _os.environ.pop(_name, None)
+_os.environ.pop("MANTLE_SERVER_LOCK", None)
+_os.environ.pop("MANTLE_SERVER_LOCK_PARENT", None)
 del _os
 
 import itertools
 import uuid
+
+import sys
 
 import pytest
 from typing import AsyncGenerator
@@ -104,15 +108,6 @@ def _reset_acting_principal():
         _acting.reset(token)
 
 
-@pytest.fixture(autouse=True)
-def _settle_the_light_cone_shadow():
-    """Let a light-cone shadow check finish inside the test that started it, so it never reads a
-    store or a patch the next test owns."""
-    yield
-    from mantle.search.mantle.lightcone import shadow_settle
-    shadow_settle()
-
-
 @pytest.fixture(autouse=True, scope="session")
 def _init_test_encryption_key():
     """Initialize the platform KEK with a test value, so the key oracle and the
@@ -146,6 +141,30 @@ def _init_test_jwt_keys():
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     ).decode()
     _km._key_id = "test"
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _a_server_lock_of_this_test_process():
+    """Each test process holds its own server lock: an app a test starts takes it for the life of
+    the process, and parallel workers beside one default store would refuse each other's start.
+    Only this process's lookup moves; a store a test starts in a subprocess keeps its lock beside
+    its own lattice. A test about the lock passes its path or sets `MANTLE_SERVER_LOCK_PATH`."""
+    import os
+    import tempfile
+
+    from mantle.services import server_lock
+
+    beside_the_lattice = server_lock.default_path
+    mine = os.path.join(tempfile.gettempdir(), "mantle-test-%d.server.lock" % os.getpid())
+
+    def default_path() -> str:
+        if (os.getenv(server_lock.PATH_SETTING) or "").strip():
+            return beside_the_lattice()
+        return mine
+
+    server_lock.default_path = default_path
+    yield
+    server_lock.default_path = beside_the_lattice
 
 
 @pytest.fixture(scope="session")
@@ -254,6 +273,7 @@ def _install_test_service_identity_and_authority(_test_trust_keys, _test_keys_ba
     (_P(keys_dir) / "mantle.private.pem").write_text(
         keys["mantle"].private_bytes(
             _ser.Encoding.PEM, _ser.PrivateFormat.TraditionalOpenSSL, _ser.NoEncryption()).decode())
+    (_P(keys_dir) / "mantle.private.pem").chmod(0o600)   # the server refuses a readable key
     (_P(keys_dir) / "instance.uuid").write_text("11111111-1111-4111-8111-111111111111")
     try:
         from mantle.services.oidc import reset_oidc_verifier
@@ -482,6 +502,7 @@ def pytest_runtest_protocol(item, nextitem):
     from _pytest.runner import runtestprotocol
 
     item.ihook.pytest_runtest_logstart(nodeid=item.nodeid, location=item.location)
+    fds_before = _fds.count() if _FDS_WATCHED else 0
     started = _time.time()
     reports = runtestprotocol(item, nextitem=nextitem, log=False)
 
@@ -497,10 +518,94 @@ def pytest_runtest_protocol(item, nextitem):
                 _race.RESCUES.append((item.nodeid, len(moved)))
             reports = second
 
+    if _FDS_WATCHED:
+        _fds.record(item.nodeid, fds_before, _fds.count())
     for r in reports:
         item.ihook.pytest_runtest_logreport(report=r)
     item.ihook.pytest_runtest_logfinish(nodeid=item.nodeid, location=item.location)
     return True
+
+
+# ── background mints end with their test ─────────────────────────────────────────────────────────
+# Creating a collection mints its key on a background thread (`content_crypto.mint_holder_key`).
+# Left running past its test, that thread reads a store the test has already let go of, and a
+# SQLite statement on a released store can take the whole worker down with a segfault rather than
+# fail one test (xdist: "worker 'gw0' crashed"). So every test's mints are joined right after its
+# body, before its fixtures are torn down.
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    yield
+    # A test may stand a fake in for the module; only the real one has mints to wait for.
+    wait = getattr(sys.modules.get("mantle.services.content_crypto"), "wait_minted", None)
+    if callable(wait):
+        wait(30.0)
+
+
+# ── the open-descriptor check ────────────────────────────────────────────────────────────────────
+# A test that leaves a store, a log or a socket open runs its process towards the descriptor limit,
+# and the tests at the tail then fail with "Too many open files". `fd_watch` counts the descriptors
+# around each test and fails the process that ends past its baseline, naming the tests that grew.
+from . import fd_watch as _fds  # noqa: E402
+
+_FDS_WATCHED = _fds.available()
+
+
+@pytest.fixture(autouse=True)
+def _no_descriptor_leaks():
+    """Fails the test at whose end its process first holds more than `fd_watch.LIMIT` open
+    descriptors past its baseline, once per process, so the report is written before the process
+    reaches its descriptor limit and every later test with it."""
+    yield
+    if _FDS_WATCHED:
+        report = _fds.verdict(_OPENED)
+        if report:
+            pytest.fail(report, pytrace=False)
+
+
+def _track_opened(cls):
+    """Record every instance of `cls` in `_OPENED`, so the test that opened it can close it."""
+    init = cls.__init__
+
+    @functools.wraps(init)
+    def __init__(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        _OPENED.add(self)
+
+    cls.__init__ = __init__
+
+
+import functools  # noqa: E402
+import weakref  # noqa: E402
+
+from mantle.db.seq import LatticeConn as _LatticeConn  # noqa: E402
+from mantle.search.mantle.sse.sqlite_stores import SqlitePostingStore as _PostingStore  # noqa: E402
+
+#: Every live store file: a lattice store or a local search index. Weak, so a dropped store leaves.
+_OPENED: "weakref.WeakSet" = weakref.WeakSet()
+_track_opened(_LatticeConn)
+_track_opened(_PostingStore)
+
+
+@pytest.fixture(autouse=True)
+def _close_the_stores_a_test_opened(_no_descriptor_leaks):
+    """Close every live store file that holds a connection, in every thread, when a test ends.
+
+    Fixtures open a store on a temporary path and drop it, but a store keeps one connection per
+    thread and the server's worker threads outlive the test, so the connections stay open until the
+    process ends. A store an earlier test built can also be reopened by a later one through a cache
+    that still holds it, so the check covers every live store, not only those built in this test.
+    Closing is safe for a store something still holds: its next use opens a new connection.
+
+    It asks for `_no_descriptor_leaks` so that it closes before the count is taken: pytest orders
+    autouse fixtures by name, not by where they are defined. All of a file's connections have to
+    close for its descriptors to go: while one connection to a file is open, SQLite keeps the
+    descriptors of the closed ones, because closing them would drop the open one's locks."""
+    yield
+    for store in list(_OPENED):
+        if str(getattr(store, "path", "")).startswith(":memory:"):
+            continue
+        if len(store._opened):
+            store.close()
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config):

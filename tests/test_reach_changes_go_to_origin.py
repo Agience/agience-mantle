@@ -447,6 +447,7 @@ def test_with_no_authority_installed_nothing_is_journaled(db, person):
     ("lattice", "", "record"), ("lattice", "record", "record"), ("lattice", "off", "off"),
 ])
 def test_the_mode_follows_the_custody(monkeypatch, custody, setting, expected):
+    monkeypatch.setenv("ORIGIN_URI", "http://origin.test")
     monkeypatch.setenv("MANTLE_MASTER_KEY_CUSTODY", custody)
     monkeypatch.setenv(authority_ledger.MODE_SETTING, setting)
     assert authority_ledger.mode() == expected
@@ -484,6 +485,31 @@ def test_the_client_binds_its_token_to_the_entry_and_the_proof(monkeypatch):
     assert claims["body_sha256"] == oc.entry_digest(entry) and "bootstrap" not in claims
     assert claims["proof_sha256"] == oc.entry_digest(proof)
     assert seen["x-acting-credential"] == "alice-token" and b'"proof"' in seen["body"]
+
+
+def test_the_bootstrap_client_binds_its_token_to_the_whole_list(monkeypatch):
+    from mantle.clients import origin_key_share_client as oc
+
+    signed, seen = [], {}
+    monkeypatch.setattr(oc.peer_signing, "sign_service_jwt",
+                        lambda **kw: signed.append(kw) or "svc")
+
+    def handler(req):
+        seen.update(req.headers)
+        seen["path"] = req.url.path
+        return httpx.Response(200, json={"receipts": [RECEIPT, RECEIPT]})
+
+    c = oc.OriginShareCustodian("http://origin.test",
+                                client=httpx.Client(transport=httpx.MockTransport(handler)))
+    entries = [reach_journal.root_entry("p"), reach_journal.root_entry("q")]
+    assert len(c.submit_bootstrap_entries(entries, credential="boot")) == 2
+    claims = signed[0]["additional_claims"]
+    assert claims["htu"] == "/internal/authority/entries/bootstrap" and claims["bootstrap"] is True
+    assert claims["body_sha256"] == oc.entry_digest(entries)
+    assert seen["path"] == "/internal/authority/entries/bootstrap"
+    assert seen["x-acting-credential"] == "boot"
+    with pytest.raises(ValueError):
+        c.submit_bootstrap_entries([], credential="boot")
 
 
 def test_origin_s_refusal_reaches_the_caller_with_its_reason(monkeypatch):
@@ -634,6 +660,17 @@ def test_accepting_a_held_change_is_the_co_signed_change(db, threshold, person):
                                "propagate": None}]
 
 
+def test_a_held_change_accepted_while_another_write_lands_is_written(db, threshold, person):
+    from mantle.services import held_reach
+
+    db.graph.add_edges([_peer_edge("C1", "m-1")], stamp_rev=False)        # held, no ledger yet
+    origin = _install(OriginWithAWriterMeanwhile(db, lambda n: db.artifacts.put_artifact(
+        {"id": f"plain-{n}", "state": "live"})), "enforce")
+    held_reach.accept(db, held_reach.list_held(db)[0]["id"])
+    assert _edge(db, "C1", "m-1") is not None and held_reach.list_held(db) == []
+    assert db.artifacts.get_artifact("plain-1") and origin.compensations == []
+
+
 def test_a_refused_acceptance_stays_held(db, threshold, person):
     from mantle.services import held_reach
 
@@ -782,22 +819,116 @@ def test_a_change_that_keeps_conflicting_is_refused_with_nothing_written(db, per
     assert len(origin.compensations) >= seq.COSIGN_ATTEMPTS
 
 
-def test_a_write_block_is_replayed_only_if_nothing_else_committed(db, person):
-    """A caller's own write block that changes reach: its statements are replayed after Origin
-    co-signs, and only if no other connection committed meanwhile."""
-    from mantle.db.seq import ReachChangeConflict
+def test_a_write_block_that_changes_reach_and_is_not_co_signed_is_refused(db, person):
+    """A caller's own write block that changes reach must be a co-signed store call
+    (`cosigned_write`): any other is refused with nothing written and nothing asked of Origin,
+    so a block that cannot be run again is caught where it is written."""
+    from mantle.db.seq import UncosignedReachChange
 
+    db.artifacts.put_artifact({"id": "C1", "state": "live"})
+    origin = _install(FakeOrigin(), "enforce")
+    with pytest.raises(UncosignedReachChange, match="cosigned_write"):
+        with db.graph.db.write():
+            db.artifacts.put_artifact({"id": "plain-1", "state": "live"})
+            db.graph.add_edges([("C1", "m-1", "contains", {"is_origin": 1})])
+    assert _edge(db, "C1", "m-1") is None and db.artifacts.get_artifact("plain-1") is None
+    assert origin.entries == [] and origin.compensations == []
+    with db.graph.db.write():                                       # no reach: written
+        db.artifacts.put_artifact({"id": "plain-2", "state": "live"})
+    assert db.artifacts.get_artifact("plain-2")
+
+
+def test_a_co_signed_write_block_is_written_though_another_write_lands(db, person):
+    """The same block through `cosigned_write`: an unrelated write landing while Origin is asked
+    neither refuses it nor makes it ask again."""
     db.artifacts.put_artifact({"id": "C1", "state": "live"})
     origin = _install(OriginWithAWriterMeanwhile(db, lambda n: db.artifacts.put_artifact(
         {"id": f"plain-{n}", "state": "live"})), "enforce")
-    with pytest.raises(ReachChangeConflict):
+
+    def block():
         with db.graph.db.write():
             db.graph.add_edges([("C1", "m-1", "contains", {"is_origin": 1})])
-    assert _edge(db, "C1", "m-1") is None and origin.compensations
-    with db.graph.db.write():                                       # nothing meanwhile now
-        db.graph.add_edges([("C1", "m-2", "contains", {"is_origin": 1})])
-    assert _edge(db, "C1", "m-2") is not None
-    assert reach_journal.receipt_of_row(db.graph.db.read(), "edge:C1 m-2") is not None
+
+    la.cosigned_write(db, block)
+    assert _edge(db, "C1", "m-1") is not None and db.artifacts.get_artifact("plain-1")
+    assert reach_journal.receipt_of_row(db.graph.db.read(), "edge:C1 m-1") is not None
+    assert [e["kind"] for e in origin.entries] == ["edge.add"] and origin.compensations == []
+
+
+@pytest.mark.parametrize("rules", [False, True], ids=["plain", "on_create"])
+def test_an_artifact_created_while_another_write_lands_is_written(db, person, monkeypatch, rules):
+    """`create_artifact` writes the artifact and announces it in one transaction (`_announce`).
+    Its creation edge changes reach, so the transaction is co-signed as a single store call is: an
+    unrelated write landing while Origin is asked neither fails it nor makes it ask again."""
+    from mantle.entities.artifact import Artifact as ArtifactEntity
+    from mantle.services import on_create
+
+    if rules:
+        monkeypatch.setattr(on_create, "rules_for", lambda entity: {"x": "y"})
+        monkeypatch.setattr(on_create, "apply_on_create", lambda db, entity, rules: [])
+    db.artifacts.put_artifact({"id": "C1", "state": "live"})
+    origin = _install(OriginWithAWriterMeanwhile(db, lambda n: db.artifacts.put_artifact(
+        {"id": f"plain-{n}", "state": "live"})), "enforce")
+    la.create_artifact(db, ArtifactEntity(id="m-1", root_id="m-1", collection_id="C1",
+                                          created_by="alice", state=ArtifactEntity.STATE_LIVE))
+    assert db.artifacts.get_artifact("m-1") and db.artifacts.get_artifact("plain-1")
+    assert _edge(db, "C1", "m-1") is not None
+    assert reach_journal.receipt_of_row(db.graph.db.read(), "edge:C1 m-1") is not None
+    assert [e["kind"] for e in origin.entries] == ["edge.add"] and origin.compensations == []
+
+
+def test_a_stamped_create_is_written_though_its_own_stamp_writes_the_store(db, person, monkeypatch):
+    """A create whose rule writes the store as part of it (a number taken from a provider, which
+    writes the provider's counter) is one co-signed store call: its own side write is not counted
+    as a concurrent change, another writer landing while Origin is asked does not refuse it, and
+    the counter moves once, with the create."""
+    import json
+
+    from mantle.entities.artifact import Artifact as ArtifactEntity
+    from mantle.services import on_create
+
+    db.artifacts.put_artifact({"id": "P1", "state": "live", "context": json.dumps({"last": 0})})
+
+    def take_a_number(_db, entity, rules):
+        doc = _db.artifacts.get_artifact("P1")
+        last = json.loads(doc["context"])["last"]
+        on_create._write_provider(_db, doc, {"last": last + 1}, True)
+        return []
+
+    monkeypatch.setattr(on_create, "rules_for", lambda entity: {"number": {"on_create": {}}})
+    monkeypatch.setattr(on_create, "apply_on_create", take_a_number)
+    db.artifacts.put_artifact({"id": "C1", "state": "live"})
+    origin = _install(OriginWithAWriterMeanwhile(db, lambda n: db.artifacts.put_artifact(
+        {"id": f"plain-{n}", "state": "live"})), "enforce")
+    la.create_artifact(db, ArtifactEntity(id="m-1", root_id="m-1", collection_id="C1",
+                                          created_by="alice", state=ArtifactEntity.STATE_LIVE))
+    assert db.artifacts.get_artifact("m-1") and db.artifacts.get_artifact("plain-1")
+    assert json.loads(db.artifacts.get_artifact("P1")["context"])["last"] == 1, \
+        "the counter moved once, with the create"
+    assert [e["kind"] for e in origin.entries] == ["edge.add"] and origin.compensations == []
+
+
+def test_an_if_match_update_that_changes_reach_while_another_write_lands_is_written(db, person):
+    """A PATCH with If-Match runs its check and its update in one transaction. When the update
+    changes reach, that transaction is co-signed as one store call: an unrelated write landing
+    while Origin is asked does not refuse it."""
+    from types import SimpleNamespace
+
+    from mantle.routers.artifacts_router import _write_if_match
+
+    db.artifacts.put_artifact({"id": "C1", "state": "live"})
+    db.artifacts.put_artifact({"id": "m-1", "state": "live"})
+    tag = la.version_tag(db, "m-1")
+    origin = _install(OriginWithAWriterMeanwhile(db, lambda n: db.artifacts.put_artifact(
+        {"id": f"plain-{n}", "state": "live"})), "enforce")
+
+    def place():
+        db.graph.add_edges([("C1", "m-1", "contains", {"is_origin": 1})])
+        return SimpleNamespace(id="m-1")
+
+    out, _ = _write_if_match(db, "m-1", tag, place)
+    assert out.id == "m-1" and _edge(db, "C1", "m-1") is not None
+    assert db.artifacts.get_artifact("plain-1") and origin.compensations == []
 
 
 # -- third review: confirmation, same-connection writes, a 409 that is not ours ------------------
@@ -829,11 +960,10 @@ def test_a_committed_change_is_confirmed_and_one_not_heard_is_told_again(db, per
     assert origin.confirmed == [1, 2]
 
 
-def test_a_same_connection_write_while_origin_is_asked_is_caught(db, person):
-    """A write on this very connection between the reservation and the commit moves the store's
-    write mark, so a replayed block is refused rather than written over it."""
-    from mantle.db.seq import ReachChangeConflict
-
+def test_a_same_connection_write_while_origin_is_asked_does_not_refuse_a_co_signed_block(
+        db, person):
+    """A write on this very connection between the first run and the commit is a write like any
+    other: the co-signed block runs again, checks what it depends on, and is written."""
     db.artifacts.put_artifact({"id": "C1", "state": "live"})
 
     class SameThread(FakeOrigin):
@@ -842,12 +972,14 @@ def test_a_same_connection_write_while_origin_is_asked_is_caught(db, person):
                 db.artifacts.put_artifact({"id": "same-thread", "state": "live"})
             return super().submit_entry(entry, **kw)
 
-    origin = _install(SameThread(), "enforce")
-    with pytest.raises(ReachChangeConflict):
+    def block():
         with db.graph.db.write():
             db.graph.add_edges([("C1", "m-1", "contains", {"is_origin": 1})])
-    assert _edge(db, "C1", "m-1") is None and db.artifacts.get_artifact("same-thread")
-    assert origin.compensations
+
+    origin = _install(SameThread(), "enforce")
+    la.cosigned_write(db, block)
+    assert _edge(db, "C1", "m-1") is not None and db.artifacts.get_artifact("same-thread")
+    assert len(origin.entries) == 1 and origin.compensations == []
 
 
 class OriginAnswering409(FakeOrigin):
@@ -1321,3 +1453,41 @@ def test_an_entry_the_feed_leaves_unapplied_is_still_an_alarm(db, person, caplog
     with caplog.at_level(logging.ERROR):
         assert authority_ledger.verify_with_origin(db, origin) is False
     assert any("diverges" in r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR)
+
+
+@pytest.mark.parametrize("env, stored, expected", [
+    (None, False, "off"),                       # nothing named: the bare default is no authority
+    ("", False, "off"),                         # named empty: no authority
+    ("http://origin.test", False, "record"),
+    (None, True, "record"),                     # a stored branding.origin_uri row names one
+])
+def test_a_node_that_names_no_authority_records_for_none(monkeypatch, env, stored, expected):
+    from mantle import config
+    monkeypatch.setenv("MANTLE_MASTER_KEY_CUSTODY", "lattice")
+    monkeypatch.delenv(authority_ledger.MODE_SETTING, raising=False)
+    monkeypatch.delenv("AUTHORITY_ISSUER", raising=False)
+    if env is None:
+        monkeypatch.delenv("ORIGIN_URI", raising=False)
+    else:
+        monkeypatch.setenv("ORIGIN_URI", env)
+    monkeypatch.setattr(config, "ORIGIN_URI",
+                        "http://localhost:8080" if env is None else env, raising=False)
+    monkeypatch.setattr(config, "_AUTHORITY_DECLARED_IN_STORE", stored, raising=False)
+    assert authority_ledger.mode() == expected
+
+
+def test_a_node_that_names_no_authority_asks_origin_nothing(monkeypatch):
+    from mantle import config
+    from mantle.clients.origin_client import OriginClient
+    from mantle.clients.origin_key_share_client import OriginShareCustodian
+    monkeypatch.delenv("ORIGIN_URI", raising=False)
+    monkeypatch.delenv("AUTHORITY_ISSUER", raising=False)
+    monkeypatch.setattr(config, "ORIGIN_URI", "http://localhost:8080", raising=False)
+    monkeypatch.setattr(config, "_AUTHORITY_DECLARED_IN_STORE", False, raising=False)
+    client = OriginClient()
+    assert not client.enabled
+    assert client.get_operator_id() is None
+    with pytest.raises(ValueError, match="no Origin is configured"):
+        OriginShareCustodian()
+    monkeypatch.setenv("ORIGIN_URI", "http://localhost:8080")
+    assert OriginClient().enabled, "an Origin named in the environment is called, default or not"

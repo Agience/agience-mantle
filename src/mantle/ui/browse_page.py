@@ -27,7 +27,6 @@ setting is missing, rather than showing a button that fails at the IdP.
 """
 from __future__ import annotations
 
-import html as _html
 import json
 
 from mantle import config

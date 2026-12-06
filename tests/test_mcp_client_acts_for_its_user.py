@@ -265,8 +265,7 @@ class TestEveryOtherPrincipalTypeIsUnchanged:
             grantee_id="hash", granted_by="user-123", can_read=True, state="active",
         )
         with patch("mantle.services.grant_key_service.authenticate", return_value=root), \
-             patch("mantle.services.grant_key_service.resolve", return_value=[root]), \
-             patch("mantle.services.grant_key_service.touch"):
+             patch("mantle.services.grant_key_service.resolve", return_value=[root]):
             ctx = resolve_auth(token="agk_key", store_db=MagicMock())
 
         assert (ctx.principal_id, ctx.principal_type, ctx.user_id, ctx.actor) == (
@@ -310,7 +309,7 @@ class TestItWidensNothing:
             return [users_grant] if grantee_id == USER else []
 
         with patch("mantle.db.backend.get_active_grants_for_grantee", side_effect=_by_grantee), \
-             patch("mantle.db.backend.list_origin_descendants", return_value=[]), \
+             patch("mantle.db.backend.list_cone_descendants", return_value=[]), \
              patch("mantle.services.context_service.reach") as reach:
             reach.return_value = MagicMock(ids=frozenset())
             resolver = LightConeResolver(db)
@@ -335,7 +334,7 @@ class TestItWidensNothing:
         with patch("mantle.db.backend.get_active_grants_for_grantee",
                    side_effect=lambda _db, grantee_id, grantee_type: (
                        [grant] if grantee_id == USER else [])), \
-             patch("mantle.db.backend.list_origin_descendants", return_value=[]), \
+             patch("mantle.db.backend.list_cone_descendants", return_value=[]), \
              patch("mantle.services.context_service.reach") as reach:
             reach.return_value = MagicMock(ids=frozenset())
             resolver = LightConeResolver(db)
@@ -352,17 +351,19 @@ class TestItWidensNothing:
         from mantle.services.dependencies import check_access
         from fastapi import HTTPException
 
-        def _lookup(_db, grantee_id, resource_id):
+        def _lookup(_db, grantee_id=None, **_kind):
             seen.append(grantee_id)
             return []
 
         with patch("mantle.db.backend.get_raw_artifact", return_value={"_key": "art-1"}), \
              patch("mantle.db.backend.get_origin_parent", return_value=None), \
-             patch("mantle.db.backend.get_active_grants_for_principal_resource",
-                   side_effect=_lookup), \
+             patch("mantle.db.backend.get_active_grants_for_grantee", side_effect=_lookup), \
              patch("mantle.services.audit_service.record_access"):
             with pytest.raises(HTTPException):
                 check_access(auth, "art-1", "read", MagicMock())
 
-        assert seen and set(seen) == {USER}, "the access decision is made against the user"
+        # The commons is asked too (`access.is_made_public`): a publicity read, not a principal.
+        from mantle.db.access import PUBLIC_PRINCIPAL
+        assert seen and set(seen) - {PUBLIC_PRINCIPAL} == {USER}, (
+            "the access decision is made against the user")
         assert CLIENT not in seen

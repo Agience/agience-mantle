@@ -23,16 +23,27 @@ has seeded has none. Until one is loaded:
 Every one of those is a node reporting itself healthy. `--action inspect` below is how you tell
 the two states apart before anything depends on the answer.
 
-Run as `python -m mantle.system.manage_anchors --action <action>`. KEYS_DIR must already hold a
-keyset — every action runs as the platform system principal, which is derived from it.
+Run as `mantle-anchors` (`mantle.scripts.anchors`: load, replace, show, drop, against
+`--data-dir`), or as `python -m mantle.system.manage_anchors --action <action>`. KEYS_DIR must
+already hold a keyset — every action runs as the platform system principal, which is derived from it.
 
 Actions
 -------
 load     Admit an AnchorSet from its single-file JSON form (`--path`), preserving every anchor
          id. Verifies each id against its own content and refuses the file whole if any
          disagrees. Idempotent — re-running writes nothing.
-inspect  Show the current live AnchorSet (count, model, fingerprint, sample anchors), or report
-         that this node has none.
+inspect  Show each live AnchorSet (count, model, fingerprint, sample anchors), the default space
+         first, or report that this node has none. `--space` shows one.
+drop     Stop serving one space (`--space`): its set is no longer loaded, its geometry row goes
+         and its cells are deleted. Refused for the default space.
+
+Several spaces
+--------------
+A node serves one AnchorSet per embedding space, up to MANTLE_MAX_SPACES (default 2). Loading a
+set in a new space adds it beside the others; a query picks the set by its `space_id`, and a
+call that names none reads MANTLE_DEFAULT_SPACE (else the first set loaded). A re-embed with no
+downtime: load the new space's set, write each artifact's vector in the new space (the old one
+stays), set MANTLE_DEFAULT_SPACE to the new space, then `--action drop --space OLD`.
 
 """
 
@@ -45,6 +56,7 @@ from mantle.search.anchors import (
     get_anchor_repo,
     get_live_anchorset,
 )
+from mantle.search.anchors import store as anchor_store
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)s  %(message)s", datefmt="%H:%M:%S"
@@ -94,7 +106,16 @@ def action_replace(path: str, dry_run: bool) -> None:
     except (OSError, ValueError) as e:
         raise SystemExit(f"REFUSED: {path} is not a readable AnchorSet file: {e}") from None
 
-    repo = get_anchor_repo()
+    served = anchor_store.live_spaces()
+    if aset.model_id in served and aset.model_id != anchor_store._first_space:
+        repo = get_anchor_repo(aset.model_id)
+    elif aset.model_id in served or len(served) <= 1:
+        # The first set's space, or a node with one space at most: the first collection.
+        repo = get_anchor_repo()
+    else:
+        raise SystemExit(
+            f"REFUSED: this node serves {', '.join(served)}, and {aset.model_id!r} is none of "
+            f"them. `replace` changes one served space's set; `load` adds a space.")
     before = repo.count()
     logger.info("AnchorSet in %s: %d anchors, model=%s, dim=%d", path, len(aset), aset.model_id,
                 aset.dim)
@@ -163,29 +184,44 @@ def action_load(path: str, dry_run: bool) -> None:
         logger.info("[DRY-RUN] verified; nothing written.")
         return
 
-    repo = get_anchor_repo()
-    before = repo.count()
+    held = get_live_anchorset(aset.model_id)
+    before = len(held) if held is not None else 0
 
     def _progress(done: int, total: int) -> None:
         logger.info("  ... %d/%d anchors", done, total)
 
     try:
-        repo.bulk_add(aset.anchors, progress=_progress)
+        anchor_store.save_live_anchorset(aset, progress=_progress)
     except AnchorSetCorrupt as e:
         raise SystemExit(f"REFUSED: {e}") from None
+    except anchor_store.TooManySpaces as e:
+        raise SystemExit(f"REFUSED: {e}") from None
 
-    from mantle.search.anchors import reset_anchorset
-    reset_anchorset()
-    after = repo.count()
-    logger.info("Loaded: %d anchors in the store (%d new). Ids preserved from the file.",
-                after, after - before)
-    logger.info("Send queries with space_id=%s; any other space is refused by name.",
-                aset.model_id)
+    loaded = get_live_anchorset(aset.model_id)
+    after = len(loaded) if loaded is not None else 0
+    logger.info("Loaded: %d anchors in space %s (%d new). Ids preserved from the file.",
+                after, aset.model_id, after - before)
+    logger.info("This node serves: %s (default %s).", ", ".join(anchor_store.live_spaces()),
+                anchor_store.default_space())
+    logger.info("Send queries with space_id=%s; a space this node does not serve is refused by "
+                "name.", aset.model_id)
     logger.info("Reindex so already-stored artifacts reach the vector cells.")
 
 
-def action_inspect(_dry_run: bool) -> None:
-    aset = get_live_anchorset()
+def action_inspect(_dry_run: bool, space: str = None) -> None:
+    spaces = [space] if space else anchor_store.live_spaces()
+    if not spaces:
+        _inspect_one(None)
+    for sp in spaces:
+        _inspect_one(sp)
+
+
+def _inspect_one(space) -> None:
+    aset = get_live_anchorset(space)
+    if aset is None and space:
+        logger.info("This node serves no AnchorSet in space %s. It serves: %s.", space,
+                    ", ".join(anchor_store.live_spaces()) or "none")
+        return
     if aset is None:
         # The answer an operator came here for, so it states the consequence rather than only
         # the fact: "no AnchorSet" alone reads as inventory, and the thing worth knowing is
@@ -198,7 +234,9 @@ def action_inspect(_dry_run: bool) -> None:
                     "wrote, then reindex. That route preserves the anchor ids, which are the "
                     "cluster ids; POST /artifacts assigns a fresh uuid4 and cannot.")
         return
-    logger.info("Live AnchorSet: %d anchors, model=%s, dim=%d", len(aset), aset.model_id, aset.dim)
+    default = " (the default space)" if aset.model_id == anchor_store.default_space() else ""
+    logger.info("Live AnchorSet: %d anchors, model=%s, dim=%d%s", len(aset), aset.model_id,
+                aset.dim, default)
     logger.info("  queries must arrive with space_id=%s and dim=%d", aset.model_id, aset.dim)
     # The fingerprint is the whole reason two operators can compare nodes at all: it is a hash
     # over the anchor ids, so it says "same coordinate system" or "not" without either node
@@ -206,7 +244,7 @@ def action_inspect(_dry_run: bool) -> None:
     fp = _fingerprint(aset)
     logger.info("  fingerprint %s", fp)
     from mantle.search.anchors import indexed_geometry
-    rec = indexed_geometry()
+    rec = indexed_geometry(aset.model_id if aset.model_id != anchor_store._first_space else None)
     if not rec:
         logger.info("  cells: no indexing geometry recorded — nothing has been indexed under any "
                     "AnchorSet on this node yet.")
@@ -229,6 +267,69 @@ def action_inspect(_dry_run: bool) -> None:
         logger.info("  ... and %d more", len(aset) - len(shown))
 
 
+def action_drop(space: str, dry_run: bool) -> None:
+    """Stop serving `space` and delete its cells, in both index segments."""
+    if not space:
+        raise SystemExit("--space is required for drop: the space_id of the set to drop.")
+    aset = get_live_anchorset(space)
+    if aset is None:
+        raise SystemExit(f"REFUSED: this node serves no space {space!r}; it serves "
+                         f"{', '.join(anchor_store.live_spaces()) or 'none'}.")
+    if space == anchor_store.default_space():
+        raise SystemExit(f"REFUSED: {space!r} is the default space. Set "
+                         f"{anchor_store.DEFAULT_SPACE_ENV} to another served space first.")
+    clusters = {a.anchor_id for a in aset.anchors}
+    if dry_run:
+        logger.info("[DRY-RUN] would drop space %s (%d anchors) and delete its cells.", space,
+                    len(aset))
+        return
+    anchor_store.drop_space(space)
+    deleted = purge_cells(clusters)
+    logger.info("Dropped space %s: its %d anchors no longer route, and %d cells were deleted. "
+                "This node serves: %s.", space, len(aset), deleted,
+                ", ".join(anchor_store.live_spaces()))
+
+
+def purge_cells(clusters) -> int:
+    """Delete every cell whose cluster is in `clusters`, in every collection and both segments.
+    The cells of a dropped space are routed by no anchor, so nothing reads them."""
+    from mantle.db.backend import COLLECTION_ARTIFACTS, iter_documents
+    from mantle.entities.artifact import Artifact as ArtifactEntity
+    from mantle.search.mantle.principal import resolve_cell_principal
+    from mantle.search.mantle.wiring import VALID_SEGMENTS, _build_cell_store
+    from mantle.services.dependencies import get_store_db
+
+    db_gen = get_store_db()
+    db = next(db_gen)
+    try:
+        collections = set()
+        for artifact in iter_documents(db, ArtifactEntity, COLLECTION_ARTIFACTS, {},
+                                       unreadable="skip", denied="omit"):
+            collections.add(artifact.collection_id or artifact.id)
+        owners = {}
+        for cid in collections:
+            if cid:
+                principal = resolve_cell_principal(db, cid)
+                if principal:
+                    owners[cid] = principal
+    finally:
+        try:
+            next(db_gen)
+        except StopIteration:
+            pass
+    deleted = 0
+    for segment in VALID_SEGMENTS:
+        cells = _build_cell_store(segment)
+        if cells is None:
+            continue
+        for cid, principal in owners.items():
+            for cluster in cells.list_clusters(principal, cid):
+                if cluster in clusters:
+                    cells.delete(principal, cid, cluster)
+                    deleted += 1
+    return deleted
+
+
 def main() -> None:
     # `--help` is where an operator meets this tool, and the module docstring is the only place
     # that says what an AnchorSet is for and what is dark without one. Handing it to argparse
@@ -240,7 +341,7 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "--action", choices=["load", "replace", "inspect"], required=True,
+        "--action", choices=["load", "replace", "inspect", "drop"], required=True,
         help=(
             "load: admit an AnchorSet file (--path), ids preserved and verified. "
             "inspect: whether this node has a live AnchorSet at all — the semantic arm is off "
@@ -248,6 +349,7 @@ def main() -> None:
         ),
     )
     parser.add_argument("--path", help="AnchorSet JSON to admit (load).")
+    parser.add_argument("--space", help="The space_id to inspect or drop.")
     parser.add_argument(
         "--dry-run", action="store_true",
         help="load: verify the file and report it without writing anything.",
@@ -263,7 +365,9 @@ def main() -> None:
         elif args.action == "load":
             action_load(args.path, args.dry_run)
         elif args.action == "inspect":
-            action_inspect(args.dry_run)
+            action_inspect(args.dry_run, args.space)
+        elif args.action == "drop":
+            action_drop(args.space, args.dry_run)
 
 
 if __name__ == "__main__":

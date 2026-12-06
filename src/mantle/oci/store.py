@@ -4,14 +4,14 @@ The blobs go in under the names they already have. `shard.content.put_content` a
 at `cas/sha256(plaintext)` — which is the OCI digest with a different prefix — so ingesting an image
 is not a conversion, it is a move. `oci.address` does the renaming and nothing hashes twice.
 
-Idempotent for free, as a property of content addressing rather than a feature: `put_content`
-skips a ref the store already holds. Re-ingesting an unchanged image writes nothing;
+Idempotent for free, as a property of content addressing rather than a feature: `store_content`
+skips a ref the store already holds and says so. Re-ingesting an unchanged image writes nothing;
 ingesting a rebuild writes only the layers that actually changed; and the same image ingested
 independently into two separate stores arrives at the identical digest in both — which is what makes
 "foundation and subdomain run the same artifact" provable rather than asserted, without either node
 reading the other's store.
 
-`put_content` / `get_content` are a matched pair and both are used. `put_content` hands the store
+`store_content` / `get_content` are a matched pair and both are used. `store_content` hands the store
 Fernet ciphertext addressed by the plaintext's hash; `get_content` decrypts on the way out. Reaching
 past them — to `content_store.put` directly, or to the tiered reader that verifies plaintext — mixes
 two encryption models on one object, which `sqlite_store` warns about in the store bundle's own
@@ -20,14 +20,31 @@ comments. One pair in, the same pair out.
 The store is not a place to put an unverified blob. Everything here takes blobs that
 `oci.layout.read_layout` has already hashed and checked. That ordering is the security property:
 this module never sees a digest it has not been given evidence for.
+
+A blob is stored whole, because the content layer hashes and encrypts one object at a time, so it
+is read into memory first. `shard.content.max_content_bytes` (`MANTLE_MAX_CONTENT_BYTES`) caps
+that read: a larger blob is refused with `BlobTooLarge` before more than the cap is held.
 """
 from __future__ import annotations
 
-from typing import Dict, List, NamedTuple
+from typing import Dict, List, NamedTuple, Optional
 
 from mantle.oci.address import digest_to_ref
 from mantle.oci.layout import Blob, Image, blob_bytes
-from mantle.shard.content import get_content, put_content
+from mantle.shard.content import content_size, get_content, max_content_bytes, store_content
+
+
+class BlobTooLarge(ValueError):
+    """A blob larger than this node accepts. `status_code` is 413 so a caller that answers over
+    HTTP gives the refusal its usual meaning; the message names the size and the cap."""
+    status_code = 413
+
+    def __init__(self, digest: str, size: int, limit: int):
+        self.digest, self.size, self.limit = digest, size, limit
+        super().__init__(
+            "blob %s is larger than the %d bytes this node accepts (it is at least %d bytes). "
+            "Set MANTLE_MAX_CONTENT_BYTES higher, up to 2**31 - 1, to accept it."
+            % (digest, limit, size))
 
 
 class IngestedBlob(NamedTuple):
@@ -81,7 +98,7 @@ def ingest_image(content_store, keys_dir, image: Image, *, repository: str) -> I
 
     out: List[IngestedBlob] = []
     for blob in list(image.blobs[1:]) + [manifest_blob]:
-        # The repository IS the collection [John, 2026-08-24] — the mapping `oci/__init__.py` has
+        # The repository IS the collection — the mapping `oci/__init__.py` has
         # stated from the start ("repository == a collection"), now supplied rather than implied.
         # Threaded from `ingest_image`'s own argument, so the blobs of an image land in the
         # collection named by the same string the ImageRecord records.
@@ -95,14 +112,8 @@ def ingest_image(content_store, keys_dir, image: Image, *, repository: str) -> I
 
 def _put(content_store, keys_dir, blob: Blob, *, collection: str) -> IngestedBlob:
     ref = digest_to_ref(blob.digest)
-    already = _has(content_store, ref)
-    if already:
-        # Skipped, and SAID so rather than silently. "0 blobs written" on a rebuild is the expected
-        # answer for an unchanged image and an alarming one for a changed image — the caller can
-        # only tell those apart if this is reported.
-        return IngestedBlob(blob.digest, ref, blob.size, blob.media_type, stored=False)
-    body = b"".join(blob_bytes(blob))
-    got_ref, size = put_content(content_store, keys_dir, body, collection=collection)
+    body = _read_capped(blob, max_content_bytes())
+    got_ref, size, stored = store_content(content_store, keys_dir, body, collection=collection)
     if got_ref != ref:
         # Cannot happen unless the two address spaces have diverged — which is exactly the failure
         # that would otherwise be invisible, so it is checked rather than assumed.
@@ -110,14 +121,26 @@ def _put(content_store, keys_dir, blob: Blob, *, collection: str) -> IngestedBlo
             "the store addressed this blob as %s but its OCI digest is %s — the content address "
             "and the digest have diverged, and promotion by digest is no longer meaningful"
             % (got_ref, ref))
-    return IngestedBlob(blob.digest, ref, size, blob.media_type, stored=True)
+    # A skipped blob is reported as `stored=False` rather than silently. "0 blobs written" on a
+    # rebuild is the expected answer for an unchanged image and an alarming one for a changed
+    # image, and the caller can only tell those apart if this is reported.
+    return IngestedBlob(blob.digest, ref, size, blob.media_type, stored=stored)
 
 
-def _has(content_store, ref: str) -> bool:
-    try:
-        return bool(content_store.exists(ref))
-    except Exception:
-        return False
+def _read_capped(blob: Blob, limit: int) -> bytes:
+    """The blob's bytes, refused with `BlobTooLarge` past `limit`. The verified size is checked
+    first, and a running total while reading holds the cap even if the file has grown since it was
+    verified. The store re-hashes what it is given, so a changed file cannot land under the digest."""
+    if blob.size > limit:
+        raise BlobTooLarge(blob.digest, blob.size, limit)
+    chunks: List[bytes] = []
+    total = 0
+    for chunk in blob_bytes(blob):
+        total += len(chunk)
+        if total > limit:
+            raise BlobTooLarge(blob.digest, total, limit)
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def read_blob(content_store, keys_dir, digest: str, *, collection: str | None = None) -> bytes:
@@ -134,3 +157,9 @@ def read_blob(content_store, keys_dir, digest: str, *, collection: str | None = 
     scopes and nothing was passed, rather than reading from a scope nobody named.
     """
     return get_content(content_store, keys_dir, digest_to_ref(digest), collection=collection)
+
+
+def blob_size(content_store, digest: str) -> Optional[int]:
+    """A blob's plaintext length by its OCI digest, without reading or decrypting it, or None when
+    the store cannot tell without a read. What a `HEAD /v2/<name>/blobs/<digest>` answers from."""
+    return content_size(content_store, digest_to_ref(digest))

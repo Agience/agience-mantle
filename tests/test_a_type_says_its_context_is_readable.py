@@ -21,9 +21,23 @@ def test_a_flagged_type_seals_its_title_alone():
 
 def test_an_unflagged_type_seals_its_whole_context():
     type_offers.set_definitions({})
-    assert not type_offers.readable_context(ISSUER)
-    assert _keys(ISSUER) == ["issuer", "title"]
+    assert not type_offers.readable_context(NOTE)
     assert _keys(NOTE) == ["issuer", "title"]
+
+
+def test_mantles_own_configuration_types_are_readable_with_no_definition_published():
+    """A shard that runs no Crystal holds no type definitions, and still reads the issuers it verifies
+    tokens against, the anchors and crosswalks it routes recall by, and the subscriptions it delivers."""
+    type_offers.set_definitions({})
+    for ct in (ISSUER, "application/vnd.agience.anchor+json", "application/vnd.agience.crosswalk+json",
+               "application/vnd.agience.subscription+json"):
+        assert type_offers.readable_context(ct), ct
+    assert _keys(ISSUER) == ["title"]
+
+
+def test_a_published_definition_still_decides_for_one_of_mantles_own_types():
+    type_offers.set_definitions({ISSUER: {"content_type": ISSUER, "readable_context": False}})
+    assert _keys(ISSUER) == ["issuer", "title"]
 
 
 def test_the_flag_is_inherited_and_a_nearer_type_may_withdraw_it():

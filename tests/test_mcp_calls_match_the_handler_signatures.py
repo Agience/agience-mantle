@@ -30,21 +30,27 @@ import io
 import pytest
 
 from mantle.routers import artifacts_router as artifacts
+from mantle.routers import grants_router as grants
 from mantle.routers import mcp_router
+
+#: The handler modules mcp_router calls into, by the name it imports each under.
+MODULES = {"artifacts": artifacts, "grants": grants}
 
 
 def _direct_calls():
-    """Every `artifacts.<handler>(...)` call in mcp_router, with the keywords it passes."""
+    """Every `artifacts.<handler>(...)` and `grants.<handler>(...)` call in mcp_router, with the
+    module, the keywords it passes."""
     src = io.open(inspect.getsourcefile(mcp_router), encoding="utf-8").read()
     out = []
     for node in ast.walk(ast.parse(src)):
         if not isinstance(node, ast.Call):
             continue
         f = node.func
-        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "artifacts":
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in MODULES:
             if any(k.arg is None for k in node.keywords):
                 continue  # `**kwargs` — cannot be checked statically
-            out.append((f.attr, {k.arg for k in node.keywords}, len(node.args), node.lineno))
+            out.append((f.attr, {k.arg for k in node.keywords}, len(node.args), node.lineno,
+                        f.value.id))
     return out
 
 
@@ -56,9 +62,9 @@ def test_the_seam_is_not_empty():
 
 @pytest.mark.parametrize("call", _direct_calls(), ids=lambda c: "%s:L%d" % (c[0], c[3]))
 def test_every_direct_call_supplies_every_defaultless_parameter(call):
-    name, kwargs, n_positional, lineno = call
-    handler = getattr(artifacts, name, None)
-    assert handler is not None, "mcp_router calls artifacts.%s, which does not exist" % name
+    name, kwargs, n_positional, lineno, module = call
+    handler = getattr(MODULES[module], name, None)
+    assert handler is not None, "mcp_router calls %s.%s, which does not exist" % (module, name)
 
     params = list(inspect.signature(handler).parameters.values())
     required = [p.name for p in params
@@ -67,6 +73,6 @@ def test_every_direct_call_supplies_every_defaultless_parameter(call):
     supplied = set(kwargs) | {p.name for p in params[:n_positional]}
     missing = [r for r in required if r not in supplied]
     assert not missing, (
-        "mcp_router.py:%d calls artifacts.%s without %s — these have no default, so this is a "
+        "mcp_router.py:%d calls %s.%s without %s — these have no default, so this is a "
         "TypeError the moment the tool is used. The REST route still works; only the MCP surface "
-        "breaks, and only at call time." % (lineno, name, missing))
+        "breaks, and only at call time." % (lineno, module, name, missing))

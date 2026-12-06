@@ -1,6 +1,6 @@
 """Rotate the KEK (the node's `encryption.key`): re-wrap and re-seal what it holds, then scrub.
 
-WHY. John, 2026-11-02 (review 10): every key from the era when services ran as root rotates at
+WHY. Review 10: every key from the era when services ran as root rotates at
 cutover, the KEK among them, since a root process could read it. The KEK wraps every stored key and
 seals the node's own fields, so replacing the file alone would leave all of them unreadable.
 

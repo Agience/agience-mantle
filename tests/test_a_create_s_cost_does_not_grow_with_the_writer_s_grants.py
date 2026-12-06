@@ -56,7 +56,7 @@ def test_a_create_reads_as_many_grants_at_the_fortieth_child_as_at_the_fifth(tmp
     assert late == early, (early, late)
 
 
-def test_reaches_each_decides_every_action_as_reaches_does(tmp_path, monkeypatch):
+def test_a_create_s_reach_decides_every_action_as_the_key_check_does(tmp_path, monkeypatch):
     db = real_node(tmp_path, monkeypatch)
     with acting_as(USER, principal_type="user"):
         col = ws.create_container(db, USER, content_type=WORKSPACE_CONTENT_TYPE, name="Board").id
@@ -64,7 +64,9 @@ def test_reaches_each_decides_every_action_as_reaches_does(tmp_path, monkeypatch
     verifier = LightConeGrantVerifier(db, ttl_s=0)
     for target in (col, child.root_id or child.id):
         for who in (USER, "u-stranger"):
-            each = verifier.reaches_each(who, "user", target, ACTIONS)
-            assert each == {a: verifier._reaches(who, "user", target, a) for a in ACTIONS}
-    assert all(verifier.reaches_each(USER, "user", col, ACTIONS).values())
-    assert not any(verifier.reaches_each("u-stranger", "user", col, ACTIONS).values())
+            each = ws._reach(db, who, target)
+            assert each == {a: verifier.authorized(requester_id=who, requester_type="user",
+                                                    principal_id=USER, collection_id=target,
+                                                    action=a) for a in ACTIONS}
+    assert all(ws._reach(db, USER, col).values())
+    assert not any(ws._reach(db, "u-stranger", col).values())

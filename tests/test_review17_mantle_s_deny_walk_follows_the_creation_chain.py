@@ -1,5 +1,5 @@
-"""Review 17, M2: Mantle's deny walk follows the whole creation chain whatever each edge conducts,
-as Origin's `Reach.denies` does (review 16), so Mantle's own gate, the one a cached cell's
+"""Review 17, M2: a deny reaches down the whole creation chain whatever each edge conducts, in the
+diamond resolver's cone, as Origin's `Reach.denies` does (review 16), so Mantle's own gate, the one a cached cell's
 plaintext is served on, refuses what Origin refuses. Under threshold custody a cell served from
 the cache also asks the store's verdict (Origin's, memoized 30 s)."""
 # ruff: noqa: F811
@@ -34,7 +34,8 @@ def test_a_deny_above_a_narrowed_edge_holds_in_mantle_s_gate(node):
         la.add_artifact_to_collection(db, w, c, origin=True, propagate=["create"])
         la.create_grant(db, _grant("g-cc", CAROL, c, ("read",)))
         la.create_grant(db, _grant("g-deny-cw", CAROL, w, ("read",), effect="deny"))
-    assert oracle._verifier._denied(CAROL, "user", c, "read") is True
+    from mantle.search.mantle.lightcone import LightConeResolver
+    assert LightConeResolver(db).visible_of(CAROL, [c], "read") == set()
     with acting_as(CAROL, principal_type="user"):
         with pytest.raises(o.GrantDenied):
             oracle.authorize(c, c, o.KeyRequest(requester_id=CAROL, purpose=o.KeyPurpose.GRANT,
@@ -55,12 +56,16 @@ def test_a_cached_cell_asks_the_store_s_verdict(monkeypatch):
             asked.append("verdict")
 
     class _Cache:
-        def get(self, *a):
+        def get(self, *a, **k):
             return [("chunk", 1)]
+
+    class _Cells:
+        def get(self, *a, **k):
+            return b"the sealed cell"
 
     loader = engine.MantleQueryEngine
     obj = loader.__new__(loader)
-    obj._oracle, obj._cache = _Oracle(), _Cache()
+    obj._oracle, obj._cache, obj._cells = _Oracle(), _Cache(), _Cells()
     req = o.KeyRequest(requester_id="x", purpose=o.KeyPurpose.GRANT, action="read")
     out = obj._load_cell("p", "c", "k", req)
     assert asked == ["authorize", "verdict"] and out[0] == [("chunk", 1)]

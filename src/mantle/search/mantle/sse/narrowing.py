@@ -70,6 +70,7 @@ from __future__ import annotations
 
 from mantle.search.mantle.sse.keys import collection_sse_key
 import logging
+import time
 from typing import (
     Any,
     Callable,
@@ -296,16 +297,63 @@ class TokenNarrower:
             return {}
 
         found: Dict[str, Coverage] = {}
-        for principal_id, collection_ids in scope.items():
-            for artifact_id, cover in self._owner_ids(
-                principal_id, collection_ids, stems, is_phrase=is_phrase,
-                request=request,
-            ).items():
-                held = found.get(artifact_id)
-                found[artifact_id] = cover if held is None else Coverage(
-                    max(held.stems, cover.stems), max(held.bigrams, cover.bigrams),
-                    tuple(dict.fromkeys(held.matched + cover.matched)),
-                )
+        from mantle.search.mantle.oracle import one_read
+        # Each stage's time goes to the log, so a slow search on a node names the stage it spent
+        # its time in, not only that it was slow.
+        clock = [time.perf_counter()]
+
+        def lap() -> float:
+            now = time.perf_counter()
+            took, clock[0] = now - clock[0], now
+            return took
+
+        laps: Dict[str, float] = {}
+        with one_read():
+            # Which of every owner's collections this reader may open, settled once by the
+            # diamond resolver for the whole request, where each collection's key check walked
+            # its own chain: a reader of thousands of collections, each its own owner, paid that
+            # walk thousands of times.
+            ready = getattr(self._oracle, "ready_collections", None)
+            if ready is not None:
+                ready(getattr(request, "requester_id", None),
+                      getattr(request, "requester_type", "principal"),
+                      sorted(set().union(*scope.values())))
+            laps["ready"] = lap()
+            # Then every collection's key, side by side: under threshold custody each key not
+            # cached is a round trip to Origin, and opened one after another below they held a
+            # search's first run after a start (or after the key cache's time-to-live) for many
+            # seconds. The opens below still check each key; they find it cached.
+            from mantle.search.mantle.sse.keys import _accepts_collection
+            open_keys = getattr(self._oracle, "open_collection_keys", None)
+            if open_keys is not None and _accepts_collection(self._oracle):
+                open_keys([(p, c) for p, cs in scope.items() for c in sorted(cs)], request)
+            laps["keys"] = lap()
+            # Every owner's keys, then every owner's postings for this query in a few statements
+            # (`_prefetch_across`): a reader of thousands of collections, each its own owner, read
+            # them one owner at a time, two statements each, and a process that had just started
+            # paid every one of them against a cold store.
+            opened = {principal_id: self._open_owner(principal_id, collection_ids, request)
+                      for principal_id, collection_ids in scope.items()}
+            laps["open"] = lap()
+            pres = self._prefetch_across(opened, stems, is_phrase=is_phrase)
+            laps["prefetch"] = lap()
+            for principal_id, owner_opened in opened.items():
+                pre = (pres.get(principal_id) if pres is not None
+                       else self._prefetch(principal_id, owner_opened, stems, is_phrase=is_phrase))
+                for artifact_id, cover in self._owner_match(
+                    principal_id, owner_opened, stems, is_phrase=is_phrase, pre=pre,
+                ).items():
+                    held = found.get(artifact_id)
+                    found[artifact_id] = cover if held is None else Coverage(
+                        max(held.stems, cover.stems), max(held.bigrams, cover.bigrams),
+                        tuple(dict.fromkeys(held.matched + cover.matched)),
+                    )
+            laps["match"] = lap()
+        logger.info(
+            "MANTLE-SSE narrowing: %d owners, %d collections, %d matched; %s",
+            len(scope), sum(len(cs) for cs in scope.values()), len(found),
+            " ".join("%s=%.2fs" % kv for kv in laps.items()),
+        )
         return found
 
     # ------------------------------------------------------------------
@@ -321,6 +369,15 @@ class TokenNarrower:
         is_phrase: bool,
         request: Any,
     ) -> Dict[str, Coverage]:
+        """Membership within one owner's indexes: its keys opened, its postings read, matched."""
+        opened = self._open_owner(principal_id, authorized_collections, request)
+        pre = self._prefetch(principal_id, opened, stems, is_phrase=is_phrase)
+        return self._owner_match(principal_id, opened, stems, is_phrase=is_phrase, pre=pre)
+
+    def _open_owner(self, principal_id: str, authorized_collections: set[str],
+                    request: Any) -> list:
+        """`[(collections, key)]` for each of the owner's collections this reader opens a key
+        for."""
         # Postings are keyed per collection, so each authorized collection is opened under its own
         # key and searched on its own. A collection whose key this caller cannot open, or that
         # has none (never written), contributes nothing; no other collection's key is asked for.
@@ -329,23 +386,44 @@ class TokenNarrower:
         from mantle.search.mantle.sse.keys import _accepts_collection
         from mantle.search.mantle.threshold_custody import ShareRefused
 
-        found: Dict[str, Coverage] = {}
+        from mantle.search.mantle.oracle import one_read
+
         # A provider with one key per principal (an embedding consumer's) is probed once, over all
         # the collections, exactly as before; entries are filtered to the authorized set.
         groups = ([{c} for c in sorted(authorized_collections)]
                   if _accepts_collection(self._oracle) else [set(authorized_collections)])
-        for group in groups:
-            collection_id = sorted(group)[0]
-            try:
-                key = collection_sse_key(self._oracle, principal_id, request, collection_id)
-            except (MasterKeyMissing, KeyCustodyDenied, ShareRefused):
-                # Not written, not granted, or refused by Origin: the same answer, this
-                # collection contributes nothing and the others are still searched.
-                logger.debug("SSE narrowing: collection %s of %s opens no key here; skipping",
-                             collection_id, principal_id)
-                continue
+        opened = []
+        with one_read():
+            # Each collection's key is checked against the reader's grants on its chain. What
+            # those checks read of the store is read first for every collection at once, so a
+            # reader of thousands of collections pays a few statements here, not several per
+            # collection.
+            prefetch = getattr(self._oracle, "prefetch", None)
+            if prefetch is not None and len(groups) > 1:
+                prefetch(getattr(request, "requester_id", principal_id),
+                         getattr(request, "requester_type", "principal"),
+                         [sorted(g)[0] for g in groups])
+            for group in groups:
+                collection_id = sorted(group)[0]
+                try:
+                    key = collection_sse_key(self._oracle, principal_id, request, collection_id)
+                except (MasterKeyMissing, KeyCustodyDenied, ShareRefused):
+                    # Not written, not granted, or refused by Origin: the same answer, this
+                    # collection contributes nothing and the others are still searched.
+                    logger.debug("SSE narrowing: collection %s of %s opens no key here; "
+                                 "skipping", collection_id, principal_id)
+                    continue
+                opened.append((group, key))
+        return opened
+
+    def _owner_match(self, principal_id: str, opened: list, stems: Sequence[str], *,
+                     is_phrase: bool, pre: Optional[dict]) -> Dict[str, Coverage]:
+        """Membership within the owner's opened indexes, from the postings in `pre` (read by
+        `_prefetch` or `_prefetch_across`), or one token at a time when there are none."""
+        found: Dict[str, Coverage] = {}
+        for group, key in opened:
             for artifact_id, cover in self._collection_ids(
-                    principal_id, key, group, stems, is_phrase=is_phrase).items():
+                    principal_id, key, group, stems, is_phrase=is_phrase, pre=pre).items():
                 held = found.get(artifact_id)
                 found[artifact_id] = cover if held is None else Coverage(
                     max(held.stems, cover.stems), max(held.bigrams, cover.bigrams),
@@ -361,8 +439,10 @@ class TokenNarrower:
         stems: Sequence[str],
         *,
         is_phrase: bool,
+        pre: Optional[dict] = None,
     ) -> Dict[str, Coverage]:
-        """Membership within one collection's index, under its key."""
+        """Membership within one collection's index, under its key. `pre` holds the owner's
+        postings for this query, read by `_prefetch`."""
 
         # No owner-index accelerator. It earns its risk only when every probe below is an `open()`
         # on a file store — 4,520 of them for a ten-term query over 194 owners, mostly misses — so
@@ -385,7 +465,7 @@ class TokenNarrower:
         if is_phrase and len(stems) >= 2:
             for bigram in _stem_bigrams(list(stems)):
                 bigram_ids = self._ids_for_term(
-                    principal_id, owner_sse_key, bigram, authorized_collections,
+                    principal_id, owner_sse_key, bigram, authorized_collections, pre=pre,
                 )
                 if not bigram_ids:
                     return {}
@@ -410,7 +490,7 @@ class TokenNarrower:
         matched: Dict[str, list] = {}
         for stem in stems:
             stem_ids = self._ids_for_term(
-                principal_id, owner_sse_key, stem, authorized_collections,
+                principal_id, owner_sse_key, stem, authorized_collections, pre=pre,
             )
             for artifact_id in stem_ids:
                 stem_hits[artifact_id] = stem_hits.get(artifact_id, 0) + 1
@@ -442,12 +522,14 @@ class TokenNarrower:
         owner_sse_key: bytes,
         term: str,
         authorized_collections: set[str],
+        *,
+        pre: Optional[dict] = None,
     ) -> Set[str]:
         """Artifact ids carrying ``term`` in any searched field, within the collection set."""
         ids: Set[str] = set()
         for field_long in self._fields:
             bt = blind_token(owner_sse_key, _LONG_TO_SHORT[field_long], term)
-            for entry in self._entries(principal_id, owner_sse_key, bt):
+            for entry in self._entries(principal_id, owner_sse_key, bt, pre=pre):
                 if str(entry.get("collection_id", "")) not in authorized_collections:
                     continue
                 artifact_id = entry.get("artifact_id")
@@ -455,8 +537,57 @@ class TokenNarrower:
                     ids.add(str(artifact_id))
         return ids
 
+    def _prefetch(self, principal_id: str, opened, stems: Sequence[str], *,
+                  is_phrase: bool) -> Optional[dict]:
+        """The owner's posting rows for every token this query asks under each opened key, read
+        by the store's batched reads (`get_entries_many`, `get_postings_many`): a handful of
+        statements whatever the number of collections. None when the store has no batched read,
+        and each token is then read on its own."""
+        many = getattr(self._postings, "get_entries_many", None)
+        if many is None or not opened:
+            return None
+        terms = self._query_terms(stems, is_phrase=is_phrase)
+        tokens = [blind_token(key, _LONG_TO_SHORT[f], term)
+                  for _group, key in opened for term in terms for f in self._fields]
+        entries = many(principal_id, tokens)
+        legacy_many = getattr(self._postings, "get_postings_many", None)
+        missing = [bt for bt in tokens if bt not in entries]
+        legacy = legacy_many(principal_id, missing) if (legacy_many and missing) else None
+        return {"entries": entries, "legacy": legacy}
+
+    def _query_terms(self, stems: Sequence[str], *, is_phrase: bool) -> list:
+        terms = list(stems)
+        if is_phrase and len(stems) >= 2:
+            terms = list(_stem_bigrams(list(stems))) + terms
+        return terms
+
+    def _prefetch_across(self, opened: Dict[str, list], stems: Sequence[str], *,
+                         is_phrase: bool) -> Optional[Dict[str, dict]]:
+        """`_prefetch` for every owner at once: `{principal_id: pre}`, read by the store's
+        cross-owner reads (`get_entries_across`, `get_postings_across`) in a few statements
+        whatever the number of owners. None when the store has no such read, or there is only one
+        owner, and each owner is then read on its own."""
+        across = getattr(self._postings, "get_entries_across", None)
+        if across is None or sum(1 for o in opened.values() if o) < 2:
+            return None
+        terms = self._query_terms(stems, is_phrase=is_phrase)
+        pairs = [(principal_id, blind_token(key, _LONG_TO_SHORT[f], term))
+                 for principal_id, owner_opened in opened.items()
+                 for _group, key in owner_opened for term in terms for f in self._fields]
+        entries = across(pairs)
+        legacy_across = getattr(self._postings, "get_postings_across", None)
+        missing = [pair for pair in pairs if pair not in entries]
+        legacy = legacy_across(missing) if (legacy_across and missing) else None
+        out: Dict[str, dict] = {principal_id: {"entries": {}, "legacy": {} if legacy_across else None}
+                                for principal_id in opened}
+        for (principal_id, bt), rows in entries.items():
+            out[principal_id]["entries"][bt] = rows
+        for (principal_id, bt), blob in (legacy or {}).items():
+            out[principal_id]["legacy"][bt] = blob
+        return out
+
     def _entries(
-        self, principal_id: str, owner_sse_key: bytes, bt: str,
+        self, principal_id: str, owner_sse_key: bytes, bt: str, *, pre: Optional[dict] = None,
     ) -> List[dict]:
         """Decrypted posting entries for one blind token. ``[]`` for a miss and for a blob
         that fails GCM authentication — one unreadable posting list must not fail a recall,
@@ -477,7 +608,9 @@ class TokenNarrower:
         key = posting_mod.derive_posting_key(owner_sse_key, bt)
 
         out: List[dict] = []
-        for artifact_id, collection_id, blob in self._postings.get_entries(principal_id, bt):
+        rows = (pre["entries"].get(bt, ()) if pre is not None
+                else self._postings.get_entries(principal_id, bt))
+        for artifact_id, collection_id, blob in rows:
             try:
                 # The AAD is built from the row key, so the row key has to agree with what the
                 # ciphertext says it is. The key is plaintext and mutable by anyone who can write
@@ -495,7 +628,10 @@ class TokenNarrower:
         if out:
             return out
 
-        blob = self._postings.get_posting(principal_id, bt)
+        if pre is not None and pre.get("legacy") is not None:
+            blob = pre["legacy"].get(bt)
+        else:
+            blob = self._postings.get_posting(principal_id, bt)
         if blob is None:
             return []
         try:

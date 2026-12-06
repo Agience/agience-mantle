@@ -60,7 +60,7 @@ import json
 import logging
 import math
 import re
-from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence
+from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from mantle.search.embeddings import Embeddings
 from mantle.search.field_filters import QueryFilterError
@@ -69,11 +69,12 @@ from mantle.search.field_filters import _title as _title_of
 from mantle.search.field_filters import parse_context
 from mantle.search.types import (
     ORDER_COVERAGE,
+    ORDER_FUSED,
     ORDER_REACH,
     ORDER_RECENCY,
     ORDER_SEMANTIC,
 )
-from mantle.db.constants import state_of
+from mantle.db.constants import STATE_ARCHIVED, STATE_LIVE, state_of
 from mantle.services.acting_principal import KeyCustodyDenied
 
 from ..engine import MantleHit, MantleQueryEngine, SystemicKeyFailure
@@ -82,6 +83,9 @@ from ..lightcone import resolve_authorized_scope
 from ..oracle import KeyPurpose, KeyRequest
 from .narrowing import Coverage, TokenNarrower
 
+#: The context fields that say where an artifact's content lives, when it holds it by reference.
+REFERENCE_FIELDS = ("source_uri", "source_sha256", "content_locator")
+
 logger = logging.getLogger(__name__)
 
 
@@ -89,6 +93,16 @@ logger = logging.getLogger(__name__)
 #: ``SearchQuery.sort``. They are the same word for the same thing — a request for it and a
 #: report of it — so the request vocabulary is not reinvented here.
 SORT_RECENCY = "recency"
+#: The request for :data:`~mantle.search.types.ORDER_FUSED`.
+SORT_FUSED = "fused"
+#: The reciprocal rank fusion constant: a hit's share from one list is ``1/(FUSION_K + rank)``.
+#: 60 is the value the method was published with; it keeps the top few places of one list from
+#: outweighing a hit both lists agree on.
+FUSION_K = 60
+
+
+class FusedNeedsBoth(ValueError):
+    """A fused order asked of a recall that lacks query terms or a query vector."""
 
 
 #: Has this process already said that no AnchorSet is provisioned? Once per process, because
@@ -96,6 +110,31 @@ SORT_RECENCY = "recency"
 #: operator loading one. The alternative is one ERROR and one traceback per query, for as long
 #: as the node runs, describing the install default.
 _warned_unprovisioned = False
+
+
+def _collection_of(doc) -> Optional[str]:
+    """The collection a raw doc belongs to; a root artifact names itself."""
+    collection_id = doc.get("collection_id") or doc.get("_key") or doc.get("id")
+    return str(collection_id) if collection_id else None
+
+
+def _within_scope(predicate, allowed):
+    """``predicate`` met with membership in the ``allowed`` collections.
+
+    ``None`` for ``allowed`` means no scope and returns ``predicate`` unchanged, so an unscoped
+    recall resolves exactly as it would with no scope named. A scope only ever narrows: a doc
+    outside it is dropped whatever ``predicate`` says, and a doc inside it still has to pass
+    ``predicate``.
+    """
+    if allowed is None:
+        return predicate
+
+    def _scoped(doc) -> bool:
+        if _collection_of(doc) not in allowed:
+            return False
+        return predicate is None or bool(predicate(doc))
+
+    return _scoped
 
 
 def _warn_unprovisioned_once() -> None:
@@ -117,8 +156,7 @@ def _warn_unprovisioned_once() -> None:
         "on this node and every text response orders by query coverage (ordering=%r, score = "
         "the count of query stems matched). This is the install default, not a fault, and it "
         "does not change until an operator loads the canonical AnchorSet — see "
-        "mantle.search.anchors.store and `python -m mantle.system.manage_anchors --action "
-        "inspect`. Reported once per process, because the state is the same for every query.",
+        "mantle.search.anchors.store and `mantle-anchors show`. Reported once per process, because the state is the same for every query.",
         ORDER_COVERAGE,
     )
 
@@ -186,8 +224,8 @@ def _narrowing_text(plan: "RecallPlan") -> str:
 class _Ranked(NamedTuple):
     """One artifact that survived narrowing, in the position the result presents it.
 
-    The unit between ordering and hydration. There is no per-arm provenance on it and no fused
-    score, because there is one ranker and nothing to fuse.
+    The unit between ordering and hydration. Only a fused order (``sort="fused"``) carries
+    per-arm provenance: ``rank_lexical`` and ``rank_vector``, its place in each order.
 
     ``score`` is whatever put it here: the cosine on the semantic path, the integer count of
     distinct query stems it matched on the coverage path, and ``None`` on the recency path,
@@ -202,6 +240,8 @@ class _Ranked(NamedTuple):
     collection_id: Optional[str]
     principal_id: Optional[str]
     coverage: Optional[Coverage] = None
+    rank_lexical: Optional[int] = None
+    rank_vector: Optional[int] = None
 
 
 class RecallPlan(NamedTuple):
@@ -218,9 +258,60 @@ class RecallPlan(NamedTuple):
     parsed: object
     predicate: Optional[Callable[[dict], bool]]
     retrieval_text: str
+    #: Narrowings the caller did not write, named as `applied_filters` names theirs.
+    implied: Tuple[str, ...] = ()
 
 
-def plan_recall(query_text: str, *, has_vector: bool = False) -> RecallPlan:
+#: How `applied_filters` names the default that keeps a recall to people's types.
+FOR_PEOPLE = "audience:person (name a type with type: to see others)"
+
+
+def _names_a_type(filters) -> bool:
+    from mantle.search.field_filters import _canonical
+    return any(_canonical(f.field.lower()) == "content_type" and not f.negated for f in filters)
+
+
+def _for_people(predicate):
+    """``predicate`` met with the artifact's type being one a person's (`type_offers.audience`).
+    Each type's answer is read once per recall."""
+    from mantle.services import type_offers
+    seen: Dict[str, bool] = {}
+
+    def keep(doc: dict) -> bool:
+        ct = doc.get("content_type") or ""
+        if ct not in seen:
+            seen[ct] = type_offers.audience(ct) == "person"
+        return seen[ct] and (predicate is None or bool(predicate(doc)))
+    return keep
+
+
+#: The value of an `owner_id` filter that names the caller: `owner_id:me` keeps what the caller
+#: made, so a recall leaves out what the platform seeded and what others shared; `!owner_id:me`
+#: keeps only those.
+OWNER_ME = "me"
+
+
+def _owned_by(filt, caller: Optional[str]):
+    """`filt` with `owner_id:me` resolved to the caller's id; any other filter unchanged."""
+    import dataclasses
+
+    if filt.field not in ("owner_id",) or filt.value.strip().lower() != OWNER_ME:
+        return filt
+    if not caller:
+        raise QueryFilterError("`owner_id:me` names the caller, and this recall has none")
+    return dataclasses.replace(filt, value=str(caller))
+
+
+def member_roots(store_db, group_id: str) -> set:
+    """The root ids `group_id` holds through a membership edge, any label (`tag:<group id>`)."""
+    graph = getattr(store_db, "graph", None)
+    if graph is None:
+        return set()
+    return {str(e.get("dst")) for e in (graph.edges_of(group_id, direction="out") or []) if e.get("dst")}
+
+
+def plan_recall(query_text: str, *, has_vector: bool = False, listing: bool = False,
+                caller: Optional[str] = None, members=None) -> RecallPlan:
     """Parse a query, compile its filters, and reduce it to the text retrieval should see.
 
     Every way a query string can be unusable is decided HERE, so that the ranked path, the
@@ -247,10 +338,11 @@ def plan_recall(query_text: str, *, has_vector: bool = False) -> RecallPlan:
     from mantle.search.query_parser import parse_query
 
     parsed = parse_query(query_text or "")
-    predicate = compile_filters(parsed.filters)
+    parsed.filters = [_owned_by(f, caller) for f in parsed.filters]
+    predicate = compile_filters(parsed.filters, members)
     retrieval_text = " ".join(t.text for t in parsed.terms).strip()
 
-    if parsed.has_filters() and not parsed.has_topics() and not has_vector:
+    if parsed.has_filters() and not parsed.has_topics() and not has_vector and not listing:
         raise QueryFilterError(
             "a filter narrows a recall, it is not a recall by itself: %r carries only filters "
             "(%s) and no search terms or vector, so there is nothing to rank. Add query terms, "
@@ -258,7 +350,16 @@ def plan_recall(query_text: str, *, has_vector: bool = False) -> RecallPlan:
             % (query_text, ", ".join(describe(parsed.filters)))
         )
 
-    return RecallPlan(parsed=parsed, predicate=predicate, retrieval_text=retrieval_text)
+    # By default a recall keeps to the types a person makes and reads; a query that names a type
+    # with `type:` gets that type, a person's or not. A node whose types declare no audience
+    # gives no default.
+    from mantle.services import type_offers
+    implied: Tuple[str, ...] = ()
+    if not _names_a_type(parsed.filters) and type_offers.audiences_declared():
+        predicate, implied = _for_people(predicate), (FOR_PEOPLE,)
+
+    return RecallPlan(parsed=parsed, predicate=predicate, retrieval_text=retrieval_text,
+                      implied=implied)
 
 
 class MantleSseSearchAccessor:
@@ -298,6 +399,8 @@ class MantleSseSearchAccessor:
         """
         self._lightcone = lightcone
         self._store_db = store_db
+        #: A tag group's member roots, read once per group a `tag:` filter names (member_roots).
+        self._members = (lambda gid: member_roots(store_db, gid)) if store_db is not None else None
         self._embeddings = embeddings or Embeddings()
         self._narrower = narrower
         self._ranker = ranker
@@ -325,9 +428,13 @@ class MantleSseSearchAccessor:
             )
 
         provided_embedding = getattr(query, "query_embedding", None)
-        plan = plan_recall(query.query_text, has_vector=bool(provided_embedding))
+        # A query of nothing but filters is a listing: the authorized set the filters narrow it to,
+        # newest first (ORDER_RECENCY), as `/artifacts/visible` lists a type. Only the
+        # ranked path takes it; `candidates` still refuses it, since it has nothing to rank within.
+        plan = plan_recall(query.query_text, has_vector=bool(provided_embedding), listing=True,
+                           caller=getattr(query, "user_id", None), members=self._members)
         parsed = plan.parsed
-        applied_filters = describe_filters(parsed.filters)
+        applied_filters = describe_filters(parsed.filters) + list(plan.implied)
 
         def _nothing(ordering: str = ORDER_RECENCY) -> "SearchResult":
             """The empty body. One shape for every way a recall ends with no hits."""
@@ -340,10 +447,10 @@ class MantleSseSearchAccessor:
                 ordering=ordering,
             )
 
-        # Empty text is only a no-op when there's also no raw query vector;
-        # an embedding-only query ("embedding activation") proceeds to kNN. A query of
-        # nothing but FILTERS never reaches here — `plan_recall` refused it.
-        if not parsed.has_topics() and not provided_embedding:
+        # Empty text is only a no-op when there's also no raw query vector and no filter;
+        # an embedding-only query ("embedding activation") proceeds to kNN, and a query of
+        # nothing but filters proceeds to the listing the filters narrow.
+        if not parsed.has_topics() and not provided_embedding and not parsed.has_filters():
             return _nothing()
 
         # The blind-token narrowing, compiled from the query's terms only — the same string
@@ -358,6 +465,10 @@ class MantleSseSearchAccessor:
         # for it here would turn that correct empty answer into a raise.
         token_lookup, coverage = self._narrowing(query, plan)
 
+        if getattr(query, "sort", None) == SORT_FUSED:
+            return self._fused(query, plan, token_lookup, coverage, provided_embedding,
+                               _nothing, applied_filters)
+
         # Light-cone authorization — the single ACL path. Both granularities travel
         # together from here down; see `AuthorizedScope`.
         #
@@ -366,11 +477,17 @@ class MantleSseSearchAccessor:
         # is a function of the CONTEXTS, which are what that loop produces, so it meets in a
         # second phase inside the same call. Either way the set that comes back is a subset of
         # what the light cone returned, by construction rather than by discipline.
+        # An explicit scope (body.scope -> query.scope) narrows the artifact set as a predicate on
+        # each doc's collection, so `artifact_ids` and its timestamps narrow with `contexts`: every
+        # ordering ranks within `artifact_ids`, and a scope applied to the contexts alone leaves
+        # out-of-scope hits in that set.
+        scope = getattr(query, "scope", None)
+        allowed = {str(c) for c in scope} if scope else None
         authorized = resolve_authorized_scope(
             self._store_db,
             principal_id=query.user_id,
             lightcone=self._lightcone,
-            artifact_predicate=plan.predicate,
+            artifact_predicate=_within_scope(plan.predicate, allowed),
             token_lookup=token_lookup,
         )
         contexts = authorized.contexts
@@ -448,6 +565,76 @@ class MantleSseSearchAccessor:
     # ------------------------------------------------------------------
     # Ordering — the one place a result learns what put it in this order
     # ------------------------------------------------------------------
+
+    def _fused(self, query, plan, token_lookup, coverage, embedding, nothing, applied_filters):
+        """Reciprocal rank fusion of the coverage order and the cosine order.
+
+        The two lists rank different sets on purpose. The coverage order is what the query's terms
+        matched, as every text recall narrows. The cosine order is over everything the caller can
+        read, within the filters and the scope, so a hit near the vector that carries none of the
+        terms is still found; that is what asking for a fused order means, and why it is opt-in.
+        Both sets come from the light cone, so neither can name an artifact the caller may not
+        read.
+        """
+        from mantle.search.types import SearchResult
+
+        if not embedding or not plan.parsed.has_topics():
+            raise FusedNeedsBoth(
+                "sort=fused fuses the query's terms with its vector, so it needs both: send "
+                "`query_text` with at least one search term and `vector` with its `space_id`")
+        scope = getattr(query, "scope", None)
+        allowed = {str(c) for c in scope} if scope else None
+
+        def _resolve(lookup):
+            return resolve_authorized_scope(
+                self._store_db,
+                principal_id=query.user_id,
+                lightcone=self._lightcone,
+                artifact_predicate=_within_scope(plan.predicate, allowed),
+                token_lookup=lookup,
+            )
+
+        readable = _resolve(None)
+        if not readable.artifact_ids:
+            return nothing(ORDER_FUSED)
+        matched = _resolve(token_lookup) if token_lookup is not None else None
+        lexical = (self._by_coverage(matched, coverage)
+                   if matched is not None and matched.artifact_ids and coverage else [])
+
+        contexts = list(readable.contexts)
+        if allowed:
+            contexts = [(principal, col) for principal, col in contexts if col in allowed]
+        vector = self._by_cosine(query, contexts, list(embedding), readable) if contexts else []
+        if vector is None:
+            # The router refused a vector this node cannot place, so the arm failing here is a
+            # fault, and a fused order with no vector half would not be one.
+            raise RuntimeError("the vector arm could not rank this recall")
+
+        rank_lex = {r.artifact_id: i + 1 for i, r in enumerate(lexical)}
+        rank_vec = {r.artifact_id: i + 1 for i, r in enumerate(vector)}
+        by_id = {r.artifact_id: r for r in lexical}
+        by_id.update({r.artifact_id: r._replace(coverage=by_id[r.artifact_id].coverage)
+                      if r.artifact_id in by_id else r for r in vector})
+
+        def _fused_score(a):
+            return sum(1.0 / (FUSION_K + r) for r in (rank_lex.get(a), rank_vec.get(a)) if r)
+
+        order = sorted(by_id, key=lambda a: (
+            -_fused_score(a),
+            min(r for r in (rank_lex.get(a), rank_vec.get(a)) if r),
+            a))
+        ranked = [by_id[a]._replace(score=_fused_score(a), rank_lexical=rank_lex.get(a),
+                                    rank_vector=rank_vec.get(a)) for a in order]
+
+        _from = max(0, int(getattr(query, "from_", 0) or 0))
+        return SearchResult(
+            hits=self._hydrate(ranked[_from:_from + query.size]),
+            total=len(ranked),
+            parsed_query=plan.parsed,
+            applied_filters=applied_filters,
+            corrections=plan.parsed.corrections,
+            ordering=ORDER_FUSED,
+        )
 
     def _order(
         self,
@@ -863,11 +1050,14 @@ class MantleSseSearchAccessor:
         from mantle.search.anchors.store import AnchorSetNotProvisioned
 
         try:
+            space = getattr(query, "query_space_id", None)
             hits: Sequence[MantleHit] = self._ranker.search(
                 embedding,
                 contexts,
                 _key_request(query),
                 authorized_artifacts=authorized.artifact_ids,
+                # Only when named, so a ranker that serves one space keeps its signature.
+                **({"space_id": space} if space else {}),
             )
         except (KeyCustodyDenied, SystemicKeyFailure):
             # A custody refusal and a wholesale key fault are answers, not absences. Neither
@@ -1064,7 +1254,8 @@ class MantleSseSearchAccessor:
         # ranked path would make the filter mean one thing per caller — including which
         # queries it refuses, which is why the refusals live in `plan_recall` and not here.
         provided_embedding = getattr(query, "query_embedding", None)
-        plan = plan_recall(query.query_text, has_vector=bool(provided_embedding))
+        plan = plan_recall(query.query_text, has_vector=bool(provided_embedding),
+                           caller=getattr(query, "user_id", None), members=self._members)
         parsed = plan.parsed
         if not parsed.has_topics() and not provided_embedding:
             # A query that parses to no terms and carries no embedding is a
@@ -1076,11 +1267,13 @@ class MantleSseSearchAccessor:
             )
 
         token_lookup, _coverage = self._narrowing(query, plan)
+        scope = getattr(query, "scope", None)
+        allowed = {str(c) for c in scope} if scope else None
         authorized = resolve_authorized_scope(
             self._store_db,
             principal_id=query.user_id,
             lightcone=self._lightcone,
-            artifact_predicate=plan.predicate,
+            artifact_predicate=_within_scope(plan.predicate, allowed),
             token_lookup=token_lookup,
         )
         contexts = authorized.contexts
@@ -1090,9 +1283,7 @@ class MantleSseSearchAccessor:
             # either named something this principal cannot read. Reached without opening an
             # index beyond the ones the narrowing already read.
             return {"candidates": [], "model_id": None}
-        scope = getattr(query, "scope", None)
-        if scope:
-            allowed = set(scope)
+        if allowed is not None:
             contexts = [(p, c) for p, c in contexts if c in allowed]
 
         logger.info(
@@ -1108,27 +1299,26 @@ class MantleSseSearchAccessor:
             return {"candidates": [], "model_id": None}
 
         budget = max(int(candidate_budget), 1)
-        # `None` when the caller named no scope, which is the case the "same universe as
-        # `search()`" claim is about: no scope, no per-candidate cut, the meet is the answer.
-        # A named scope is the caller's own narrowing and is applied to the candidates as well as
-        # to the contexts, because those contexts do not reach a retrieval arm that would apply it
-        # on this path.
-        allowed_collections = {c for _p, c in contexts} if scope else None
-
+        # A named scope already narrowed `artifact_ids` inside the resolve, so the budget is
+        # spent on in-scope candidates only: the same universe `search()` ranks.
+        # Each candidate's collection is the resolve's, read from the doc it already held, and
+        # its cell principal is the one its context names, so a candidate costs no store read.
+        # A collection no context names (none should) is resolved once, not once per candidate.
+        owners = {c: p for p, c in authorized.contexts}
         out = []
         for hit in self._by_recency(authorized)[:budget]:
-            doc = self._safe_get(self._store_db, hit.artifact_id) or {}
-            collection_id = doc.get("collection_id") or doc.get("_key") or doc.get("id")
-            collection_id = str(collection_id) if collection_id else None
-            if allowed_collections is not None and collection_id not in allowed_collections:
-                continue
+            collection_id = authorized.collections.get(hit.artifact_id)
+            if collection_id is None:
+                collection_id = _collection_of(
+                    self._safe_get(self._store_db, hit.artifact_id) or {})
+            if collection_id and collection_id not in owners:
+                owners[collection_id] = self._cell_principal(collection_id)
             rec = {
                 "artifact_id": hit.artifact_id,
                 "collection_id": collection_id,
                 # The CELL principal — the collection's origin root, which is what a key is
-                # derived per. Read through the one resolver that answers that question, so a
-                # candidate names the same owner the index was written under.
-                "principal_id": self._cell_principal(collection_id),
+                # derived per, so a candidate names the same owner the index was written under.
+                "principal_id": owners.get(collection_id) if collection_id else None,
             }
             if include_vectors:
                 rec["vector"] = None  # no path here holds a candidate embedding
@@ -1615,32 +1805,36 @@ class MantleSseSearchAccessor:
         return list(vector)
 
     def _hydrate(self, ranked: Sequence[_Ranked]) -> list:
-        """Read each artifact's metadata from the lattice and produce SearchHits.
+        """Read the ranked artifacts from the lattice in one batch and produce SearchHits.
 
         Neither index stores plaintext title / description / tags / content — those live in
-        the ``artifacts`` collection. Hydration is one lattice ``get`` per ranked hit. Failed
-        lookups produce a SearchHit with empty metadata fields rather than dropping the hit
-        entirely (the doc may have been removed between ranking and hydration).
+        the ``artifacts`` collection. Hydration reads every ranked hit through the one batch
+        reader (`db.batch_read.read_many`): at most two store reads for the whole page, each hit
+        resolved to its lineage's newest version in this accessor's segment, and every body
+        opened non-strictly inside one ``one_read()`` scope, so the caller's grants are read once
+        and a body that cannot be opened gives no content, never ciphertext, and never fails the
+        result. A hit whose doc does not resolve still gives
+        a SearchHit, with empty metadata fields (the doc may have been removed between ranking and
+        hydration). Hits keep their ranked order. Each hit carries its doc as ``document``, so a
+        caller that returns whole documents does not read them again.
 
         ``metadata`` echoes whatever produced this hit's position, under a name that says which
-        kind of number it is — never a fused shape with a per-arm score each and a ``source``
-        naming which arm found the hit, since that would describe a result two arms had both
-        scored, and there are not two arms. A cosine-ranked hit carries ``vector_score``; a
+        kind of number it is, and never a per-arm score: a fused hit says only its rank in
+        each order (``rank_lexical``, ``rank_vector``). A cosine-ranked hit carries ``vector_score``; a
         coverage-ordered one carries ``matched_stems`` and ``matched_bigrams``, which is where
         the second count lives since ``score`` is one field; a recency-ordered one carries
         neither, because nothing measured it.
         """
+        from mantle.db.batch_read import read_many
         from mantle.search.types import SearchHit
 
+        # Both index arms key a hit by its ROOT, so each hit resolves to its lineage's newest
+        # version in the searched segment (`_safe_get` answers the same question for one id).
+        docs = read_many(self._store_db, [hit.artifact_id for hit in ranked],
+                         resolve=STATE_ARCHIVED if self._segment == STATE_ARCHIVED else STATE_LIVE)
         out: list = []
         for hit in ranked:
-            doc = self._safe_get(self._store_db, hit.artifact_id, self._segment)
-            if doc:
-                # Decrypt inline content before it enters a search hit (raw-doc path).
-                from mantle.db.doc_boundary import decrypt_artifact_content as _decrypt_artifact_content
-                # Non-strict: a bad row degrades to no content, never ciphertext,
-                # and never fails the whole result set.
-                _decrypt_artifact_content(doc, strict=False)
+            doc = docs.get(str(hit.artifact_id))
             ctx = self._parse_context(doc)
             tags_raw = ctx.get("tags") or ctx.get("tags_canonical") or []
             tags = (
@@ -1685,6 +1879,10 @@ class MantleSseSearchAccessor:
                     highlights=None,
                     created_by=(doc or {}).get("created_by"),
                     modified_time=(doc or {}).get("modified_time"),
+                    reference={k: str(ctx[k]) for k in REFERENCE_FIELDS if ctx.get(k)} or None,
+                    rank_lexical=hit.rank_lexical,
+                    rank_vector=hit.rank_vector,
+                    document=doc,
                 )
             )
         return out

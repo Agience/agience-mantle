@@ -38,6 +38,7 @@ See `.dev/features/mantle-mvp.md` and
 
 from __future__ import annotations
 
+import os
 import re
 
 import logging
@@ -317,12 +318,30 @@ def _fields_to_index(fields: dict[str, str]) -> dict[str, str]:
     return out
 
 
+#: What of a body the lexical arm indexes, per deployment: ``offer`` (the default) indexes the
+#: projection below, so a word outside the body's densest spans is not found by keyword; ``full``
+#: indexes every word of the body, at a write cost that grows with its distinct terms. A shard whose
+#: bodies must be found by any word they hold (transcripts, notes) sets ``MANTLE_LEXICAL_BODY=full``.
+LEXICAL_BODY_ENV = "MANTLE_LEXICAL_BODY"
+LEXICAL_BODIES = ("offer", "full")
+
+
+def lexical_body() -> str:
+    """The deployment's `LEXICAL_BODY_ENV`: ``offer`` or ``full``. An unknown value is refused at
+    the first write rather than read as either, so a typo cannot silently leave bodies unfound."""
+    mode = (os.getenv(LEXICAL_BODY_ENV, "") or "offer").strip().lower()
+    if mode not in LEXICAL_BODIES:
+        raise ValueError(f"{LEXICAL_BODY_ENV}={mode!r} is not one of {', '.join(LEXICAL_BODIES)}")
+    return mode
+
+
 def _body_offer(content: str) -> str:
-    """What the body announces about itself: the spans that stand out from its own others.
+    """What the body announces about itself: the spans that stand out from its own others. With
+    `LEXICAL_BODY_ENV` set to ``full``, the whole body instead, so every word in it is found.
 
     Still the offer rather than the body: a title is what an artifact says about itself in a line,
-    and this is what a body says about itself when nobody supplied a line. What goes into the index
-    is a projection, never the text.
+    and this is what a body says about itself when nobody supplied a line. By default what goes
+    into the index is a projection, never the text.
 
     `beacon.density.dense_excerpt` is that projection, and it fits for the same reason it makes a
     poor preview. Entropy is query-independent by construction, so one artifact yields the same span
@@ -342,6 +361,8 @@ def _body_offer(content: str) -> str:
     """
     if not content or not content.strip():
         return ""
+    if lexical_body() == "full":
+        return content
     try:
         from mantle.search.beacon.density import dense_excerpt
     except Exception:                              # noqa: BLE001 — beacon is the permissive half
@@ -363,8 +384,8 @@ def _group_terms(artifact: Artifact) -> list[str]:
 
     A tag, a collection, a group and an attribute are the same thing: an edge to another artifact.
     So there is no `tags` field to read — membership is the tag set, and `collection_id` /
-    `collections` are the field mirror of the `contains` edges that record it
-    (`mantle.shard.curate._memberships` reads both names, which is why both are read here).
+    `collections` are the field mirror of the `contains` edges that record it, and both names are
+    read here.
 
     A `tags` key in the context blob would be a second, parallel answer to a question the graph
     already answers, and the two could
@@ -507,8 +528,10 @@ def _mantle_index_artifact(
     segment: str = "live",
     vector=None,
     replace: bool = False,
+    principal_id: Optional[str] = None,
 ) -> str:
-    """Chunk + embed the artifact's content, write to MANTLE cells.
+    """Chunk + embed the artifact's content, write to MANTLE cells. ``principal_id``, when a batch
+    resolved it once for the collection, is used as the cell principal.
 
     ``vector`` is a writer-supplied :class:`api.vectors.SuppliedVector` when the write
     carried one. It selects both the provider (the vector itself, through
@@ -539,15 +562,19 @@ def _mantle_index_artifact(
     artifact_root = artifact.root_id or artifact.id
 
     content = fields.get("content", "")
-    if not content:
+    if not content and vector is None:
         if replace:
             _purge_vector_chunks(artifact_root, collection_id, segment)
         return ARM_SKIPPED
 
     if vector is not None:
         # One vector, one chunk. The writer embedded this artifact, not a window of it,
-        # so the record's text is the artifact's text and there is nothing to split.
-        embedded_chunks = [{"chunk_id": 0, "text": content}]
+        # so the record's text is the artifact's text and there is nothing to split. An
+        # artifact that holds its content by reference has no body here: its vector is still
+        # the artifact's, so the record's text is what it states about itself.
+        text = content or " ".join(fields[k] for k in ("title", "description") if fields.get(k)) \
+            or artifact_root
+        embedded_chunks = [{"chunk_id": 0, "text": text}]
         embedder = Embeddings(WriterSuppliedEmbeddings(vector.values, vector.space_id))
         supplied_space_id = vector.space_id
     else:
@@ -578,9 +605,18 @@ def _mantle_index_artifact(
     try:
         from mantle.search.anchors.store import (
             AnchorSetNotProvisioned,
+            SpaceNotServed,
             require_live_anchorset,
         )
-        anchorset = require_live_anchorset()
+        anchorset = require_live_anchorset(supplied_space_id)
+    except SpaceNotServed:
+        # The writer's vector is in a space this node does not serve. The write stands and is
+        # indexed lexically; the vector is placed once that space's set is loaded and reindexed.
+        logger.warning(
+            "MANTLE: no AnchorSet in space %s; skipping vector index for %s",
+            supplied_space_id, artifact.id,
+        )
+        return ARM_SKIPPED
     except AnchorSetNotProvisioned:
         # One line, no traceback: the exception's message is self-contained, and this
         # state is a provisioning gap rather than a fault in this call path.
@@ -612,6 +648,9 @@ def _mantle_index_artifact(
             "embedding": emb,
             "text": embedded_chunks[i].get("text", ""),
             "model_id": chunk_model_id,
+            # The width of the numbers, kept with the model that produced them, so a record
+            # says which space it is a point in without anyone having to count.
+            "dimension": len(emb),
         }
         if supplied_space_id:
             # The space a writer named for their own vector, kept as they gave it. It is the
@@ -644,17 +683,21 @@ def _mantle_index_artifact(
     # The cell-key principal is the collection's immutable origin root (not
     # created_by / ownership) — index and query resolve it identically, so the
     # same key is derived at both ends. See search.mantle.principal.
-    principal_id = resolve_cell_principal(store_db, collection_id)
+    principal_id = principal_id or resolve_cell_principal(store_db, collection_id)
     if not principal_id:
         return ARM_SKIPPED
 
     if replace:
-        _mantle_remove_artifact(principal_id, collection_id, artifact_root, segment=segment)
+        # Only this space's cells: the artifact's vectors in other spaces stay, so a client can
+        # re-embed into a new space while the old one serves.
+        _mantle_remove_artifact(principal_id, collection_id, artifact_root, segment=segment,
+                                clusters={a.anchor_id for a in anchorset.anchors})
 
     try:
         touched = indexer.index_artifact(
             principal_id, collection_id, mantle_chunks,
             _ingest_key_request(principal_id),
+            space_id=anchorset.model_id,
         )
         logger.info(
             "MANTLE indexed artifact %s (principal=%s collection=%s, %d cells)",
@@ -729,25 +772,30 @@ def _purge_vector_chunks(artifact_root: str, collection_id: str, segment: str) -
 
 def _mantle_remove_artifact(
     principal_id: str, collection_id: str, artifact_id: str,
-    *, segment: str = "live",
-) -> None:
-    """Strip an artifact's chunks from MANTLE cells in one index segment."""
+    *, segment: str = "live", clusters=None,
+) -> int:
+    """Strip an artifact's chunks from MANTLE cells in one index segment: from every space's
+    cells, or only from ``clusters`` (one space's anchor ids). Returns how many cells held its
+    embeddings (0 when none did, or the removal failed and was logged)."""
     try:
         from mantle.services.dependencies import get_store_db
         from mantle.search.mantle.wiring import build_indexer
         store_db = next(get_store_db())
         indexer = build_indexer(store_db, segment=segment)
         if indexer is None:
-            return
-        indexer.remove_artifact(
+            return 0
+        n = indexer.remove_artifact(
             principal_id, collection_id, artifact_id,
             _ingest_key_request(principal_id),
+            **({"clusters": clusters} if clusters is not None else {}),
         )
+        return n if isinstance(n, int) else 0
     except Exception:
         logger.warning(
             "MANTLE remove failed for artifact %s (owner=%s, collection=%s)",
             artifact_id, principal_id, collection_id, exc_info=True,
         )
+        return 0
 
 
 # ============================================================
@@ -762,6 +810,7 @@ def _sse_index_artifact(
     *,
     segment: str = "live",
     indexer=None,
+    principal_id: Optional[str] = None,
 ) -> str:
     """Write per-field text into the SSE blind-token posting lists.
 
@@ -853,8 +902,8 @@ def _sse_index_artifact(
         logger.debug("SSE indexer prerequisites missing; skipping")
         return ARM_SKIPPED
 
-    # Same principal as the vector arm: the collection's origin root.
-    principal_id = resolve_cell_principal(store_db, collection_id)
+    # Same principal as the vector arm: the collection's origin root, resolved once by a batch.
+    principal_id = principal_id or resolve_cell_principal(store_db, collection_id)
     if not principal_id:
         return ARM_SKIPPED
 
@@ -878,25 +927,28 @@ def _sse_index_artifact(
 
 def _sse_remove_artifact(
     principal_id: str, artifact_id: str, *, collection_id: str, segment: str = "live",
-) -> None:
+) -> int:
     """Strip an artifact's references from the SSE index in one segment. Postings are keyed per
-    collection, so the artifact's collection names the key they are under."""
+    collection, so the artifact's collection names the key they are under. Returns how many posting
+    lists held it (0 when none did, or the removal failed and was logged)."""
     try:
         from mantle.services.dependencies import get_store_db
         from mantle.search.mantle.wiring import build_sse_indexer
         store_db = next(get_store_db())
         indexer = build_sse_indexer(store_db, segment=segment)
         if indexer is None:
-            return
-        indexer.remove_artifact(
+            return 0
+        n = indexer.remove_artifact(
             principal_id, artifact_id, _ingest_key_request(principal_id),
             collection_id=collection_id,
         )
+        return n if isinstance(n, int) else 0
     except Exception:
         logger.warning(
             "SSE remove failed for artifact %s (owner=%s)",
             artifact_id, principal_id, exc_info=True,
         )
+        return 0
 
 
 # ============================================================
@@ -981,13 +1033,10 @@ def get_artifact_embeddings(artifact: Artifact, collection_id: str) -> list[dict
         if not principal_id:
             return []
         root = artifact.root_id or artifact.id
-        chunks = [
-            c for c in indexer.collection_chunks(
-                # read, not update: this reads vectors back out.
-                principal_id, collection_id, _read_key_request(principal_id),
-            )
-            if c.get("artifact_id") == root
-        ]
+        # Read, not update: this reads vectors back out, from the cells the root's record names.
+        chunks = indexer.artifact_chunks(
+            principal_id, collection_id, root, _read_key_request(principal_id),
+        )
         chunks.sort(key=lambda c: c.get("chunk_id", 0))
         return chunks
     except MasterKeyMissing:
@@ -1012,6 +1061,7 @@ def index_artifact(
     vector=None,
     sse_indexer=None,
     replace: bool = False,
+    principal_id: Optional[str] = None,
 ) -> IndexOutcome:
     """Index one artifact into the index segment for its current state.
 
@@ -1034,6 +1084,9 @@ def index_artifact(
     Returns an :class:`IndexOutcome` naming what each arm did. It is truthy iff no
     arm failed, so ``if index_artifact(...)`` keeps its meaning, and "both arms were
     refused" is distinguishable from "both arms wrote".
+
+    ``sse_indexer`` and ``principal_id`` let a batch build the lexical indexer and resolve the
+    collection's cell principal once for all its artifacts; None builds and resolves them here.
     """
     segment = _segment_for_state(artifact.state)
     try:
@@ -1054,11 +1107,13 @@ def index_artifact(
             return IndexOutcome(
                 sse=ARM_SKIPPED, vector=ARM_SKIPPED, reason="no analyzable fields",
             )
+        # Passed only when set, as `replace` is: without it each arm resolves its own.
+        shared = {"principal_id": principal_id} if principal_id else {}
         outcome = IndexOutcome(
             sse=_sse_index_artifact(artifact, collection_id, fields, segment=segment,
-                                    indexer=sse_indexer),
+                                    indexer=sse_indexer, **shared),
             vector=_mantle_index_artifact(
-                artifact, collection_id, fields, segment=segment, vector=vector,
+                artifact, collection_id, fields, segment=segment, vector=vector, **shared,
                 # Passed only when set: without `replace` the vector arm is called with its
                 # default argument list.
                 **({"replace": True} if replace else {}),
@@ -1165,29 +1220,44 @@ def index_artifacts_batch(
     *,
     is_head: bool = True,
 ) -> bool:
-    """Bulk-index a list of artifacts.
+    """Bulk-index a list of artifacts of one collection. True iff none failed."""
+    return not _index_batch(artifacts, collection_id, is_head=is_head)[1]
 
-    Each artifact runs its own SSE + MANTLE flow. Embedding batching
-    happens inside :func:`_mantle_index_artifact` — the MANTLE indexer
-    handles per-artifact embedding without cross-artifact batching.
-    For very large bulk reindex jobs, the admin command runs many of
-    these in parallel via the index queue.
-    """
+
+def _index_batch(artifacts: list[Artifact], collection_id: str, *,
+                 is_head: bool = True) -> tuple[list[Artifact], int]:
+    """Index each artifact of one collection; ``(the artifacts no arm failed for, how many failed)``.
+
+    The collection's cell principal is resolved once, and one lexical indexer is built per
+    segment and shared, so the batch pays for neither per artifact. Each artifact still runs its
+    own SSE + MANTLE flow, and one that fails costs only itself."""
     if not artifacts:
-        return True
+        return [], 0
 
     start_time = time.time()
     logger.info("Starting bulk index of %d artifacts", len(artifacts))
     indexed = 0
     skipped = 0
     failed = 0
+    good: list[Artifact] = []
+    principal_id, indexers = _batch_principal(collection_id), {}
+
+    def indexer_for(segment: str):
+        if segment not in indexers:
+            indexers[segment] = _batch_sse_indexer(segment)
+        return indexers[segment]
 
     for artifact in artifacts:
         # index_artifact routes each artifact to its state's segment (no skips).
-        outcome = index_artifact(artifact, collection_id, is_head=is_head)
+        outcome = index_artifact(artifact, collection_id, is_head=is_head,
+                                 sse_indexer=indexer_for(
+                                     _segment_for_state(getattr(artifact, "state", None))),
+                                 principal_id=principal_id)
         if outcome.failed:
             failed += 1
-        elif outcome.wrote_nothing:
+            continue
+        good.append(artifact)
+        if outcome.wrote_nothing:
             skipped += 1
         else:
             indexed += 1
@@ -1198,7 +1268,30 @@ def index_artifacts_batch(
         "Bulk index: %d written, %d skipped, %d FAILED of %d in %.3fs",
         indexed, skipped, failed, len(artifacts), total_time,
     )
-    return failed == 0
+    return good, failed
+
+
+def _batch_principal(collection_id: str) -> Optional[str]:
+    """The collection's cell principal, resolved once for a batch; None leaves each arm to it."""
+    try:
+        from mantle.services.dependencies import get_store_db
+        from mantle.search.mantle.principal import resolve_cell_principal
+        return resolve_cell_principal(next(get_store_db()), collection_id) or None
+    except Exception:
+        logger.debug("batch: no cell principal resolved; each artifact resolves its own",
+                     exc_info=True)
+        return None
+
+
+def _batch_sse_indexer(segment: str):
+    """One lexical indexer for a batch's artifacts in `segment`; None leaves each to build its own."""
+    try:
+        from mantle.services.dependencies import get_store_db
+        from mantle.search.mantle.wiring import build_sse_indexer
+        return build_sse_indexer(next(get_store_db()), segment=segment)
+    except Exception:
+        logger.debug("batch: no shared SSE indexer for %s", segment, exc_info=True)
+        return None
 
 
 def delete_artifact_from_index(
@@ -1218,6 +1311,22 @@ def delete_artifact_from_index(
     Callers without ``principal_id`` get a no-op — there's nothing to
     remove without identity.
     """
+    return bool(purge_artifact_from_index(version_id, root_id, principal_id=principal_id,
+                                          collection_id=collection_id)["removed"])
+
+
+def purge_artifact_from_index(
+    version_id: str,
+    root_id: Optional[str] = None,
+    *,
+    principal_id: Optional[str] = None,
+    collection_id: Optional[str] = None,
+) -> dict:
+    """:func:`delete_artifact_from_index`, saying what it removed: ``{"removed": bool,
+    "embeddings": vector cells the artifact's chunks were stripped from, "index_entries": posting
+    lists it was stripped from}``. The per-artifact erase (`services/artifact_erasure`) reports
+    the two counts in a delete's answer."""
+    out = {"removed": False, "embeddings": 0, "index_entries": 0}
     try:
         root = root_id or version_id
         # Resolve identity here rather than at seven call sites — the same derivation the write
@@ -1247,24 +1356,28 @@ def delete_artifact_from_index(
         # draft segment included.
         for seg in _REMOVABLE_SEGMENTS:
             if principal_id and collection_id:
-                _mantle_remove_artifact(principal_id, collection_id, root, segment=seg)
+                n = _mantle_remove_artifact(principal_id, collection_id, root, segment=seg)
+                out["embeddings"] += n if isinstance(n, int) else 0
             if principal_id and collection_id:
-                _sse_remove_artifact(principal_id, root, collection_id=collection_id, segment=seg)
+                n = _sse_remove_artifact(principal_id, root, collection_id=collection_id,
+                                         segment=seg)
+                out["index_entries"] += n if isinstance(n, int) else 0
         if not (principal_id and collection_id):
             logger.warning(
                 "delete_artifact_from_index(%s): no principal_id/collection_id supplied, so NOTHING "
                 "was removed from the search index — the artifact's chunks and postings (including "
                 "their plaintext text) remain searchable. Caller must pass identity.", version_id,
             )
-            return False
+            return out
         logger.info("Deleted artifact %s from search", version_id)
-        return True
+        out["removed"] = True
+        return out
     except Exception:
         logger.error(
             "Failed to delete artifact %s from search",
             version_id, exc_info=True,
         )
-        return False
+        return out
 
 
 # ============================================================
@@ -1341,7 +1454,12 @@ def enqueue_index_artifact(
     desc = f"index artifact {artifact.id} -> {collection_id}"
     if index_queue:
         try:
-            index_queue.enqueue(_act, description=desc, tenant_id=tenant_id)
+            # One root in one collection is written by one job at a time, newest last; a waiting
+            # plain job is replaced by a newer one, which writes the artifact as it is then. A
+            # state move (vacate) or an in-place rewrite carries more than the newer job, so it runs.
+            index_queue.enqueue(_act, description=desc, tenant_id=tenant_id,
+                                key=f"{getattr(artifact, 'root_id', None) or artifact.id}|{collection_id}",
+                                merges=not (vacate or replace))
             return
         except RuntimeError:
             pass
@@ -1356,13 +1474,13 @@ def enqueue_index_artifacts_batch(
     is_head: bool = True,
     tenant_id: Optional[str] = None,
 ) -> None:
-    """Enqueue a batch for async bulk indexing; falls back to sync."""
+    """Enqueue a batch for async bulk indexing; falls back to sync. Each artifact that indexed is
+    marked, whatever the others did, so only a failed one is indexed again on its next access."""
     def _act() -> bool:
-        ok = bool(index_artifacts_batch(artifacts, collection_id, is_head=is_head))
-        if ok:
-            for _a in artifacts:
-                _mark_indexed(_a.id)
-        return ok
+        good, failed = _index_batch(artifacts, collection_id, is_head=is_head)
+        for _a in good:
+            _mark_indexed(_a.id)
+        return not failed
 
     desc = f"batch index {len(artifacts)} artifacts -> {collection_id}"
     if index_queue:

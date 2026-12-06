@@ -30,7 +30,6 @@ from mantle.db.backend import (
     create_grant,
     update_grant,
     get_active_grants_for_grantee,
-    get_active_grants_for_principal_resource,
 )
 from mantle.attenuation import ACTIONS, FLAG_OF, Mask
 from mantle.entities.grant import grant_is_deny, Grant as GrantEntity, mask_of
@@ -54,6 +53,16 @@ def _generate_claim_token() -> str:
     return f"{_INVITE_TOKEN_PREFIX}{secrets.token_urlsafe(_INVITE_TOKEN_BYTES)}"
 
 
+def prepared_claim_token(grant_id: str) -> str:
+    """The claim token of the invite `POST /grants/prepare` named `grant_id`: derived from the id
+    under the node's key, so the prepared entry (which carries its hash) and the invite sent after
+    the person's proof agree, with nothing kept between the two calls and no token the caller
+    chose."""
+    from mantle.db import node_seal
+    derived = node_seal.keyed_token("invite-claim", str(grant_id)).split(":", 1)[1]
+    return f"{_INVITE_TOKEN_PREFIX}{derived}"
+
+
 # ---------------------------------------------------------------------------
 #  Permission helpers
 # ---------------------------------------------------------------------------
@@ -64,33 +73,47 @@ def _generate_claim_token() -> str:
 # is still on the artifact for provenance; read it directly if you need to display it.
 
 
+def _direct(db: Database, user_id: str, resource_id: str, actions) -> Tuple[set, set]:
+    """Which of *actions* *user_id*'s grants on *resource_id* itself allow, and which a deny grant
+    there names, as the diamond resolver seeds its cone (`LightConeResolver.seeds`), the one
+    reader that turns grants into access.
+
+    Share and admin are held directly on the resource, not conducted down from a container. A deny
+    is the one deny rule: on the resource, up its creation chain whatever each edge conducts, or
+    down any edge that carries the action (`diamond.Reach(deny=True)`), and it beats a direct
+    allow. Origin co-signs each grant change by the same rule (`authority_reach.Reach.has_any_action`,
+    `effective_actions`, `denied_at`), so Mantle and Origin answer alike. A deny grant's bits name
+    what it denies; an action outside the CRUDEASIO vocabulary is held by nobody. The principal's grants
+    are read once for all of *actions* (`oracle.one_read`)."""
+    if not user_id or not resource_id:
+        return set(), set()
+    from mantle.search.mantle.diamond import Reach
+    from mantle.search.mantle.lightcone import LightConeResolver
+    from mantle.search.mantle.oracle import one_read
+
+    resolver = LightConeResolver(db)
+    allowed, denied = set(), set()
+    with one_read():
+        for a in actions:
+            if a not in ACTIONS:
+                continue
+            allow, deny = resolver.seeds(user_id, "user", a)
+            if resource_id in allow:
+                allowed.add(a)
+            if resource_id in deny or (deny and Reach(db, deny, a, deny=True).of({resource_id})):
+                denied.add(a)
+    return allowed, denied
+
+
 def user_has_any_action(db: Database, user_id: str, resource_id: str, *actions: str) -> bool:
-    """True when *user_id* holds a grant that AUTHORIZES any of *actions* on the resource.
+    """True when *user_id* holds any of *actions* on the resource, read through the diamond
+    resolver (:func:`_direct`). There is no creator fast-path: access is the grant, and only the
+    grant.
 
-    There is no creator fast-path to combine with — access is the grant, and only the grant.
-
-    Deny-first, then allow, which is the order `services.dependencies.check_access` walks in and
-    the reason this is not a plain "any grant that allows" fold: a principal holding both an
-    allow and a deny on the same resource must be denied whichever order the store returns them
-    in. A deny grant's CRUDEASIO bits name the actions it denies, so `carries` (the bit alone,
-    effect-blind) is the right question on the deny pass and `allows` (bit AND effect) on the
-    allow pass.
-
-    Read as `getattr(g, flag, False)` over the raw flag names, with no effect check, a **deny**
-    grant carrying `can_share`/`can_admin` confers sharing and grant administrationin
-    the share/admin path. The flags are named by their CRUDEASIO action and resolved through
-    `mask_of`, the one operator, so the bit and the effect
-    can never again be answered separately.
-    """
-    if not user_id:
-        return False
-    grants = [g for g in get_active_grants_for_principal_resource(
-        db, grantee_id=user_id, resource_id=resource_id,
-    ) if g.is_active()]
-    masks = [mask_of(g) for g in grants]
-    if any(m.is_deny and m.carries(a) for m in masks for a in actions):
-        return False
-    return any(m.allows(a) for m in masks for a in actions)
+    Deny first: a deny grant on the resource naming any of *actions* refuses, whichever order the
+    store returns the grants in, as Origin's `has_any_action` does."""
+    allowed, denied = _direct(db, user_id, resource_id, actions)
+    return not denied and bool(allowed)
 
 
 def user_has_any_flag(db: Database, user_id: str, resource_id: str, *flags: str) -> bool:
@@ -127,37 +150,17 @@ _ALL_FLAGS = tuple(FLAG_OF[a] for a in ACTIONS)
 
 
 def effective_flags(db: Database, user_id: str, resource_id: str) -> Dict[str, bool]:
-    """Every CRUDEASIO flag *user_id* actually holds on *resource_id* — the union of what their
-    active allow grants authorize, minus anything a deny grant names. There is no creator
-    fast-path: `created_by` is provenance and grants no access, so the creator holds exactly what
-    their explicit grant gives, minted at creation.
+    """Every CRUDEASIO flag *user_id* actually holds on *resource_id*, read through the diamond
+    resolver (:func:`_direct`): what their allow grants on it authorize, minus what a deny grant
+    there names. There is no creator fast-path: `created_by` is provenance and grants no access,
+    so the creator holds exactly what their explicit grant gives.
 
     This is the ceiling `create_invite` clamps a role preset against, so a flag that is wrong here
-    becomes a real grant on somebody's account one claim later. Reading each grant's flags without
-    checking its effect would report a **deny** grant carrying `can_admin` as admin held, and a
-    holder of an ordinary `can_share` grant could then mint an admin invite, claim it, and convert
-    a denial into an allow grant. `user_has_any_action` holds the same rule one layer down.
-
-    Composed with the one operator: the allow grants join (union, `|` expressed as the union of
-    each mask's authorized actions) and the deny grants are removed afterwards, in that order,
-    so deny wins regardless of store ordering — the same precedence `check_access` enforces.
-    """
-    out = {f: False for f in _ALL_FLAGS}
-    if not user_id:
-        return out
-    masks = [mask_of(g) for g in
-             get_active_grants_for_principal_resource(db, grantee_id=user_id, resource_id=resource_id)
-             if g.is_active()]
-    held = set()
-    for m in masks:
-        if m.is_allow:
-            held |= m.actions
-    for m in masks:
-        if m.is_deny:
-            held -= m.actions          # a deny grant's bits name what it denies
-    for action in held:
-        out[FLAG_OF[action]] = True
-    return out
+    becomes a real grant on somebody's account one claim later: a deny carrying `can_admin` must
+    never read as admin held, or a holder of `can_share` could mint an admin invite, claim it, and
+    turn a denial into an allow grant. Origin's `effective_actions` answers the same."""
+    allowed, denied = _direct(db, user_id, resource_id, ACTIONS)
+    return {FLAG_OF[a]: a in allowed and a not in denied for a in ACTIONS}
 
 
 def clamp_to_issuer(db: Database, *, issuer_id: str, resource_id: str,
@@ -233,15 +236,56 @@ def create_invite(
     name: Optional[str] = None,
     notes: Optional[str] = None,
     expires_at: Optional[str] = None,
+    grant_id: Optional[str] = None,
+    target_digest: Optional[str] = None,
+    flags: Optional[Dict[str, bool]] = None,
 ) -> Tuple[GrantEntity, str]:
-    """Create an invite grant using a named role preset.
+    """Create an invite grant using a named role preset, or exactly `flags` where no role grants
+    the actions asked.
 
     Returns ``(grant, raw_claim_token)``. The raw token is returned exactly once;
     the grant stores only a SHA-256 hash. Raises :class:`ValueError` for an
     unknown role. Mailing it is :func:`send_invite_email`'s, so the caller learns whether it went.
+    With `grant_id`, the invite is the one prepared under that id (`prepared_claim_token`).
     """
+    grant, raw_token = invite_grant(
+        db, user_id=user_id, resource_id=resource_id, role=role, target_email=target_email,
+        max_claims=max_claims, name=name, notes=notes, expires_at=expires_at, grant_id=grant_id,
+        target_digest=target_digest, flags=flags)
+    created = create_grant(db, grant)
+
+    _emit_invite_event(
+        resource_id, "grant.invite.created",
+        {"grant_id": created.id, "role": None if flags is not None else role,
+         "has_target": bool(target_email)},  # never the address
+        actor_id=user_id,
+    )
+
+    return created, raw_token
+
+
+def invite_grant(
+    db: Database,
+    *,
+    user_id: str,
+    resource_id: str,
+    role: str = "viewer",
+    target_email: Optional[str] = None,
+    max_claims: Optional[int] = 1,
+    name: Optional[str] = None,
+    notes: Optional[str] = None,
+    expires_at: Optional[str] = None,
+    grant_id: Optional[str] = None,
+    target_digest: Optional[str] = None,
+    flags: Optional[Dict[str, bool]] = None,
+) -> Tuple[GrantEntity, str]:
+    """The invite `create_invite` writes, and its raw claim token, with nothing written. A new id
+    takes a random token; a prepared one (`grant_id`) its derived token. An invite for an address
+    Origin mails names it by its digest alone (`target_digest`, as Origin digests the canonical
+    address), so the address never reaches Mantle (review 19). `flags`, where given, are the
+    actions asked in place of a role's, clamped to the issuer's as a role's are."""
     from mantle.services import role_presets
-    preset = role_presets.permissions_for_role(db, role)
+    preset = dict(flags) if flags is not None else role_presets.permissions_for_role(db, role)
 
     held = effective_flags(db, user_id, resource_id)
     granted = {f: bool(preset.get(f, False)) and held[f] for f in _ALL_FLAGS}
@@ -252,12 +296,12 @@ def create_invite(
             resource_id, user_id, role, ", ".join(dropped),
         )
 
-    raw_token = _generate_claim_token()
+    raw_token = prepared_claim_token(grant_id) if grant_id else _generate_claim_token()
     token_hash = hash_token(raw_token)
     now = _now_iso()
 
     grant = GrantEntity(
-        id=str(uuid.uuid4()),
+        id=grant_id or str(uuid.uuid4()),
         resource_id=resource_id,
         grantee_type=GrantEntity.GRANTEE_INVITE,
         grantee_id=token_hash,
@@ -283,16 +327,11 @@ def create_invite(
         created_time=now,
         modified_time=now,
     )
-
-    created = create_grant(db, grant)
-
-    _emit_invite_event(
-        resource_id, "grant.invite.created",
-        {"grant_id": created.id, "role": role, "has_target": bool(target_email)},  # never the address
-        actor_id=user_id,
-    )
-
-    return created, raw_token
+    if target_digest and not target_email:
+        grant.target_entity_type = "email"
+        grant.target_digest = target_digest
+        grant.requires_identity = True
+    return grant, raw_token
 
 
 def reissue_invite(db: Database, invite: GrantEntity) -> str:
@@ -409,7 +448,7 @@ def claim_invite(db: Database, user_id: str, raw_token: str,
     """
     invite = _lookup_active_invite(db, raw_token)
 
-    if invite.target_entity and invite.target_entity_type:
+    if invite.target_entity_type and (invite.target_entity or getattr(invite, "target_digest", None)):
         _verify_target_match(db, user_id, invite, claimant_email)
 
     if invite.max_claims is not None and invite.claims_count >= invite.max_claims:
@@ -554,7 +593,12 @@ def _verify_target_match(db: Database, user_id: str, invite: GrantEntity,
     elif target_type in ("email", "domain"):
         email = (claimant_email or "").strip().lower()
         if email:
-            if target_type == "email":
+            if target_type == "email" and not target:
+                # Held only as its digest: the claimant's verified address digested the same way.
+                from mantle.db import reach_journal
+                match = reach_journal.target_digest("email", email) == getattr(
+                    invite, "target_digest", None)
+            elif target_type == "email":
                 match = email == target.lower()
             else:  # domain
                 match = email.endswith("@" + target.lower())

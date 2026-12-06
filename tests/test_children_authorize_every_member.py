@@ -82,7 +82,7 @@ def _gate(*allowed: str):
 async def _call(route, gate):
     """The route's rows.
 
-    `/children` returns `{items, total, has_more}` since 2026-08-25 (P-6/P-7). The envelope is
+    `/children` returns `{items, total, has_more, next_cursor}`. The envelope is
     asserted here rather than in each test, so every test below keeps reading a plain list while
     the shape itself stays covered — and a regression that dropped the envelope fails loudly here
     instead of silently changing what these tests iterate.
@@ -93,7 +93,7 @@ async def _call(route, gate):
             workspace_id=None, limit=100, offset=0,
             auth=MagicMock(), store_db=MagicMock(),
         )
-    assert set(body) == {"items", "total", "has_more"}, "the list envelope changed: %r" % (body,)
+    assert set(body) == {"items", "total", "has_more", "next_cursor"}, "the list envelope changed: %r" % (body,)
     # `total` is `None` here by design. An authorized count is knowable only by authorizing every
     # member before the page is taken, and `check_access` is several queries plus an audit write per
     # decision, so reporting one would make a page of an N-member container perform N of each.

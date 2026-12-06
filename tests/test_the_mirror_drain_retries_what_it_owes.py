@@ -92,6 +92,7 @@ def routed(tmp_path: Path, monkeypatch, envelope):
         yield db
     app.dependency_overrides.pop(get_store_db, None)
     backend._CONTENT = None
+    db.close()
 
 
 def _tasks(db):
@@ -465,9 +466,9 @@ async def test_a_superseded_task_is_retried_once_and_then_dead_lettered(routed, 
 
 @pytest.mark.asyncio
 async def test_a_process_that_died_mid_write_recovers_its_own_claim(routed, client):
-    """Nothing else in mantle reclaims a stale lease, so a claim that outlives the attempt that
-    made it would strand the obligation in `claimed` forever. The drain reclaims exactly the id it
-    is about to use — the one claim it can prove is not live."""
+    """A claim that outlives the attempt that made it would strand the obligation in `claimed`.
+    The drain runs the store's lease sweep first, so a claim whose lease lapsed is returned and
+    worked in the same pass."""
     await _upload(client, b"payload", mirror=_unreachable())
     me = md._worker_id(routed)
     assert routed.artifacts.try_claim(TASK_ID, worker_id=me, now_iso="2026-01-01T00:00:00+00:00")

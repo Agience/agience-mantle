@@ -102,14 +102,14 @@ def validate_vector(values: Sequence[float], space_id: Optional[str]) -> Supplie
             "vector has zero norm — it names no direction, so no nearest anchor exists for it"
         )
 
-    expected = anchorset_dim()
+    expected = anchorset_dim(space_id.strip())
     if expected is not None and dim != expected:
         raise VectorIngressError(
             f"vector dimension {dim} does not match this node's anchor geometry ({expected}). "
             "The AnchorSet is the one coordinate system, so a vector of another width names no "
             f"point in it. TO FIX: send {expected}-dimensional vectors from the model that "
             "produced the anchors, or seed the AnchorSet that belongs to this width "
-            "(`python -m mantle.system.manage_anchors --action load --path anchors.json`)."
+            "(`mantle-anchors load anchors.json`)."
         )
 
     return SuppliedVector(values=[float(v) for v in values], space_id=space_id.strip())
@@ -153,12 +153,16 @@ def project_to_anchor_space(vector: SuppliedVector) -> List[float]:
     arrives, so refusing it would refuse a write that a later seeding makes good.
     """
     try:
-        from mantle.search.anchors.store import get_live_anchorset
-        aset = get_live_anchorset()
+        from mantle.search.anchors.store import get_live_anchorset, live_spaces
+        aset = get_live_anchorset(vector.space_id)
+        served = live_spaces()
+        if aset is None and served:
+            # This node ranks, in other spaces than the one named.
+            aset = get_live_anchorset()
     except ImportError:
         # No vector arm in this install (the lexical-only surface). Nothing here ranks, which
         # is the unseeded answer below by a different route.
-        aset = None
+        aset, served = None, []
     except Exception as exc:
         # A set that exists and could not be READ is not the same state as no set, and must
         # never be reported as one — `search/anchors/store.py` refuses to collapse
@@ -168,7 +172,7 @@ def project_to_anchor_space(vector: SuppliedVector) -> List[float]:
             f"query vector names space {vector.space_id!r}, and this node's anchor geometry "
             f"could not be read, so the vector cannot be placed: {exc}. This is a fault in "
             f"this node, not in the request — inspect it with "
-            f"`python -m mantle.system.manage_anchors --action inspect`."
+            f"`mantle-anchors show`."
         ) from exc
     if aset is None or len(aset) == 0:
         raise VectorIngressError(
@@ -177,36 +181,38 @@ def project_to_anchor_space(vector: SuppliedVector) -> List[float]:
             f"against. Answering anyway would return everything you can read in recency order, "
             f"which is not this query. "
             f"TO FIX: seed the AnchorSet for {vector.space_id!r} "
-            f"(`python -m mantle.system.manage_anchors --action load --path anchors.json`) and "
+            f"(`mantle-anchors load anchors.json`) and "
             f"reindex; or send this recall as a text query, without `vector`, which narrows on "
             f"the query's terms and answers most-recently-updated first."
         )
 
     target = str(aset.model_id)
     if vector.space_id != target:
+        names = ", ".join(repr(s) for s in served) or repr(target)
         raise VectorIngressError(
-            f"query vector names space {vector.space_id!r}, and this node's AnchorSet is "
-            f"expressed in {target!r}. Mantle ranks by cosine in the anchors' own basis and "
+            f"query vector names space {vector.space_id!r}, and this node's AnchorSets are "
+            f"expressed in {names}. Mantle ranks by cosine in the anchors' own basis and "
             f"projects between no two spaces, so a vector from another one would score as a "
             f"similarity without being one. "
-            f"TO FIX: send this query with space_id={target!r} — embed it with the same model "
-            f"that produced the anchors. If {vector.space_id!r} is the space you meant to serve, "
-            f"seed the AnchorSet that belongs to it "
-            f"(`python -m mantle.system.manage_anchors --action load --path anchors.json`) and "
-            f"reindex; one node serves one space."
+            f"TO FIX: send this query with a space_id this node serves — embed it with the same "
+            f"model that produced those anchors. If {vector.space_id!r} is the space you meant "
+            f"to serve, load the AnchorSet that belongs to it "
+            f"(`mantle-anchors load anchors.json`) and "
+            f"reindex; a node serves up to MANTLE_MAX_SPACES spaces side by side."
         )
     return list(vector.values)
 
 
-def anchorset_dim() -> Optional[int]:
-    """The live AnchorSet's dimension, or ``None`` when none is provisioned.
+def anchorset_dim(space_id: Optional[str] = None) -> Optional[int]:
+    """The dimension of the live AnchorSet in ``space_id`` (the default space when ``None``), or
+    ``None`` when this node serves no set in that space.
 
     Read through the same store the ingest arm reads, so the width accepted here and
     the width routing requires are one number rather than two that agree by habit.
     """
     try:
         from mantle.search.anchors.store import get_live_anchorset
-        aset = get_live_anchorset()
+        aset = get_live_anchorset(space_id)
     except Exception:
         return None
     if aset is None or len(aset) == 0:

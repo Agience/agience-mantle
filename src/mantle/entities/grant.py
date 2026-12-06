@@ -31,6 +31,11 @@ class Grant(BaseEntity):
     GRANTEE_INVITE = "invite"
     GRANTEE_GROUP = "group"
     GRANTEE_GRANT_KEY = "grant_key"
+    #: An artifact's grant on another artifact (the child is `resource_id`, the parent
+    #: `grantee_id`): read only at the parent-to-child token exchange, never as a principal.
+    GRANTEE_ARTIFACT = "artifact"
+    #: What an artifact may hold on another: allow only (`prism.trust.rules.ARTIFACT_ACTIONS`).
+    ARTIFACT_ACTIONS = ("create", "read", "update", "invoke", "add")
     #: A grant held BY another grant — the bundle edge.
     #:
     #: This is what makes a grant composable. A "bundle" is not a separate entity: it
@@ -315,7 +320,7 @@ class Grant(BaseEntity):
     def from_dict(cls, data: Dict[str, Any]) -> "Grant":
         base = cls.from_dict_base(data)
         can_update = data.get("can_update", False)
-        return cls(
+        g = cls(
             id=base["id"],
             resource_id=data.get("resource_id", ""),
             grantee_type=data.get("grantee_type", ""),
@@ -359,6 +364,10 @@ class Grant(BaseEntity):
             created_time=base["created_time"],
             modified_time=base["modified_time"],
         )
+        if data.get("target_digest"):
+            # An invite whose address is held only as Origin digests it (review 19).
+            g.target_digest = data["target_digest"]
+        return g
 
 
 # ---------------------------------------------------------------------------
@@ -407,4 +416,7 @@ def mask_of(grant: Any) -> Mask:
     the object. ``allow`` comes from :func:`grant_is_allow`, so an unrecognized effect lands
     as a non-allow mask and confers nothing.
     """
+    held = getattr(grant, "mask", None)
+    if isinstance(held, Mask):        # a reach row's grant carries its mask already folded
+        return held
     return Mask.from_flags(grant, allow=grant_is_allow(grant))

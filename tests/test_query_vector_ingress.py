@@ -343,7 +343,7 @@ class TestForeignSpaceIsRefused:
         # And the move, not only the diagnosis. A caller who reads this should not have to guess
         # whether the answer is a different query or a different AnchorSet.
         assert "TO FIX" in message
-        assert "manage_anchors --action load" in message
+        assert "mantle-anchors load" in message
 
     def test_with_no_anchorset_every_space_is_foreign_and_the_vector_is_refused(self):
         """No AnchorSet is the case where EVERY name is unusable, not where any name will do.
@@ -374,7 +374,7 @@ class TestForeignSpaceIsRefused:
         # Both ways out, because the caller cannot know which one it wants: seed the set, or
         # send the same recall as a text query, which genuinely works on this node.
         assert "TO FIX" in message
-        assert "manage_anchors --action load" in message
+        assert "mantle-anchors load" in message
         assert "without `vector`" in message
 
     def test_a_writer_is_still_accepted_on_the_same_unseeded_node(self):
@@ -418,7 +418,7 @@ class TestForeignSpaceIsRefused:
         message = str(exc.value)
         assert "could not be read" in message
         assert "no AnchorSet" not in message
-        assert "--action inspect" in message
+        assert "mantle-anchors show" in message
 
 
 class TestTextAndVectorTogether:

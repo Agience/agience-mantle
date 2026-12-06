@@ -42,11 +42,30 @@ class _FakeArtifactStore:
     def get_artifact(self, artifact_id: str) -> Optional[dict]:
         return self._docs.get(artifact_id)
 
+    def get_many(self, artifact_ids) -> dict[str, dict]:
+        return {a: self._docs[a] for a in dict.fromkeys(artifact_ids) if a in self._docs}
+
     def versions_of(self, root_id: str) -> list[dict]:
         return list(self._versions.get(root_id, []))
 
+    def versions_of_many(self, root_ids) -> dict[str, list[dict]]:
+        return {r: self.versions_of(r) for r in dict.fromkeys(root_ids) if r in self._versions}
+
     def lineage_newest_first(self, root_id: str):
         return iter(reversed(self.versions_of(root_id)))
+
+    def newest_of_many(self, root_ids, pick=None, *, live=False, collections=None):
+        """The store's lineage read: each root's versions newest first, narrowed as asked."""
+        from mantle.db.constants import state_of
+        out = {}
+        for root_id in root_ids:
+            walk = [d for d in reversed(self.versions_of(root_id))
+                    if not (live and state_of(d) == "archived")
+                    and (collections is None or d.get("collection_id") in collections)]
+            got = (pick or (lambda docs: next(docs, None)))(iter(walk)) if walk else None
+            if got is not None:
+                out[root_id] = got
+        return out
 
 
 class _FakeGraph:
@@ -813,6 +832,42 @@ class TestScopeFiltering:
         assert all(col == "col-A" for _, col in call_contexts), (
             f"Expected only col-A contexts, got {call_contexts}"
         )
+
+    def test_scope_narrows_the_artifacts_as_well_as_the_contexts(self):
+        """Every ordering ranks within `artifact_ids`, so a scope that narrowed only the
+        contexts still returned a hit from a collection outside it."""
+        docs = self._make_docs_two_collections()
+        ranker = _FakeRanker(hits=[_make_hit("art-B", collection_id="col-B"),
+                                   _make_hit("art-A", collection_id="col-A")])
+        acc = _accessor(
+            lightcone=_FakeLightCone(authorized=["art-A", "art-B"]),
+            store_db=_FakeStoreDB(docs),
+            narrower=_FakeNarrower(matches={"art-A", "art-B"}),
+            ranker=ranker,
+        )
+        from mantle.search.types import SearchQuery
+        result = acc.search(SearchQuery(
+            query_text="alpha", user_id="user-1", scope=["col-A"], size=20,
+        ))
+        assert [h.doc_id for h in result.hits] == ["art-A"]
+
+    def test_scope_narrows_the_candidates_before_the_budget(self):
+        """A scope cut after the budget spends it on out-of-scope candidates."""
+        docs = self._make_docs_two_collections()
+        docs["art-B"]["modified_time"] = "2026-12-01T00:00:00Z"
+        docs["art-A"]["modified_time"] = "2026-11-01T00:00:00Z"
+        acc = _accessor(
+            lightcone=_FakeLightCone(authorized=["art-A", "art-B"]),
+            store_db=_FakeStoreDB(docs),
+            narrower=_FakeNarrower(matches={"art-A", "art-B"}),
+            ranker=_FakeRanker(hits=[]),
+        )
+        from mantle.search.types import SearchQuery
+        out = acc.candidates(
+            SearchQuery(query_text="alpha", user_id="user-1", scope=["col-A"], size=20),
+            candidate_budget=1,
+        )
+        assert [c["artifact_id"] for c in out["candidates"]] == ["art-A"]
 
     def test_scope_none_searches_all_contexts(self):
         docs = self._make_docs_two_collections()

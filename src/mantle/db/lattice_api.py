@@ -13,8 +13,9 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterator, List, Optional, Type, TypeVar
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type, TypeVar
 
 #: Module logger. `query_documents(unreadable="skip")` is the only user: a skipped document is a
 #: fact the store noticed and the caller may not repeat, so it is said once here as well.
@@ -131,6 +132,10 @@ class LatticeDatabase:
         self.graph = L.graph
         self.conn = L.db
         self.origin = L.origin
+
+    def close(self) -> None:
+        """Closes the store's connections in every thread that opened one."""
+        self.conn.close()
 
 
 def refuse_default_under_pytest(explicit: bool) -> None:
@@ -284,14 +289,37 @@ def _stamp_origin_root(db: LatticeDatabase, entity: ArtifactEntity) -> None:
         pass                                   # unstamped is VISIBLE; never guess a principal
 
 
-def _after_commit(db: LatticeDatabase, fn) -> None:
-    """Run `fn` once the open write commits, or now when none is open."""
+def cosigned_write(db: LatticeDatabase, fn: Callable[[], T]) -> T:
+    """`fn`, which makes all its writes in one write transaction it opens, co-signed as one store
+    call (`seq.cosigned`): a change to reach it makes is asked of Origin with no lock held, and if
+    what it depends on changed meanwhile `fn` is run again, so it must make the same writes each
+    time it runs. Inside a caller's own write it joins that transaction and runs once."""
+    from mantle.db import seq as _seq
+    conn = db.conn
+    return _seq.cosigned(lambda _args: conn)(fn)()
+
+
+def _announce(db: LatticeDatabase, entity: Any, event_name: str, body: Callable[[], T]) -> T:
+    """`body`'s writes and the event that announces them (`doc_boundary.emit_artifact_change`) in
+    one write transaction: the event's log row commits with the writes, so the log's order is the
+    order writes commit in, and the event is delivered once they commit. A transaction that rolls
+    back announces nothing.
+
+    The transaction is co-signed as one store call (`cosigned_write`), so `body` must make the
+    same writes each time it runs."""
     conn = getattr(db, "conn", None)
-    hook = getattr(conn, "after_commit", None)
-    if hook is None:
-        fn()
-    else:
-        hook(fn)
+    if not hasattr(conn, "before_commit"):
+        result = body()
+        _boundary.emit_artifact_change(entity, event_name)
+        return result
+
+    def write() -> T:
+        with conn.write():
+            result = body()
+            _boundary.emit_artifact_change(entity, event_name, conn=conn)
+        return result
+
+    return cosigned_write(db, write)
 
 
 def create_artifact(db: LatticeDatabase, entity: ArtifactEntity, *,
@@ -304,8 +332,9 @@ def create_artifact(db: LatticeDatabase, entity: ArtifactEntity, *,
     ``own_key`` makes the artifact its own seal boundary: its content is keyed under its own key,
     not its collection's, so a reach to it opens that key and no other in its collection. Only
     the server sets it (`services.on_create` for the part it makes)."""
-    from mantle.services import on_create
+    from mantle.services import on_create, workflow
     on_create.strip_stamps(db, entity)
+    flow = workflow.check_create(entity, db)
     rules = on_create.rules_for(entity)
     _stamp_origin_root(db, entity)
     # The content key follows the creation parent, fixed now: a later move does not re-key.
@@ -316,17 +345,21 @@ def create_artifact(db: LatticeDatabase, entity: ArtifactEntity, *,
         from mantle.services.content_crypto import mint_own_key
         mint_own_key(str(entity.id))
     if rules:
-        with db.conn.write():
+        def put() -> None:
             after_put = on_create.apply_on_create(db, entity, rules)
             on_create.guard_types(db, entity)
             db.artifacts.put_artifact(to_lattice_doc(entity))
+            workflow.after_create(db, entity, flow)
             for step in after_put:
                 step()
-            _after_commit(db, lambda: _boundary.emit_artifact_change(entity, "artifact.created"))
+        _announce(db, entity, _boundary.CREATED, put)
     else:
         on_create.guard_types(db, entity)
-        db.artifacts.put_artifact(to_lattice_doc(entity))
-        _after_commit(db, lambda: _boundary.emit_artifact_change(entity, "artifact.created"))
+
+        def put_plain() -> None:
+            db.artifacts.put_artifact(to_lattice_doc(entity))
+            workflow.after_create(db, entity, flow)
+        _announce(db, entity, _boundary.CREATED, put_plain)
     from mantle.services.content_crypto import mint_holder_key
     mint_holder_key(entity)        # a collection's own key and Add seal, from its creation
     return entity
@@ -392,14 +425,11 @@ def _content_changed(db: LatticeDatabase, entity: ArtifactEntity) -> bool:
     bookkeeping, and the writer-supplied top-level fields)? A progress update or a completed
     upload's digest cuts no version; a new description or tag does.
     Compared in plaintext, as this reader opens the stored version: a sealed field cannot be compared
-    sealed. A prior version this reader cannot open is left to the store's own `content_ref` rule."""
-    prior = db.artifacts.get_artifact(entity.id)
-    if not prior:
-        return False
-    before = dict(prior)
-    try:
-        _boundary.decrypt_artifact_content(before, strict=True)
-    except Exception:
+    sealed. A prior version this reader cannot open is left to the store's own `content_ref` rule.
+    Inside `on_create.reading_prior` it is the version the write's guards read."""
+    from mantle.services.on_create import opened_prior
+    _, before = opened_prior(db, entity.id)
+    if before is None:
         return False
     after = entity.to_dict()
     if (before.get("content_ref") or None) != (after.get("content_ref") or None):
@@ -480,12 +510,28 @@ def update_artifact(db: LatticeDatabase, entity: ArtifactEntity) -> ArtifactEnti
     """Write `entity` over its live version. When its content changes — the body or the title — the
     version it replaces is kept, archived, and the live one names it as its `parent_id`; every other
     change (lifecycle, placement, description, bindings) is written in place. Fields a type sets
-    on create keep their value, and its `on_update` stamps are written (`on_create.guard_update`)."""
-    from mantle.services import on_create
-    on_create.guard_update(db, entity)
-    on_create.guard_types(db, entity, update=True)
-    db.artifacts.put_artifact(to_lattice_doc(entity), new_version=_content_changed(db, entity))
-    _after_commit(db, lambda: _boundary.emit_artifact_change(entity, "artifact.updated"))
+    on create keep their value, and its `on_update` stamps are written (`on_create.guard_update`).
+    A type with a workflow moves its state only by a transition whose guard holds, a move arms the
+    `stays` rules of the state it enters, each write arms its `due` rules, and a move into a state
+    that closes runs its rules once the write commits (`services.workflow`).
+
+    The transition is checked inside the write that makes it, under the store's write lock, so it
+    is decided on the state the write replaces: of two writers moving one item from the same state,
+    the second is checked against what the first committed, and refused when no transition leads
+    from there. A co-signed write run again (`cosigned_write`) checks again."""
+    from mantle.services import on_create, workflow
+
+    def put() -> None:
+        # The version this write replaces is read and opened once, here inside the write, and
+        # every guard and the version decision see that one.
+        with on_create.reading_prior():
+            on_create.guard_update(db, entity)
+            flow, move = workflow.check_write(db, entity)
+            on_create.guard_types(db, entity, update=True)
+            new_version = _content_changed(db, entity)
+        db.artifacts.put_artifact(to_lattice_doc(entity), new_version=new_version)
+        workflow.after_write(db, entity, flow, move)
+    _announce(db, entity, _boundary.UPDATED, put)
     return entity
 
 
@@ -570,18 +616,29 @@ def get_current_in_any_collection(db: LatticeDatabase, root_id: str,
     order given, so the answer is the one the collection-at-a-time loop produced.
 
     The root axis is `get_current_in_any_collection_many`'s to collapse; this is the one-root
-    form and stays the right call for a caller that holds one root."""
-    ids = list(collection_ids or [])
-    if not ids:
-        return None
-    docs = _versions(db, root_id)
-    if not docs:
-        return None
-    for collection_id in ids:
-        doc = _current_in(docs, collection_id)
-        if doc is not None:
-            return from_lattice_doc(doc, ArtifactEntity)
-    return None
+    form and stays the right call for a caller that holds one root. Only the root's live versions
+    in those collections are walked, so a lineage edited 200 times parses one doc."""
+    found = get_current_in_any_collection_many(db, [root_id], collection_ids)
+    return found.get(str(root_id))
+
+
+def _first_by_order(collection_ids: list):
+    """A `newest_of_many` pick over versions already narrowed to live ones in `collection_ids`:
+    the newest in the first of them that holds one. It stops at once on a version in the first."""
+    rank = {str(c): i for i, c in enumerate(collection_ids)}
+
+    def pick(docs):
+        best = None
+        for doc in docs:
+            r = rank.get(str(doc.get("collection_id")))
+            if r is None:
+                continue
+            if r == 0:
+                return doc
+            if best is None or r < best[0]:
+                best = (r, doc)
+        return best[1] if best else None
+    return pick
 
 
 def _versions_many(db: LatticeDatabase, root_ids) -> Dict[str, list]:
@@ -598,19 +655,14 @@ def get_current_in_collection_many(db: LatticeDatabase, collection_id: str,
     non-archived version there.
 
     The plural of `get_current_in_collection`, and the same predicate in the same
-    proper-time order. Every lineage arrives in one chunked read
-    (`ArtifactStore.versions_of_many`), so a caller holding a page of roots pays for the read
-    once instead of once per root.
+    proper-time order. Each root's newest live version in the collection is one row of one
+    chunked read (`ArtifactStore.newest_of_many`), however long its lineage, so a caller holding a
+    page of roots parses one doc per root.
 
     Roots are deduplicated. A root with no version in this collection is absent from the
     mapping — the same answer the singular form gives as `None`."""
-    lineages = _versions_many(db, root_ids)
-    out: Dict[str, ArtifactEntity] = {}
-    for root_id, docs in lineages.items():
-        doc = _current_in(docs, collection_id)
-        if doc is not None:
-            out[root_id] = from_lattice_doc(doc, ArtifactEntity)
-    return out
+    found = db.artifacts.newest_of_many(root_ids, live=True, collections=[collection_id])
+    return {root_id: from_lattice_doc(doc, ArtifactEntity) for root_id, doc in found.items()}
 
 
 def get_current_in_any_collection_many(db: LatticeDatabase, root_ids,
@@ -623,24 +675,19 @@ def get_current_in_any_collection_many(db: LatticeDatabase, root_ids,
     the store published no multi-root lineage read and a per-root round trip was the floor, and
     `ArtifactStore.versions_of_many` is what lifted it.
 
-    Both axes collapse here. The lineages are one chunked read for every root, and the candidate
-    collections are matched in memory per lineage, so a page of R roots over C accessible
-    collections costs `ceil(R / IN_CHUNK)` statements rather than R x C. Order within
+    Both axes collapse here. Each root's live versions in the candidate collections are walked
+    newest first from one chunked read (`ArtifactStore.newest_of_many`), so a page of R roots over
+    C accessible collections costs `ceil(R / IN_CHUNK)` statements rather than R x C, and a root
+    whose newest live version is in the first collection parses one doc. Order within
     `collection_ids` still decides which collection wins, so a root visible through more than one
     resolves exactly as the root-at-a-time loop resolved it.
 
     Roots are deduplicated, and a root visible through none of the candidates is absent."""
-    ids = list(collection_ids or [])
+    ids = list(dict.fromkeys(str(c) for c in (collection_ids or [])))
     if not ids:
         return {}
-    out: Dict[str, ArtifactEntity] = {}
-    for root_id, docs in _versions_many(db, root_ids).items():
-        for collection_id in ids:
-            doc = _current_in(docs, collection_id)
-            if doc is not None:
-                out[root_id] = from_lattice_doc(doc, ArtifactEntity)
-                break
-    return out
+    found = db.artifacts.newest_of_many(root_ids, _first_by_order(ids), live=True, collections=ids)
+    return {root_id: from_lattice_doc(doc, ArtifactEntity) for root_id, doc in found.items()}
 
 
 def list_version_history(db: LatticeDatabase, root_id: str) -> list:
@@ -690,8 +737,8 @@ CollectionEntity = ArtifactEntity          # container-as-artifact — one entit
 def create_collection(db: LatticeDatabase, entity: Any) -> Any:
     """A container create is an artifact create — same chokepoint, same change event
     ("everything is an artifact, and deserves an event")."""
-    db.artifacts.put_artifact(to_lattice_doc(entity))
-    _after_commit(db, lambda: _boundary.emit_artifact_change(entity, "artifact.created"))
+    _announce(db, entity, _boundary.CREATED,
+              lambda: db.artifacts.put_artifact(to_lattice_doc(entity)))
     from mantle.services.content_crypto import mint_holder_key
     mint_holder_key(entity)        # a collection's own key and Add seal, from its creation
     return entity
@@ -709,8 +756,9 @@ def update_collection(db: LatticeDatabase, entity: Any) -> Any:
     A rename or a description edit is the change a live tree is most likely to be showing
     stale, so it announces itself exactly like any other artifact write. A change of its title is
     a change of its content, and keeps the version it replaces (`update_artifact`)."""
-    db.artifacts.put_artifact(to_lattice_doc(entity), new_version=_content_changed(db, entity))
-    _after_commit(db, lambda: _boundary.emit_artifact_change(entity, _boundary.UPDATED))
+    _announce(db, entity, _boundary.UPDATED,
+              lambda: db.artifacts.put_artifact(to_lattice_doc(entity),
+                                                new_version=_content_changed(db, entity)))
     return entity
 
 
@@ -776,7 +824,7 @@ def key_before(db: LatticeDatabase, collection_id: str, before_root_id: Optional
     No `before_root_id`, or one that is not a member, places it at the end."""
     indexed = _indexed(db, "max_order_key")
     if indexed is not None:
-        # Two indexed reads, not a sort of every member (B-1751).
+        # Two indexed reads, not a sort of every member.
         if before_root_id:
             for e in _edges_between(db, collection_id, before_root_id):
                 key = _eprop(e, "order_key")
@@ -929,6 +977,21 @@ def remove_artifact_from_collection(db: LatticeDatabase, collection_id: str, roo
         return False
 
 
+def remove_artifacts_from_collection(db: LatticeDatabase, collection_id: str,
+                                     root_ids: Iterable[str]) -> int:
+    """Delete the membership edges for (collection, each root) in one write, moving the reach
+    generation by one step (`LatticeGraphStore.delete_members`). Idempotent: a root that is not a
+    member is skipped. Returns how many edges went. Refused by the authority ledger, nothing is
+    written and `ReachChangeRefused` is raised."""
+    by_label: Dict[str, List[str]] = {}
+    for root_id in dict.fromkeys(root_ids):
+        e = _find_membership(db, collection_id, root_id)
+        if e is not None:
+            by_label.setdefault(e.get("label"), []).append(root_id)
+    return sum(db.graph.delete_members(collection_id, roots, label)
+               for label, roots in by_label.items())
+
+
 def remove_links(db: LatticeDatabase, artifact_id: str, relationship: str) -> int:
     """Delete `artifact_id`'s typed links named `relationship` or one of its `relationship.`
     sub-names. Only links: a containment edge is never touched, and nothing linked is archived —
@@ -1031,32 +1094,115 @@ def list_collection_artifacts(db: LatticeDatabase, collection_id: str, *,
 MEMBER_CHUNK = 100
 
 
+#: The key a member carries its walk position under when `iter_collection_artifacts` is asked
+#: for positions. The caller removes it before the member is shown.
+WALK_POSITION = "_walk_position"
+
+
+class MemberWalk:
+    """A container's members in walk order, read as far as they are asked for.
+
+    Iterated, it reads `MEMBER_CHUNK` edges and their lineages per step. `take(n)` reads only the
+    edges the next `n` members need (more only where an edge is filtered out or has no member to
+    show), so a caller that knows its page size reads no lineage past it. Built by
+    `iter_collection_artifacts`."""
+
+    def __init__(self, db: LatticeDatabase, collection_id: str, *, include_archived: bool,
+                 relationship: Optional[Callable[[Optional[str]], bool]], decrypt: bool,
+                 after: Optional[Tuple[Optional[str], str]], positions: bool) -> None:
+        self._db, self._cid = db, collection_id
+        self._include_archived, self._relationship = include_archived, relationship
+        self._decrypt, self._positions = decrypt, positions
+        self._cursor = after
+        self._done = False
+        self._buffer: List[Dict[str, Any]] = []
+        self._seek = _indexed(db, "members_after")
+        self._sorted: Optional[list] = None
+
+    def _edges(self, n: int) -> list:
+        """The next `n` edges after the cursor, each with its `position`."""
+        if self._seek is not None:
+            return self._seek(self._cid, self._cursor, n)
+        if self._sorted is None:          # a graph with no order index: sort once, then slice
+            def rank(p):
+                return (p[0] is None, p[0] or "", p[1])
+            edges = []
+            for e in _membership_edges(self._db, self._cid):
+                e["position"] = (_eprop(e, "order_key"), str(e.get("dst") or "").encode().hex())
+                edges.append(e)
+            edges.sort(key=lambda e: rank(e["position"]))
+            if self._cursor is not None:
+                edges = [e for e in edges if rank(e["position"]) > rank(self._cursor)]
+            self._sorted = edges
+        part, self._sorted = self._sorted[:n], self._sorted[n:]
+        return part
+
+    def _read(self, n: int) -> List[Dict[str, Any]]:
+        """Up to `n` more members, reading until `n` are found or the container ends."""
+        out: List[Dict[str, Any]] = []
+        while len(out) < n and not self._done:
+            part = self._edges(n - len(out))
+            if not part:
+                self._done = True
+                break
+            self._cursor = part[-1]["position"]
+            part = [e for e in part
+                    if self._relationship is None or self._relationship(_shown_label(e))]
+            if not part:
+                continue
+            chosen = self._db.artifacts.newest_of_many(
+                [e.get("dst") for e in part], _member_pick(self._cid, self._include_archived))
+            for e in part:
+                root = e.get("dst")
+                d = _member_doc(e, chosen.get(str(root)) if root else None,
+                                self._include_archived)
+                if d is None:
+                    continue
+                if self._decrypt:
+                    decrypt_listed(d)
+                if self._positions:
+                    d[WALK_POSITION] = e["position"]
+                out.append(d)
+        return out
+
+    def take(self, n: int) -> List[Dict[str, Any]]:
+        """The next `n` members (fewer only at the end)."""
+        n = max(0, int(n))
+        got, self._buffer = self._buffer[:n], self._buffer[n:]
+        if len(got) < n:
+            got += self._read(n - len(got))
+        return got
+
+    def __iter__(self) -> "MemberWalk":
+        return self
+
+    def __next__(self) -> Dict[str, Any]:
+        if not self._buffer:
+            self._buffer = self._read(MEMBER_CHUNK)
+            if not self._buffer:
+                raise StopIteration
+        return self._buffer.pop(0)
+
+
 def iter_collection_artifacts(db: LatticeDatabase, collection_id: str, *,
                               include_archived: bool = False,
                               relationship: Optional[Callable[[Optional[str]], bool]] = None,
-                              decrypt: bool = True) -> Iterator[Dict[str, Any]]:
-    """`list_collection_artifacts` one member at a time, in order_key order.
+                              decrypt: bool = True,
+                              after: Optional[Tuple[Optional[str], str]] = None,
+                              positions: bool = False) -> MemberWalk:
+    """`list_collection_artifacts` one member at a time, in order_key order (the members with no
+    order_key last, ties by edge key).
 
-    The edges are sorted first, from their own props, so a caller that stops after one page pays
-    for that page: lineages are read `MEMBER_CHUNK` roots per statement as the walk reaches them.
-    `relationship` filters on the edge's shown label before any lineage is read. With
-    `decrypt=False` the content stays sealed and the caller opens the rows it keeps with
-    `decrypt_listed`."""
-    edges = [e for e in _membership_edges(db, collection_id)
-             if relationship is None or relationship(_shown_label(e))]
-    edges.sort(key=lambda e: (_eprop(e, "order_key") is None, _eprop(e, "order_key") or ""))
-    for i in range(0, len(edges), MEMBER_CHUNK):
-        part = edges[i:i + MEMBER_CHUNK]
-        chosen = db.artifacts.newest_of_many([e.get("dst") for e in part],
-                                             _member_pick(collection_id, include_archived))
-        for e in part:
-            root = e.get("dst")
-            d = _member_doc(e, chosen.get(str(root)) if root else None, include_archived)
-            if d is None:
-                continue
-            if decrypt:
-                decrypt_listed(d)
-            yield d
+    The edges come from the container's order index (`LatticeGraphStore.members_after`) as the
+    walk reaches them, and each step's lineages in one statement, so a caller that stops after
+    one page pays for that page and nothing before it (`MemberWalk`). `after` starts the walk past
+    a position, and with `positions` each member carries its own under `WALK_POSITION`: the
+    position of the member a page ended on resumes the walk there. `relationship` filters on the
+    edge's shown label before any lineage is read. With `decrypt=False` the content stays sealed
+    and the caller opens the rows it keeps with `decrypt_listed`."""
+    return MemberWalk(db, collection_id, include_archived=include_archived,
+                      relationship=relationship, decrypt=decrypt, after=after,
+                      positions=positions)
 
 
 def decrypt_listed(d: Dict[str, Any]) -> None:
@@ -1129,7 +1275,8 @@ def list_links(db: LatticeDatabase, artifact_id: str, *, direction: str = "both"
 
     Rows are ordered by (direction, relationship token, other-end id), so pages are stable.
     Exact or it raises: `EdgesTruncated` propagates rather than return a clipped list. Nothing
-    here authorizes; the caller filters by read."""
+    here authorizes; the caller filters by read. Bodies stay sealed: the caller opens the rows it
+    shows (`decrypt_listed`), once it knows the page."""
     if direction not in ("in", "out", "both"):
         raise ValueError(f"direction must be in, out or both, not {direction!r}")
     token = _label_token(relationship) if relationship and relationship != "*" else None
@@ -1152,14 +1299,9 @@ def list_links(db: LatticeDatabase, artifact_id: str, *, direction: str = "both"
                       or (versions[-1] if include_archived else None))
         else:
             chosen = versions[-1]
-        if chosen is None or (not include_archived and state_of(chosen) == "archived"):
+        d = _member_doc(e, chosen, include_archived)
+        if d is None:
             continue
-        d = {k: v for k, v in chosen.items() if k not in _LATTICE_INTERNAL}
-        _boundary.decrypt_artifact_content(d, strict=False)   # non-strict, as every list is
-        d["order_key"] = _eprop(e, "order_key")
-        d["origin"] = bool(_eprop(e, "is_origin"))
-        d["propagate"] = _prop_mask(e)
-        d["relationship"] = _shown_label(e)
         d["direction"] = side
         out.append((side, e.get("label") or "", str(other), d))
     out.sort(key=lambda r: r[:3])
@@ -1194,7 +1336,7 @@ def count_other_containers_for_root(db: LatticeDatabase, root_id: str,
 #
 # The origin chain is the creation lineage: `is_origin` + containment edges, immutable after
 # creation. `get_origin_root` is the encrypted-search PRINCIPAL (the master-key root — stable under
-# grant churn); `list_origin_descendants` is the grant light-cone: BFS down origin containment,
+# grant churn); `list_cone_descendants` is the grant light-cone: BFS down origin containment,
 # pruned by each edge's `propagate` action mask. Plus the artifact lifecycle utilities that ride
 # these edges (archive / batch-commit / delete-by-root / remove-edges).
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1283,6 +1425,38 @@ def get_origin_root(db: LatticeDatabase, artifact_id: str) -> str:
         current = parent_id
 
 
+def get_origin_roots_many(db: LatticeDatabase, artifact_ids) -> Dict[str, str]:
+    """`get_origin_root` for many artifacts: `{id: root}`, walking every chain a level at a time
+    with one batched edge read per level (`_frontier_edges`), not one read per node. Each step is
+    `get_origin_parent`'s: the creation edge in, a truncated read raised. A node the batched read
+    did not answer is read on its own."""
+    ids = list(dict.fromkeys(str(a) for a in artifact_ids if a))
+    at = {a: a for a in ids}                    # each artifact's walk, at its current node
+    seen = {a: {a} for a in ids}
+    roots: Dict[str, str] = {}
+    while at:
+        frontier = list(dict.fromkeys(at.values()))
+        level = _frontier_edges(db, frontier, "in")
+        parent: Dict[str, Optional[str]] = {}
+        for node in frontier:
+            if node in level:
+                parent[node] = next((e.get("src") for e in level[node] if _eprop(e, "is_origin")),
+                                    None)
+            else:
+                p = get_origin_parent(db, node)
+                parent[node] = p[0] if p else None
+        moving = {}
+        for a, node in at.items():
+            up = parent.get(node)
+            if not up or up in seen[a]:
+                roots[a] = node
+            else:
+                seen[a].add(up)
+                moving[a] = up
+        at = moving
+    return roots
+
+
 #: How far an origin chain may run before the lattice is declared malformed. A containment chain is
 #: a few levels deep in practice; a number this size is reached only by a cycle the edge writer
 #: should have made impossible.
@@ -1298,7 +1472,7 @@ def origin_chain(db: LatticeDatabase, artifact_id: str, action: str,
 
     That mask is the attenuation, and it is why this is a walk rather than a lookup. A grant does
     not reach an artifact because it names an ancestor; it reaches it because every edge on the
-    path between them carries the action. `list_origin_descendants` prunes the subtree behind such
+    path between them carries the action. `list_cone_descendants` prunes the subtree behind such
     an edge on the way DOWN; this stops at the same edge on the way UP, through the same
     `attenuation.propagates` operator, so the two directions cannot disagree about which edges
     conduct.
@@ -1362,8 +1536,7 @@ class OriginChainUnterminated(RuntimeError):
 def light_cone(db: LatticeDatabase, artifact_id: str, action: str, *,
                root_id: Optional[str] = None, cut=None, ceiling: int = ORIGIN_WALK_CEILING,
                edge_memo: Optional[dict] = None):
-    """Every resource a grant could sit on to reach `artifact_id` under `action`, nearest first
-    (BUG-074, John 2026-11-14).
+    """Every resource a grant could sit on to reach `artifact_id` under `action`, nearest first.
 
     Yields the artifact, its root, then every node above it along `contains` edges, whether the
     creation edge or any other, breadth-first. Each edge conducts only when its `propagate` mask
@@ -1425,6 +1598,52 @@ def light_cone(db: LatticeDatabase, artifact_id: str, action: str, *,
         frontier = nxt
 
 
+def denied_from_above(db: LatticeDatabase, artifact_id: str, action: str, denies: set, *,
+                      root_id: Optional[str] = None, ceiling: int = ORIGIN_WALK_CEILING,
+                      edge_memo: Optional[dict] = None) -> bool:
+    """The one deny rule at `artifact_id`, asked from the artifact up: a deny on one of `denies`
+    reaches it when it sits on the artifact, its root, up the creation chain whatever each
+    creation edge conducts, or up any `contains` edge that carries `action`. It is
+    `diamond.Reach(deny=True)` walked from the other end, as `prism.trust.reach.Reach.denied_at`
+    walks it, so its cost is the artifact's ancestors, never the deny's descendants. A walk that
+    does not close within `ceiling` nodes answers True: a malformed walk refuses."""
+    if not denies:
+        return False
+    first = str(artifact_id)
+    seen, frontier = {first}, [first]
+    if root_id and str(root_id) not in seen:
+        seen.add(str(root_id))
+        frontier.append(str(root_id))
+    while frontier:
+        nxt = []
+        for node in frontier:
+            if node in denies:
+                return True
+            if edge_memo is not None and node in edge_memo:
+                edges = edge_memo[node]
+            else:
+                try:
+                    edges = db.graph.edges_of(node, label=_CONTAINS, direction="in") or []
+                except Exception:  # noqa: BLE001 — an unreadable edge set: refuse
+                    return True
+                if edge_memo is not None:
+                    edge_memo[node] = edges
+            for e in edges:
+                src = e.get("src")
+                if not src or not (_eprop(e, "is_origin")
+                                   or _propagates(_prop_mask(e), action)):
+                    continue
+                src = str(src)
+                if src in seen:
+                    continue
+                seen.add(src)
+                if len(seen) > ceiling:
+                    return True
+                nxt.append(src)
+        frontier = nxt
+    return False
+
+
 def _frontier_edges(db: LatticeDatabase, frontier: list, direction: str = "out") -> Dict[str, list]:
     """The containment edges out of (or into) a whole BFS frontier in one batched read, keyed by
     node. Empty when the graph store has no batched read or the batched read fails for a reason
@@ -1440,29 +1659,48 @@ def _frontier_edges(db: LatticeDatabase, frontier: list, direction: str = "out")
         return {}
 
 
-def origin_neighbours(db: LatticeDatabase, nodes: list, action: str, *,
-                      direction: str = "out") -> Dict[str, List[str]]:
-    """One level of the light cone around *nodes*: for each node, the nodes one origin
-    containment edge away whose `propagate` mask carries *action*. `out` gives the members a grant
-    on the node reaches; `in` gives the containers whose grant reaches the node.
+def cone_neighbours(db: LatticeDatabase, nodes: list, action: str, *,
+                    direction: str = "out", deny: bool = False,
+                    edge_memo: Optional[Dict[str, dict]] = None) -> Dict[str, List[str]]:
+    """One level of the light cone around *nodes*: for each node, the nodes one `contains` edge
+    away, the creation edge or a link, whose `propagate` mask carries *action*. `out` gives the
+    members a grant on the node reaches; `in` gives the containers whose grant reaches the node.
 
-    One batched read for the level, the same edge rule as `list_origin_descendants`, and the same
+    `deny` is the deny side's step, which also crosses every creation edge whatever it conducts: a
+    deny holds against everything created under the node it sits on, and through a link only as
+    far as the link conducts. A link conducts only what its writer could share (the add-to-container
+    route writes it blocked unless the writer holds Share on the source), so following links widens
+    no one's reach past what they could already be given. Context edges (`edge.CONTEXT_LABEL`) are
+    another label and are never read here.
+
+    One batched read for the level, the same edge rule as `list_cone_descendants`, and the same
     failure rules: a truncated read raises, any other unreadable edge set reads as no edges, which
-    under-reaches."""
+    under-reaches.
+
+    `edge_memo` keeps each node's edges for one request, by direction (`{"in": {node: edges},
+    "out": {...}}`), so the cones of one request for different actions share the reads. It keeps
+    the edges, never a verdict: every mask is still tested against this call's action."""
     end = "dst" if direction == "out" else "src"
-    level = _frontier_edges(db, nodes, direction)
+    memo = edge_memo.setdefault(direction, {}) if edge_memo is not None else None
+    todo = [n for n in nodes if memo is None or n not in memo]
+    level = _frontier_edges(db, todo, direction) if todo else {}
     out: Dict[str, List[str]] = {}
     for node in nodes:
-        try:
-            edges = level[node] if node in level else (
-                db.graph.edges_of(node, label=_CONTAINS, direction=direction) or [])
-        except EdgesTruncated:
-            raise
-        except Exception:
-            edges = []
+        if memo is not None and node in memo:
+            edges = memo[node]
+        else:
+            try:
+                edges = level[node] if node in level else (
+                    db.graph.edges_of(node, label=_CONTAINS, direction=direction) or [])
+            except EdgesTruncated:
+                raise
+            except Exception:
+                edges = []
+            if memo is not None:
+                memo[node] = edges
         near = []
         for e in edges:
-            if not _eprop(e, "is_origin") or not _propagates(_prop_mask(e), action):
+            if not (_propagates(_prop_mask(e), action) or (deny and _eprop(e, "is_origin"))):
                 continue
             other = e.get(end)
             if other:
@@ -1471,9 +1709,11 @@ def origin_neighbours(db: LatticeDatabase, nodes: list, action: str, *,
     return out
 
 
-def list_origin_descendants(db: LatticeDatabase, root_ids: list, action: str) -> set:
-    """The propagation light-cone: every id reachable from *root_ids* via origin containment
-    edges whose `propagate` mask allows *action* (None mask = unrestricted). BFS,
+def list_cone_descendants(db: LatticeDatabase, root_ids: list, action: str, *,
+                          deny: bool = False) -> set:
+    """The propagation light-cone: every id reachable from *root_ids* via `contains` edges, the
+    creation edge or a link, whose `propagate` mask allows *action* (None mask = unrestricted);
+    with `deny`, also across every creation edge whatever it conducts (`cone_neighbours`). BFS,
     globally-unique vertices, seeds excluded.
 
     The per-edge prune is `attenuation.propagates` rather than a local membership test. Spelled
@@ -1499,13 +1739,13 @@ def list_origin_descendants(db: LatticeDatabase, root_ids: list, action: str) ->
     out: set = set()
     while True:
         nxt = []
-        # `origin_neighbours` raises a truncated read rather than swallowing it. This walk is the
+        # `cone_neighbours` raises a truncated read rather than swallowing it. This walk is the
         # light cone: `lightcone.resolve` seeds from it and hands the result to `OracleService` to
         # derive content keys. Dropping an unreadable edge row under-reaches, which is fail-closed;
         # a truncated read means "there are more members and I did not look at them", and going
         # on past it gives an authorization answer different from the one the graph supports.
         # Nothing above this can tell that from a small container, so it has to travel.
-        for node, near in origin_neighbours(db, frontier, action).items():
+        for node, near in cone_neighbours(db, frontier, action, deny=deny).items():
             for dst in near:
                 if dst in seen:
                     continue
@@ -1578,6 +1818,21 @@ def delete_artifacts_by_root(db: LatticeDatabase, root_id: str) -> list:
     return deleted
 
 
+def erase_versions(db: LatticeDatabase, version_ids) -> Tuple[int, int]:
+    """Hard-delete these version rows and every edge touching each. Returns `(rows, edges)`.
+
+    The row half of the per-artifact erase (`services/artifact_erasure.erase_artifact`), which
+    reports both counts. Silent on the feed like every delete here: its callers announce it."""
+    rows = edges = 0
+    for vid in version_ids:
+        if not vid:
+            continue
+        n = db.artifacts.delete_artifact(vid)
+        rows += 1
+        edges += n if isinstance(n, int) and not isinstance(n, bool) else 0
+    return rows, edges
+
+
 def archive_artifact(db: LatticeDatabase, user_id: str, artifact_id: str) -> bool:
     """Soft delete: mark archived, gated on a `can_delete` grant on the parent collection.
 
@@ -1600,9 +1855,8 @@ def archive_artifact(db: LatticeDatabase, user_id: str, artifact_id: str) -> boo
     if not any(getattr(g, "can_delete", False) for g in grants):
         return False
     raw["state"] = "archived"
-    db.artifacts.put_artifact(raw)
-    doc = _feed_doc(raw, modified_by=user_id)
-    _after_commit(db, lambda: _boundary.emit_artifact_change(doc, _boundary.DELETED))
+    _announce(db, _feed_doc(raw, modified_by=user_id), _boundary.DELETED,
+              lambda: db.artifacts.put_artifact(raw))
     return True
 
 
@@ -1680,13 +1934,9 @@ def _grant_docs(db: LatticeDatabase, *, state: Optional[str] = None):
     return db.artifacts.list_artifacts(content_type=_GRANT_CT, state=state)
 
 
-# A `LIMIT` that silently truncates an authorization answer is a security defect, not a slow
-# path: the caller cannot tell a principal with no grant on a resource from a principal whose
-# grant fell off the end of the page. So the seek takes a ceiling far above any real grant
-# fan-out (a principal holds tens of grants; a resource, hundreds), and saturating it falls back
-# to the exhaustive scan rather than returning a short list. The answer is exact at any size; the
-# seek is what makes the ordinary size cheap.
-_GRANT_SEEK_CEILING = 20_000
+#: No `LIMIT`: a grant read that silently truncated could not tell a principal with no grant on a
+#: resource from one whose grant fell off the end of a page.
+_ALL_ROWS = 1 << 62
 
 
 def _grant_docs_by(db: LatticeDatabase, field: str, value: Any) -> list:
@@ -1705,12 +1955,10 @@ def _grant_docs_by(db: LatticeDatabase, field: str, value: Any) -> list:
     if not value:
         return []
     try:
-        rows = db.artifacts.list_by_doc_field(
-            content_type=_GRANT_CT, field=field, value=value, limit=_GRANT_SEEK_CEILING)
+        return db.artifacts.list_by_doc_field(
+            content_type=_GRANT_CT, field=field, value=value, limit=_ALL_ROWS)
     except (AttributeError, ValueError):
-        rows = None                       # a store without the seek — fall through to the scan
-    if rows is not None and len(rows) < _GRANT_SEEK_CEILING:
-        return rows
+        pass                              # a store without the seek — fall through to the scan
     return [d for d in db.artifacts.list_artifacts(content_type=_GRANT_CT,
                                                    include_archived=True)
             if d.get(field) == value]
@@ -1753,38 +2001,33 @@ def update_grant(db: LatticeDatabase, entity: Any) -> Any:
     return entity
 
 
-def _grant_docs_by_pair(db: LatticeDatabase, grantee_id: str, resource_id: str) -> list:
-    """Grant docs naming both `grantee_id` and `resource_id`, matched in SQL.
-
-    Seeking by `grantee_id` alone and filtering the resource in Python parses every grant the
-    principal holds, and a principal that creates artifacts holds one per artifact: listing a
-    700-member container it made parsed about a million grant docs. Matching both fields in SQL
-    parses only the grants on this one resource for this one principal."""
-    if not grantee_id or not resource_id:
+def _group_docs(db: LatticeDatabase, grantee_id: str, resource_id: Optional[str] = None) -> list:
+    """The group grant docs of the groups the principal's token stated (`group_claims.of`), on
+    `resource_id` when given; [] for a principal with none recorded."""
+    from mantle.db import group_claims
+    groups = set(group_claims.of(grantee_id))
+    if not groups:
         return []
-    try:
-        rows = db.artifacts.list_by_doc_fields(
-            content_type=_GRANT_CT, fields={"resource_id": resource_id, "grantee_id": grantee_id},
-            limit=_GRANT_SEEK_CEILING)
-    except (AttributeError, ValueError):
-        rows = None
-    if rows is not None and len(rows) < _GRANT_SEEK_CEILING:
-        return rows
-    return [d for d in _grant_docs_by(db, "grantee_id", grantee_id)
-            if d.get("resource_id") == resource_id]
+    docs = (_grant_docs_by(db, "resource_id", resource_id) if resource_id
+            else [d for gid in groups for d in _grant_docs_by(db, "grantee_id", gid)])
+    return [d for d in docs if d.get("grantee_type") == "group" and d.get("grantee_id") in groups]
 
 
 def get_active_grants_for_principal_resource(db: LatticeDatabase, grantee_id: str,
                                              resource_id: str) -> list:
-    """The direct grants one principal holds on one resource — the light-cone hot path.
-
-    Matches both fields in SQL (`_grant_docs_by_pair`), so the cost is the grants this
-    principal holds on this resource, not every grant it holds.
+    """The direct grants one principal holds on one resource, for grant management (issue,
+    revoke, provision): the grants on the resource, by its index, kept for this principal. Access
+    is never decided from it: that is the diamond resolver's (`search/mantle/lightcone.py`).
 
     An invite is no principal's grant until it is claimed, whatever its grantee id says (the
     claim token's hash, which no principal id matches): the light-cone verifier reads only
-    principal grants, and so does this."""
-    return [from_lattice_doc(d, GrantEntity) for d in _grant_docs_by_pair(db, grantee_id, resource_id)
+    principal grants, and so does this. The group grants of the groups the principal's token
+    stated count as its own (`group_claims`)."""
+    if not grantee_id or not resource_id:
+        return []
+    docs = [d for d in _grant_docs_by(db, "resource_id", resource_id)
+            if d.get("grantee_id") == grantee_id] + _group_docs(db, grantee_id, resource_id)
+    return [from_lattice_doc(d, GrantEntity) for d in docs
             if d.get("state") == "active"
             and d.get("resource_id") == resource_id
             and d.get("grantee_type") != "invite"
@@ -1793,41 +2036,181 @@ def get_active_grants_for_principal_resource(db: LatticeDatabase, grantee_id: st
 
 def get_active_grants_for_grantee(db: LatticeDatabase, grantee_id: str,
                                   grantee_type: str = "user") -> list:
-    return [from_lattice_doc(d, GrantEntity) for d in _grant_docs_by(db, "grantee_id", grantee_id)
+    """The active grants a grantee holds; a user principal's include the group grants of the
+    groups its token stated (`group_claims`)."""
+    docs = [d for d in _grant_docs_by(db, "grantee_id", grantee_id) if d.get("grantee_type") == grantee_type]
+    if grantee_type == "user":
+        docs += _group_docs(db, grantee_id)
+    return [from_lattice_doc(d, GrantEntity) for d in docs
             if d.get("state") == "active"
-            and d.get("grantee_type") == grantee_type
             and _unexpired(d)]
 
 
-def get_active_collection_ids_for_user(db: LatticeDatabase, user_id: str) -> list:
-    """The user's read light-cone: every resource an active, unexpired user-grant AUTHORIZES a
-    read on. This is what `db.access.reachable_collections` walks outward from, so it
-    is the seed of the whole read decision on the embeddable surface.
+def _reach_rows(db: LatticeDatabase, grantee_id: str, grantee_type: str) -> list:
+    return db.artifacts.db.read().execute(
+        "SELECT grant_id, resource_id, effect, flags, expires_at FROM grant_reach "
+        "WHERE grantee_id = ? AND state = 'active' AND grantee_type = ?",
+        (str(grantee_id), str(grantee_type))).fetchall()
 
-    `_doc_mask(d).allows("read")` and not `d.get("can_read")`: the bare column read is True for
-    a `deny`-effect grant too — a deny grant's bits name the actions it denies — so a grant
-    written to say "this user must not read this" seeded the reader's light cone with it. Same
-    defect as `access.invokable_resources`, one layer down, and it failed OPEN for reads.
 
-    Deny is then subtracted, matching the deny-first precedence `services.dependencies.
-    check_access` enforces, so holding both an allow and a deny on the same resource denies
-    whichever order the store returns them in. The subtraction is DIRECT-only: containment
-    expansion happens in the caller, so a deny on a child does not prune that child out of the
-    cone its allowed parent projects. That is a known partial — narrower than before, not as
-    narrow as `check_access`, which re-tests deny at every level of its walk — and it is the
-    fail-closed direction at every step, never the open one.
+class ReachGrant:
+    """A grant as its reach row gives it: the fields "what may this principal reach" reads (its id,
+    resource, effect, expiry and kind) and its authority as one `Mask` (`mask`), which
+    `entities.grant.mask_of` returns as is. Built from `grant_reach` without parsing the doc."""
 
-    Order is preserved (a list, deduplicated by the store's own seek order) because callers
-    treat it as a sequence.
-    """
-    docs = [d for d in _grant_docs_by(db, "grantee_id", user_id)
-            if d.get("state") == "active"
-            and d.get("grantee_type") == "user"
-            and d.get("resource_id")
-            and _unexpired(d)]
-    masked = [(d["resource_id"], _doc_mask(d)) for d in docs]
-    denied = {rid for rid, m in masked if m.is_deny and m.carries("read")}
-    return [rid for rid, m in masked if m.allows("read") and rid not in denied]
+    __slots__ = ("id", "resource_id", "effect", "expires_at", "grantee_type", "mask")
+
+    def __init__(self, id, resource_id, effect, expires_at, grantee_type, mask):
+        self.id, self.resource_id, self.effect = id, resource_id, effect
+        self.expires_at, self.grantee_type, self.mask = expires_at, grantee_type, mask
+
+    def __repr__(self) -> str:                                    # pragma: no cover - debugging
+        return "ReachGrant(%r on %r, %r)" % (self.id, self.resource_id, self.mask)
+
+
+def active_reach_grants(db: LatticeDatabase, grantee_id: str,
+                        grantee_type: str = "user") -> list:
+    """The active, unexpired grants a grantee holds, a user's including the group grants of the
+    groups its token stated, as :class:`ReachGrant`: what `get_active_grants_for_grantee` answers,
+    read from `grant_reach` rather than by parsing every grant doc. An account holding tens of
+    thousands of grants reads them in a fraction of a second this way, against seconds for the
+    docs."""
+    try:
+        rows = [(r, grantee_type) for r in _reach_rows(db, grantee_id, grantee_type)]
+        if grantee_type == "user":
+            from mantle.db import group_claims
+            for gid in group_claims.of(grantee_id):
+                rows.extend((r, "group") for r in _reach_rows(db, gid, "group"))
+    except sqlite3.OperationalError:
+        # No `grant_reach` in this store (an embedded genesis store): the grants by their docs.
+        return get_active_grants_for_grantee(db, grantee_id=grantee_id, grantee_type=grantee_type)
+    return _reach_grants(rows)
+
+
+def _reach_grants(rows) -> list:
+    """`[((grant_id, resource_id, effect, flags, expires_at), grantee_type)]` as unexpired
+    :class:`ReachGrant`."""
+    from mantle.attenuation import _ALLOW_BIT, Mask
+    out = []
+    for (grant_id, resource_id, effect, flags, expires_at), gtype in rows:
+        if expires_at and not _unexpired({"expires_at": expires_at}):
+            continue
+        # As `Grant` normalizes it: an empty or absent effect is an allow.
+        norm = str(effect or "").strip().lower() or "allow"
+        mask = Mask(int(flags) | (_ALLOW_BIT if norm == "allow" else 0))
+        out.append(ReachGrant(grant_id, resource_id or "", norm, expires_at, gtype, mask))
+    return out
+
+
+def reach_grants_by_id(db: LatticeDatabase, grant_ids, grantee_id: str,
+                       grantee_type: str = "user") -> Optional[list]:
+    """Of the grants `grant_ids`, those :func:`active_reach_grants` would answer for this grantee
+    now (active, unexpired, held by it or, for a user, by one of its groups), read by the reach
+    index's key: what a few written grants change of a grantee's held grants, without reading the
+    rest. None when the store has no `grant_reach`."""
+    ids = sorted({str(i) for i in grant_ids if i})
+    from mantle.db import group_claims
+    who = {(str(grantee_id), grantee_type)}
+    if grantee_type == "user":
+        who |= {(str(gid), "group") for gid in group_claims.of(grantee_id)}
+    rows = []
+    try:
+        con = db.artifacts.db.read()
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            for r in con.execute(
+                    "SELECT grant_id, resource_id, effect, flags, expires_at, grantee_id, grantee_type "
+                    "FROM grant_reach WHERE grant_id IN (%s) AND state = 'active'"
+                    % ",".join("?" * len(part)), part).fetchall():
+                if (str(r[5]), str(r[6])) in who:
+                    rows.append((tuple(r[:5]), str(r[6])))
+    except (sqlite3.OperationalError, AttributeError):
+        return None
+    return _reach_grants(rows)
+
+
+def active_reach_grants_on(db: LatticeDatabase, grantee_id: str, resource_ids,
+                           grantee_type: str = "user") -> Optional[list]:
+    """:func:`active_reach_grants` kept to those on `resource_ids`, read by the reach index on
+    `(resource_id, grantee_id)`: the diamond resolver's seeds for a few targets, whose cost follows
+    the nodes above them, not every grant the grantee holds. None when the store has no
+    `grant_reach`."""
+    ids = sorted({str(r) for r in resource_ids if r})
+    from mantle.db import group_claims
+    who = [(str(grantee_id), grantee_type)]
+    if grantee_type == "user":
+        who += [(str(gid), "group") for gid in group_claims.of(grantee_id)]
+    rows = []
+    try:
+        con = db.artifacts.db.read()
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            marks = ",".join("?" * len(part))
+            for gid, gtype in who:
+                rows.extend((r, gtype) for r in con.execute(
+                    "SELECT grant_id, resource_id, effect, flags, expires_at FROM grant_reach "
+                    "WHERE resource_id IN (%s) AND grantee_id = ? AND state = 'active' "
+                    "AND grantee_type = ?" % marks, (*part, gid, gtype)).fetchall())
+    except (sqlite3.OperationalError, AttributeError):
+        return None
+    return _reach_grants(rows)
+
+
+def active_holders_on(db: LatticeDatabase, resource_id: str) -> list:
+    """`[(grantee_id, ReachGrant)]` for every active, unexpired grant on `resource_id`, any grantee,
+    read by the reach index on `resource_id`: the resolver's answer to who holds a grant on one
+    resource. A store with no `grant_reach` (an embedded genesis store) reads the grant docs."""
+    try:
+        rows = db.artifacts.db.read().execute(
+            "SELECT grantee_id, grant_id, resource_id, effect, flags, expires_at, grantee_type "
+            "FROM grant_reach WHERE resource_id = ? AND state = 'active'",
+            (str(resource_id),)).fetchall()
+    except (sqlite3.OperationalError, AttributeError):
+        from mantle.entities.grant import mask_of
+        out = []
+        for g in get_grants_for_collection(db, resource_id):
+            if getattr(g, "state", "active") != "active" or not _unexpired(
+                    {"expires_at": getattr(g, "expires_at", None)}):
+                continue
+            effect = str(getattr(g, "effect", "") or "").strip().lower() or "allow"
+            out.append((str(g.grantee_id or ""), ReachGrant(
+                g.id, str(resource_id), effect, getattr(g, "expires_at", None),
+                getattr(g, "grantee_type", "") or "", mask_of(g))))
+        return out
+    # `_reach_grants` drops an expired grant, so each row is read on its own to keep its grantee.
+    return [(str(r[0] or ""), g) for r in rows
+            for g in _reach_grants([((r[1], r[2], r[3], r[4], r[5]), r[6])])]
+
+
+def contains_ancestors(db: LatticeDatabase, nodes, cap: int) -> Optional[set]:
+    """*nodes* and every node above them by any `contains` edge, a creation edge or a link,
+    whatever it conducts: where a grant could sit to reach them. None when the walk passes `cap`
+    nodes, an edge set is truncated, or the store has no batched edge read."""
+    seen = {str(n) for n in nodes if n}
+    front = sorted(seen)
+    while front:
+        if getattr(db.graph, "edges_of_many", None) is None:
+            return None
+        try:
+            edges = db.graph.edges_of_many(front, label=_CONTAINS, direction="in")
+        except Exception:  # noqa: BLE001 — truncated or unreadable: the caller reads every seed
+            return None
+        nxt = []
+        for n in front:
+            for e in edges.get(n, ()) or ():
+                src = e.get("src")
+                if src and src not in seen:
+                    seen.add(src)
+                    nxt.append(src)
+        if len(seen) > cap:
+            return None
+        front = nxt
+    return seen
+
+
+def active_reach(db: LatticeDatabase, grantee_id: str, grantee_type: str = "user") -> list:
+    """`[(resource_id, Mask, grant_id)]` of :func:`active_reach_grants`."""
+    return [(g.resource_id, g.mask, g.id) for g in active_reach_grants(db, grantee_id, grantee_type)]
 
 
 def get_grants_for_collection(db: LatticeDatabase, collection_id: str) -> list:
@@ -1847,9 +2230,10 @@ def upsert_user_collection_grant(db: LatticeDatabase, *, user_id: str, collectio
                                  can_evict: bool = False, can_invoke: bool = False,
                                  can_add: bool = False, can_share: bool = False,
                                  can_admin: bool = False,
-                                 name: Optional[str] = None):
-    """Upsert a user→artifact grant. Returns ``(grant, changed)`` — logic ported verbatim from
-    `db.store` (find the active user grant, update flags in place, else mint one)."""
+                                 name: Optional[str] = None, create: bool = True):
+    """Upsert a user→artifact grant. Returns ``(grant, changed)``: the active user grant has its
+    flags updated in place, else one is minted. With ``create=False`` none is minted, and
+    ``(None, False)`` says there was no grant to change."""
     import uuid as _uuid
 
     existing = get_active_grants_for_principal_resource(
@@ -1886,6 +2270,8 @@ def upsert_user_collection_grant(db: LatticeDatabase, *, user_id: str, collectio
         #: have — and the two sides were the same object anyway.
         update_grant(db, user_grant)
         return user_grant, True
+    if not create:
+        return None, False
     from mantle.services.seed_plan import grant_id as _planned_id
     grant = GrantEntity(
         id=_planned_id(collection_id, "user", user_id) or str(_uuid.uuid4()),
@@ -1928,10 +2314,12 @@ def get_collections_by_owner_and_type(db: LatticeDatabase, owner_id: str,
 
 def get_containers_for_user(db: LatticeDatabase, user_id: str,
                             content_type: Optional[str] = None) -> list:
-    """Containers reachable through the user's read light-cone, optionally one content_type.
-    (the legacy store's untyped branch required `content_type != null` — preserved: a container IS typed.)"""
+    """The containers the user's read grants sit on that its light cone holds
+    (`access.granted_resources`), optionally of one content_type. A container is typed, so a
+    resource with no content_type is not one."""
+    from mantle.db.access import granted_resources
     out = []
-    for cid in get_active_collection_ids_for_user(db, user_id):
+    for cid in granted_resources(db, user_id):
         raw = db.artifacts.get_artifact(cid)
         if raw is None:
             continue
@@ -2332,6 +2720,19 @@ def list_live_artifacts_by_context_content_type(db: LatticeDatabase, content_typ
     return out
 
 
+def spend_challenge(db: LatticeDatabase, digest: str, until: float) -> bool:
+    """Mark the inbound challenge with this digest used, kept until ``until`` (epoch seconds).
+    Answers True the first time a digest is spent and False every time after, decided in one
+    write, so two requests racing with the same challenge cannot both pass. Rows whose window has
+    closed are dropped in the same write."""
+    import time as _time
+    with db.artifacts.db.write() as cur:
+        cur.execute("DELETE FROM spent_challenge WHERE until < ?", (_time.time(),))
+        cur.execute("INSERT OR IGNORE INTO spent_challenge(digest, until) VALUES(?, ?)",
+                    (digest, float(until)))
+        return (cur.rowcount or 0) == 1
+
+
 __all__ = [
     "LatticeDatabase", "open_database",
     "after_key", "mid_key",
@@ -2345,19 +2746,21 @@ __all__ = [
     "CollectionEntity",
     "create_collection", "get_collection_by_id", "update_collection", "delete_collection",
     "get_last_order_key", "add_artifact_to_collection", "remove_artifact_from_collection",
+    "remove_artifacts_from_collection",
+    "spend_challenge",
     "origin_chain", "OriginChainUnterminated", "ORIGIN_WALK_CEILING",
     "set_edge_order_key", "reorder_collection_artifacts", "move_members_before",
     "list_collection_artifacts",
-    "iter_collection_artifacts", "decrypt_listed",
+    "iter_collection_artifacts", "MemberWalk", "WALK_POSITION", "decrypt_listed",
     "count_other_containers_for_root",
     "GrantEntity",
     "create_grant", "get_grant_by_id", "update_grant",
     "get_active_grants_for_principal_resource", "get_active_grants_for_grantee",
-    "get_active_collection_ids_for_user", "get_grants_for_collection",
+    "get_grants_for_collection", "active_holders_on",
     "upsert_user_collection_grant", "get_active_grants_by_key",
     "get_active_grant_key_grants_for_collection", "get_containers_for_user",
     "get_edge", "add_artifacts_to_collection_batch", "remove_all_edges_for_root",
-    "get_origin_parent", "get_origin_root", "list_origin_descendants",
+    "get_origin_parent", "get_origin_root", "list_cone_descendants",
     "get_relationship_target",
     "delete_artifacts_by_root", "archive_artifact",
     "get_collections_by_owner_and_type", "is_materialized", "mark_materialized",

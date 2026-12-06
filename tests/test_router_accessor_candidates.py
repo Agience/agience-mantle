@@ -161,3 +161,27 @@ def test_candidates_refuses_to_answer_without_a_narrower():
     acc = MantleSseSearchAccessor(object(), store_db=_FakeStoreDB())
     with pytest.raises(ValueError, match="TokenNarrower"):
         acc.candidates(_query())
+
+
+@pytest.mark.parametrize("budget", [5, 500])
+def test_a_candidate_costs_no_store_read_whatever_the_budget(budget):
+    """The resolve already held each doc: its collection rides in `collections`, and the
+    collection's cell principal is the one its context names. So the reads stay flat (none) as
+    the candidate budget grows."""
+    ids = ["a%03d" % i for i in range(600)]
+    scope = AuthorizedScope(
+        [("p1", "c1"), ("p2", "c2")], frozenset(ids),
+        {a: "2026-01-01T00:00:%02dZ" % (i % 60) for i, a in enumerate(ids)},
+        {a: ("c1" if i % 2 else "c2") for i, a in enumerate(ids)},
+    )
+    acc = _accessor(matches=ids)
+    reads = []
+    with patch(_RESOLVE, return_value=scope), \
+         patch.object(acc, "_safe_get", side_effect=lambda *a, **k: reads.append(a)), \
+         patch("mantle.search.mantle.principal.resolve_cell_principal",
+               side_effect=lambda *a, **k: reads.append(a)):
+        out = acc.candidates(_query(), candidate_budget=budget)
+    assert len(out["candidates"]) == budget
+    assert reads == []
+    owner = {"c1": "p1", "c2": "p2"}
+    assert all(c["principal_id"] == owner[c["collection_id"]] for c in out["candidates"])

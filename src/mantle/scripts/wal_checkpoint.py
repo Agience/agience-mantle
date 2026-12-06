@@ -6,7 +6,7 @@
     mantle-wal-checkpoint --mode PASSIVE      # fold frames, do NOT reset the file
     mantle-wal-checkpoint --json              # for a cron or a health script
 
-Why this is a command and not an automatic behaviour. On node 71 the WAL reached **30.4 GiB**
+Why this is a command and not an automatic behaviour. On a deployed node the WAL reached **30.4 GiB**
 against a 9.58 GiB database, and every cold read paid for it — one query measured **>45 s cold
 against 6.28 s warm**. `db/schema.py` now sets `wal_autocheckpoint=2000`, which BOUNDS growth, and
 `main.py` truncates on clean shutdown, which RECLAIMS it. Neither covers a node that has been up

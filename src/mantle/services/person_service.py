@@ -62,7 +62,7 @@ def get_user_by_id(db, id: str,  # noqa: A002 — keep `id` for compat
     if not id:
         return None
     client = get_origin_client()
-    if not getattr(client, "_base", ""):  # noqa: SLF001
+    if not getattr(client, "enabled", bool(getattr(client, "_base", ""))):
         # No Origin URI configured: a standalone node owns no person records to fetch.
         logger.debug("No ORIGIN_URI configured; get_user_by_id(%s) resolves to None", id)
         return None

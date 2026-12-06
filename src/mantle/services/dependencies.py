@@ -36,8 +36,7 @@ from mantle.db import backend as db_store
 from mantle.services.bootstrap_types import AUTHORITY_COLLECTION_SLUG
 from mantle.services.platform_topology import get_id
 from mantle.entities.person import Person
-from mantle.attenuation import propagates
-from mantle.entities.grant import Grant as GrantEntity, grant_is_allow, grant_is_deny
+from mantle.entities.grant import Grant as GrantEntity, grant_is_deny, mask_of
 from mantle.services import grant_key_service
 
 logger = logging.getLogger(__name__)
@@ -124,10 +123,26 @@ async def offload_sync(fn, *args, **kwargs):
     if kwargs:
         fn, args = partial(fn, *args, **kwargs), ()
     fn = stall_watchdog.track(fn)
-    if thread_lanes.gives_way():
-        return await anyio.to_thread.run_sync(thread_lanes.bulk_call(fn), *args, limiter=thread_lanes.limiter())
-    with thread_lanes.interactive_call():
-        return await anyio.to_thread.run_sync(fn, *args, limiter=thread_lanes.limiter())
+    with thread_lanes.other_call():
+        if thread_lanes.gives_way():
+            return await anyio.to_thread.run_sync(thread_lanes.bulk_call(fn), *args,
+                                                  limiter=thread_lanes.limiter())
+        with thread_lanes.interactive_call():
+            return await anyio.to_thread.run_sync(fn, *args, limiter=thread_lanes.limiter())
+
+
+async def offload_search(fn, *args, **kwargs):
+    """`offload_sync` for a search: on the search lane (`thread_lanes.SEARCH`) whatever the request's
+    lane, so searches never hold the threads another store call needs, and giving way at their
+    checkpoints to every other store call in flight."""
+    import anyio.to_thread
+    from mantle.services import stall_watchdog, thread_lanes
+
+    if kwargs:
+        fn, args = partial(fn, *args, **kwargs), ()
+    fn = stall_watchdog.track(fn)
+    return await anyio.to_thread.run_sync(thread_lanes.search_call(fn), *args,
+                                          limiter=thread_lanes.search_limiter())
 
 
 # ---------------------------------------------------------------------------
@@ -235,9 +250,8 @@ class AuthContext:
         reservation is enforced. It is a plain string, and `user_id` on the default JWT path is
         `str(payload.get("sub"))` — passed through from the token untouched. So a token whose `sub`
         is the literal `public` produced a caller whose grant lookups return the COMMONS' grants as
-        its own direct grants: `_check_grants` asks
-        `get_active_grants_for_principal_resource(grantee_id=auth.user_id)`, and every grant that
-        made something public is a grant to exactly that id.
+        its own grants: `check_access` seeds its cone from the grants held by `auth.user_id`, and
+        every grant that made something public is a grant to exactly that id.
 
         Enforced here rather than at the five `AuthContext(...)` sites in `get_auth`, because here it
         covers all five and the sixth that gets added later. The commons is a grantEE and never a
@@ -313,6 +327,14 @@ def _claim_email_verified(payload: dict) -> bool:
     if isinstance(v, str):
         return v.strip().lower() in ("true", "1", "yes")
     return False
+
+
+def _external_actor(payload: dict) -> Optional[str]:
+    """`act.sub` of an external issuer's exchanged token (RFC 8693): the client acting for the
+    person. It is recorded, never consulted for access."""
+    act = payload.get("act")
+    sub = act.get("sub") if isinstance(act, dict) else None
+    return str(sub) if isinstance(sub, str) and sub else None
 
 
 def _claim_email(payload: dict) -> Optional[str]:
@@ -500,7 +522,7 @@ DEFAULT_NARROW_AUDIENCES = ("ember", "aria", "astra", "iris", "lumen", "ophan", 
 _ID = r"(?!visible$|trash$|platform-operators$|recall$|batch$)[^/]+"
 #: What each narrowed scope reaches, as explicit (method, route) allowlists (review 9, M7). A
 #: narrowed delegation reaches only the union of its scopes' routes, and a scope this table does
-#: not know reaches nothing. Ember shares nothing (John, 2026-11-02, review 11): sharing happens
+#: not know reaches nothing. Ember shares nothing (review 11): sharing happens
 #: only in the person's own session. A persona's narrowed delegation reaches no Mantle route: a
 #: persona calls Mantle on its own server delegation, which it obtains from Origin for that
 #: narrowed delegation (`persona:<name>` scopes are listed here, empty, so the rule is explicit).
@@ -530,6 +552,8 @@ _GET_CONTENT = ("GET", re.compile(rf"^/artifacts/{_ID}/content/?$"))
 _GET_CONTENT_URL = ("GET", re.compile(rf"^/artifacts/{_ID}/content-url/?$"))
 _USE = ("POST", re.compile(rf"^/artifacts/{_ID}/use/?$"))
 _OP = ("POST", re.compile(rf"^/artifacts/{_ID}/op/[^/]+/?$"))
+#: A collection's queue (`services/work_queue`): claim from it, renew and release a claim.
+_QUEUE = ("POST", re.compile(rf"^/artifacts/{_ID}/(claim|lease|release)/?$"))
 _CREATE = ("POST", re.compile(r"^/artifacts/?$"))
 _VISIBLE = ("GET", re.compile(r"^/artifacts/visible/?$"))
 _OPERATORS = ("GET", re.compile(r"^/artifacts/platform-operators/?$"))
@@ -544,14 +568,14 @@ NARROWED_SERVER_ROUTES = {
     "lumen": (_GET_ID, _GET_CHILDREN, _VISIBLE, _OPERATORS, _MY_ACCESS, _CREATE, _USE, _OP,
               ("POST", re.compile(r"^/artifacts/batch/?$"))),
     # Sage answers from what a linked collection or workspace holds, so it lists one's children;
-    # each child is still decided by `check_access` and, on a run, by the job's reach (BUG-052,
-    # 2026-11-11: refused here, the collection read as empty and the run had no evidence).
+    # each child is still decided by `check_access` and, on a run, by the job's reach. Refused
+    # here, the collection would read as empty and the run would have no evidence.
     "sage": (_GET_ID, _GET_CHILDREN, _VISIBLE, _RECALL, _CREATE, _USE),
-    # FR-006 (John, 2026-11-10): the app calls these directly. Aria and Ophan call nothing on Mantle
+    # The app calls these directly. Aria and Ophan call nothing on Mantle
     # of their own: the operators' verdict alone. Seraph reads (an artifact, a container's
     # children); its archive goes through the person, never its own delegation: no write.
     "aria": (_OPERATORS,),
-    # Astra writes a document with its authorship record (FR-044 `write_document`): it reads the
+    # Astra writes a document with its authorship record (`write_document`): it reads the
     # artifact and its text, then PATCHes both under the read's ETag; `check_authorship_claim`
     # reads the same and may keep its result as a new artifact. Each is still the person's access.
     "astra": (_GET_ID, _GET_CONTENT_URL, _PATCH_ID, _CREATE, _OPERATORS),
@@ -738,21 +762,23 @@ def relay_write_allowed(auth: "AuthContext", body: dict, artifact_id: Optional[s
 
 
 def enforce_token_bounds(auth: "AuthContext", request: Optional[Request], *,
-                         nonce_source: Any = None) -> None:
+                         nonce_source: Any = None, store_db: Any = None) -> None:
     """Every bound a resolved credential carries beyond its grants: its scope and its key's nonce.
 
     Called by every path that authenticates a caller — `get_auth` for HTTP, the `/events`
     handshake for the WebSocket — so a bound holds on every route rather than on the routes that
     remembered to ask. `nonce_source` is what carries the challenge header when it is not
     `request`: a WebSocket has headers but no method, and the scope check needs the method.
+    `store_db` holds the ledger that spends a key's challenge.
     """
     _enforce_token_scope(auth, request)
     enforce_narrowed_bounds(auth, request)
     enforce_job_reach_routes(auth, request)
-    check_inbound_nonce(nonce_source if nonce_source is not None else request, auth)
+    check_inbound_nonce(nonce_source if nonce_source is not None else request, auth,
+                        store_db=store_db)
 
 
-# -- a timer's delegation: its reach (John, 2026-11-10) -------------------------------------------
+# -- a timer's delegation: its reach -------------------------------------------
 
 def job_reach_of(auth: Any) -> Optional[tuple]:
     """The reach a credential is held to (`AuthContext.job_reach`), or None when it carries none."""
@@ -817,10 +843,11 @@ JOB_SERVER_ROUTES = {"lumen": (_PATCH_ID, _EVENTS), "crystal": (_PATCH_ID,)}
 #: decided by `check_access` against the reach. The event stream is among them because it asks
 #: `check_access` of each event it delivers, so a job hears only what its reach holds. Listing and
 #: search routes and grants are not: those answer from the person's whole reach.
-#: `_MY_ACCESS`: Crystal's gate asks it before running a timer's target (BUG-041, 2026-11-10: every
+#: `_MY_ACCESS`: Crystal's gate asks it before running a timer's target (every
 #: firing failed "upstream 403 from /grants/my-access"). It answers through `check_access`, which
 #: holds the job to its reach, so it says yes only within what the grant reaches.
-JOB_REACH_ROUTES = (_GET_ID, _PATCH_ID, _GET_CHILDREN, _GET_CONTENT, _CREATE, _USE, _OP,
+#: `_QUEUE`: a claim asks `check_access` of the collection, a renewal or release of the item.
+JOB_REACH_ROUTES = (_GET_ID, _PATCH_ID, _GET_CHILDREN, _GET_CONTENT, _CREATE, _USE, _OP, _QUEUE,
                     _OPERATORS, _MY_ACCESS, _EVENTS, ("POST", re.compile(r"^/artifacts/batch/?$")),
                     ("GET", re.compile(r"^/type-definitions/[^/]+/?$")))
 
@@ -828,7 +855,7 @@ JOB_REACH_ROUTES = (_GET_ID, _PATCH_ID, _GET_CHILDREN, _GET_CONTENT, _CREATE, _U
 #: evicts, shares or administers.
 JOB_REACH_ACTIONS = frozenset({"create", "read", "update", "invoke", "add"})
 
-#: The scope of an agent session's delegation (FR-032): the person's (`sub`), acted by the agent
+#: The scope of an agent session's delegation: the person's (`sub`), acted by the agent
 #: (`act.sub`), held to the approval's collections (`job_reach`) and actions (`reach_actions`).
 AGENT_SCOPE = "mantle:agent"
 #: What an agent session's delegation reaches: a timer's routes, and an artifact's links, which
@@ -858,23 +885,28 @@ def enforce_job_reach_routes(auth: "AuthContext", request: Optional[Request]) ->
 
 def within_job_reach(store_db: Database, artifact_id: str, action: str, doc: dict,
                      reach: tuple, actions: Optional[frozenset] = None,
-                     by: Optional[dict] = None, edge_memo: Optional[dict] = None) -> bool:
-    """Is `artifact_id` one of `reach`, or under one along edges that conduct `action`? The same
-    upward walk `check_access` decides grants by (`light_cone`), so the reach is a light cone
-    exactly as a grant over those ids would be. `actions`, when given (`reach_actions`), narrows
-    what the reach conducts further, and `by` (`reach_by`) what each id in it conducts.
-    `edge_memo` is the request's cache of inbound edges, shared with the grant walk."""
+                     by: Optional[dict] = None, memo: Optional[dict] = None) -> bool:
+    """Is `artifact_id` (or its root) one of `reach`, or under one along edges that conduct
+    `action`? Diamond's answer (`diamond.Reach`), seeded from the reach, so the reach is a light
+    cone exactly as a grant over those ids would be. `actions`, when given (`reach_actions`),
+    narrows what the reach conducts further, and `by` (`reach_by`) what each id in it conducts.
+    `memo` is the request's, keeping one walk per reach and action across a page."""
     if action not in JOB_REACH_ACTIONS or not reach:
         return False
     if actions is not None and action not in actions:
         return False
-    ids = set(reach)
-    for resource in db_store.light_cone(store_db, artifact_id, action,
-                                        root_id=doc.get("root_id") or artifact_id,
-                                        edge_memo=edge_memo):
-        if resource in ids and (by is None or action in by.get(resource, ())):
-            return True
-    return False
+    seeds = frozenset(str(r) for r in reach if r and (by is None or action in by.get(r, ())))
+    if not seeds:
+        return False
+    from mantle.search.mantle.diamond import Reach
+    key = (seeds, action)
+    walk = memo.get(key) if memo is not None else None
+    if walk is None:
+        walk = Reach(store_db, sorted(seeds), action)
+        if memo is not None:
+            memo[key] = walk
+    targets = {str(artifact_id), str(doc.get("root_id") or artifact_id)}
+    return bool(walk.of(targets))
 
 
 def _check_grant_permission(grants: List[GrantEntity], action: str, resource_id: str = None) -> bool:
@@ -915,7 +947,7 @@ async def get_end_user_claims(
 # Core resolution
 # ---------------------------------------------------------------------------
 
-#: The 401 detail for each reason Origin's sign-in bounds refuse a token (B-1326): stale bounds
+#: The 401 detail for each reason Origin's sign-in bounds refuse a token: stale bounds
 #: say so, since signing in again does not help while this node cannot read them.
 _BOUND_DETAIL = {
     "stale": "this node's copy of Origin's sign-in bounds is stale, so no token can be checked "
@@ -942,7 +974,7 @@ def _issued_before_its_bound(payload: dict) -> Optional[str]:
         _al.listen_for_sign_in_bounds()
     except Exception:                                             # noqa: BLE001
         pass
-    if not hasattr(not_before, "refusal"):                        # a prism before B-1326
+    if not hasattr(not_before, "refusal"):                        # an older prism
         return _SIGNED_OUT if not_before.refused(payload) else None
     why = not_before.refusal(payload)
     return None if why is None else _BOUND_DETAIL.get(why, _SIGNED_OUT)
@@ -999,7 +1031,6 @@ def resolve_auth(
         if root is None:
             raise HTTPException(status_code=401, detail="Invalid grant key")
         grants = grant_key_service.resolve(store_db, root)
-        grant_key_service.touch(store_db, root)
 
         return AuthContext(
             principal_id=root.id or "",
@@ -1166,12 +1197,25 @@ def resolve_auth(
 
         _oidc = get_oidc_verifier()
         ext_uid = _oidc.external_user_id(payload)
+        if not ext_uid and _oidc.is_trusted(payload.get("iss", "")):
+            # A trusted issuer's token that names no one by the issuer's subject claim (no `sub`,
+            # or no verified `email`) is refused; its raw `sub` is never taken as an Agience id.
+            raise HTTPException(status_code=401, detail="token names no subject this issuer maps")
         if ext_uid:
+            # The provider's groups, within its tenant, until this token expires: a group grant
+            # reaches the person while the provider says they are a member (`db.group_claims`).
+            from mantle.db import group_claims
+            _tenant = _oidc.tenant_for(payload.get("iss"))
+            group_claims.record(ext_uid, group_claims.ids_from_claim(_tenant, payload.get("groups")),
+                                payload.get("exp") if isinstance(payload.get("exp"), (int, float)) else None)
             return AuthContext(
                 principal_id=ext_uid,
                 principal_type="user",
                 user_id=ext_uid,
                 authority=_oidc.tenant_for(payload.get("iss")),  # tenant key
+                # An issuer's RFC 8693 exchange names the client acting for the person in
+                # `act.sub`. Kept as the actor for the record; access is the person's.
+                actor=_external_actor(payload),
                 email=_claim_email(payload),
                 email_verified=_claim_email_verified(payload),
                 name=_claim_name(payload),
@@ -1232,14 +1276,32 @@ async def get_auth(
     # the key oracle issue material to this caller — so a token being refused for scope must not
     # first be installed as the identity that may ask for keys. The whole point of the bound is that
     # platform automation does not get to read a credential.
-    enforce_token_bounds(auth, request)
+    enforce_token_bounds(auth, request, store_db=store_db)
 
     # Each request runs in its own task with its own context copy, so this cannot
     # leak into another request; it is deliberately not reset, because it must stay
     # readable for the whole handler including anything it awaits.
     if auth.principal_id or auth.user_id:
-        set_acting_principal(acting_from_auth(auth, forwarded_credential(token, auth)))
+        set_acting_principal(acting_from_auth(auth, forwarded_credential(token, auth),
+                                              key_credential=grant_key_credential(token, auth)))
     return auth
+
+
+def grant_key_credential(token: Optional[str], auth: AuthContext):
+    """A grant key's own token (without an `{artifact_id}:` prefix), held for Origin's authority
+    ledger alone, which co-signs the key's changes to reach by what the key carries; None for any
+    other caller."""
+    if auth.principal_type != "grant_key":
+        return None
+    raw = (token or "").strip()
+    if raw[:7].lower() == "bearer ":
+        raw = raw[7:].strip()
+    if ":" in raw and not raw.startswith(grant_key_service.KEY_PREFIX):
+        raw = raw.split(":", 1)[1]
+    if not raw.startswith(grant_key_service.KEY_PREFIX):
+        return None
+    from mantle.services.acting_principal import ForwardedCredential
+    return ForwardedCredential(raw)
 
 
 def forwarded_credential(token: Optional[str], auth: AuthContext):
@@ -1298,19 +1360,27 @@ def _authority_bootstrap_complete(store_db: Database) -> bool:
     operator retired and nobody able to appoint anyone, which is unrecoverable through
     the API.
     """
+    return bool(authority_admin_holders(store_db))
+
+
+def authority_admin_holders(store_db: Database) -> Optional[list]:
+    """`[(grantee_id, grantee_type)]` holding an allow `admin` grant on the authority collection
+    itself, or None when they cannot be read (the bootstrap check then fails open, as above)."""
     try:
-        grants = db_store.get_grants_for_collection(
-            store_db, get_id(AUTHORITY_COLLECTION_SLUG)
-        )
-        return any(
-            getattr(g, "state", "active") == "active"
-            and grant_is_allow(g)
-            and getattr(g, "can_admin", False)
-            for g in grants
-        )
+        from mantle.search.mantle.lightcone import LightConeResolver
+        return LightConeResolver(store_db).holders(
+            get_id(AUTHORITY_COLLECTION_SLUG), "admin", "allow")
     except Exception:
         logger.debug("authority bootstrap-complete check failed", exc_info=True)
-        return False
+        return None
+
+
+def direct_admins(holders: Optional[list]) -> Optional[frozenset]:
+    """The user ids among `holders` when every holder is a user, else None: a group's grant makes
+    its members admin without naming them, so then no one can be ruled out by id."""
+    if holders is None or any(kind != "user" for _gid, kind in holders):
+        return None
+    return frozenset(str(gid) for gid, _kind in holders)
 
 
 def is_platform_admin(
@@ -1320,6 +1390,7 @@ def is_platform_admin(
     operator_id: Optional[str] = None,
     authority_id: Optional[str] = None,
     bootstrap_open: Optional[bool] = None,
+    admins: Optional[frozenset] = None,
 ) -> bool:
     """THE platform-admin predicate — one answer, for gating and for reporting alike.
 
@@ -1333,8 +1404,9 @@ def is_platform_admin(
 
     The optional arguments let a caller that already resolved these values reuse them —
     ``list_users`` evaluates this once per user and would otherwise re-scan the whole
-    grant set every iteration. They are an optimization only; omitted, each is resolved
-    here and the answer is identical.
+    grant set every iteration. ``admins`` is `direct_admins` of the authority collection's
+    holders: a user not in it holds no admin grant there, so their grants are not read. They
+    are an optimization only; omitted, each is resolved here and the answer is identical.
     """
     if not user_id:
         return False
@@ -1357,15 +1429,22 @@ def is_platform_admin(
     # inside the guard: an unresolved slug must deny (and be visible as a 403) rather
     # than escape as a 500 from the most privileged predicate in the service.
     try:
+        if admins is not None and str(user_id) not in admins:
+            return False
         if authority_id is None:
             authority_id = get_id(AUTHORITY_COLLECTION_SLUG)
-        grants = db_store.get_active_grants_for_principal_resource(
-            store_db, grantee_id=user_id, resource_id=authority_id,
-        )
+        # The resolver answers: an admin grant seeded on the authority collection itself (one on
+        # a collection above it is not platform admin), and the collection still in the caller's
+        # admin cone, so a deny that reaches it wins (B-5310).
+        from mantle.search.mantle.lightcone import LightConeResolver
+        resolver = LightConeResolver(store_db)
+        allow, _deny = resolver.seeds(str(user_id), "user", "admin")
+        if str(authority_id) not in allow:
+            return False
+        return str(authority_id) in resolver.visible_of(str(user_id), [str(authority_id)], "admin")
     except Exception:
         logger.debug("the lattice grant check failed in is_platform_admin", exc_info=True)
         return False
-    return any(grant_is_allow(g) and getattr(g, "can_admin", False) for g in grants)
 
 
 def require_platform_admin(
@@ -1441,13 +1520,45 @@ def _grant_from_check_response(response: dict) -> GrantEntity:
     )
 
 
+def _as_grant_entity(g: Any) -> GrantEntity:
+    """*g* as a `GrantEntity`: a grant from the resolver's reach rows carries its authority as one
+    mask, which this spreads back over the nine flags."""
+    if isinstance(g, GrantEntity):
+        return g
+    return GrantEntity(
+        id=getattr(g, "id", "") or "", resource_id=str(getattr(g, "resource_id", "") or ""),
+        grantee_type=getattr(g, "grantee_type", None) or "user", grantee_id="", granted_by="",
+        effect=getattr(g, "effect", None) or "allow", state="active",
+        expires_at=getattr(g, "expires_at", None),
+        **mask_of(g).to_flags(),
+    )
+
+
+def _allow_set(held, action: str):
+    """The resources a principal's held grants allow *action* on: the allow seeds of its cone.
+    Read once per held grant set, as `_deny_set` is."""
+    if hasattr(held, "allows"):
+        return held.allows(action)
+    return {r for r, gs in (held or {}).items()
+            if any(not grant_is_deny(g) and mask_of(g).allows(action) for g in gs)}
+
+
+def _deny_set(held, action: str):
+    """The resources a principal's held grants (`resource id -> [grant]`) deny *action* on. The
+    resolver's held grants keep their deny sets for as long as they are held: that set is
+    returned as it is, never copied, so a check that reads it costs nothing per artifact."""
+    if hasattr(held, "denies"):
+        return held.denies(action)
+    return {r for r, gs in (held or {}).items()
+            if any(grant_is_deny(g) and mask_of(g).carries(action) for g in gs)}
+
+
 def check_access(
     auth: AuthContext,
     artifact_id: str,
     action: str,
     store_db: Database,
     *,
-    grant_memo: Optional[Dict[str, list]] = None,
     read_memo: Optional[Dict[str, dict]] = None,
     consult_origin: bool = True,
     witness: bool = True,
@@ -1461,42 +1572,29 @@ def check_access(
     request holds no credential of (a persona whose own Read a credential's use needs); the store
     is held to Origin's replica by the feed's digest check.
 
-    CRUDEASIO lives in Mantle (the lattice grants collection). Light-cone
-    traversal: direct grant first, then walk origin edges upward checking
-    propagated grants at each parent. Workspace IS A Collection IS An
-    Artifact — all addressed by artifact _key.
+    CRUDEASIO lives in Mantle (the lattice grants collection). The caller's light cone decides,
+    by the one rule the list and search paths ask (`diamond.Visible`): reached by an allow, not by
+    a deny. Workspace IS A Collection IS An Artifact — all addressed by artifact _key.
 
     Two kinds of principal reach this, and they differ only in where their grants
     come from: a user's are looked up by ``user_id``, a grant key's were already
     resolved (and narrowed by the bundle ceiling) at authentication. Everything after
-    that — deny-first, root, light-cone walk — is identical, which is the point: a
+    that — the deny rule, root, light cone — is identical, which is the point: a
     bearer key gets no separate, weaker enforcement path.
 
-    ``grant_memo`` — the hoist. Authorizing a page
-    of container members re-derives the same answer for the same ancestors once per member: every
-    member's chain passes through the container, so the container's grant row is fetched N times for
-    one page. Passing a dict caches the per-resource grant list for the length of one call site.
+    The caller's grants come from the light-cone resolver (`LightConeResolver.grants_by_resource`),
+    the same grants search and the key checks read, held between requests until a grant step names
+    the caller. They seed the cone, never a grant read per node, however many nodes the cone
+    visits or artifacts a page asks about. A deny reaching the artifact beats every allow, however
+    near.
 
-    It memoises the lookup, not the verdict, and that distinction is the safety property. The
-    deny-first scan, the flag test and the walk order all still run per artifact against the cached
-    rows — so a deny sitting nearer than the container still wins, exactly as before. Caching the
-    *verdict* would let a container-level allow answer for a member carrying its own deny.
-
-    It is deliberately not a second traversal. The obvious hoist — resolve the container once,
-    then hand-roll a cheaper per-member check — would be a second implementation of the light-cone
-    walk, and this codebase has already paid for that: ``oracle.LightConeGrantVerifier`` asked the
-    same question of a collection and answered it by materialising every descendant, and the two
-    disagreed at scale. One traversal, memoised, cannot disagree with itself.
-
-    Request-scoped, never longer. The dict is supplied by the caller and dies with it. A memo that
-    outlived a request would serve a revoked grant to the next one — the cache would become the
-    authorization, which is the failure this parameter must never become. Nothing here stores it.
-
-    ``read_memo`` is the same hoist for the store reads the walk makes: the artifact's document
-    (under ``"doc"``) and each node's inbound edges (under ``"edges"``). `allowed_actions` asks
-    every action of one artifact, and a page asks it of every member, so without it the same
-    document and the same container edges are read once per action per member. Like
-    ``grant_memo`` it holds rows, never a verdict, and dies with the request.
+    ``read_memo`` holds what one request reads: the artifact's document (under ``"doc"``), each
+    node's inbound edges for a timer's reach (under ``"edges"``), the resources the caller's denies
+    sit on for each action (under ``"denies"``), and the caller's cone for each action (under
+    ``"visible"``, a `diamond.Visible`, which keeps the nodes it has settled). `allowed_actions`
+    asks every action of one artifact, and a page asks it of every member, so without it the same
+    document is read, and the same cone walked, once per action per member. It dies with the
+    request.
     """
     flag_attr = _ACTION_FLAG_MAP.get(action)
     if not flag_attr:
@@ -1561,36 +1659,36 @@ def check_access(
         except Exception:  # auditing must never break access
             logger.debug("access witness failed", exc_info=True)
 
-    def _grants_at(resource_id: str) -> List[GrantEntity]:
-        if is_key:
-            # Already resolved and masked at authentication — re-querying by grantee
-            # would find the members UNMASKED and hand back more than the bundle allows.
-            grants = [g for g in auth.grants if g.resource_id == resource_id]
-        elif grant_memo is not None and resource_id in grant_memo:
-            grants = grant_memo[resource_id]
-        else:
-            grants = db_store.get_active_grants_for_principal_resource(
-                store_db, grantee_id=auth.user_id, resource_id=resource_id
-            )
-            if grant_memo is not None:
-                grant_memo[resource_id] = grants
-        return grants
+    held: Optional[Dict[str, list]] = None
 
-    def _denied_at(resource_id: str) -> bool:
-        return any(grant_is_deny(g) and getattr(g, flag_attr, False)
-                   for g in _grants_at(resource_id))
+    def _grants_at(resource_id: str) -> list:
+        nonlocal held
+        if held is None:
+            if is_key:
+                # Already resolved and masked at authentication — re-querying by grantee
+                # would find the members UNMASKED and hand back more than the bundle allows.
+                held = {}
+                for g in auth.grants:
+                    held.setdefault(str(g.resource_id), []).append(g)
+            else:
+                # Read once per request: a page asks every action of every member, and each
+                # check would otherwise read the caller's grants again.
+                memo = read_memo.setdefault("grants", {}) if read_memo is not None else {}
+                held = memo.get(auth.user_id)
+                if held is None:
+                    from mantle.search.mantle.lightcone import LightConeResolver
+                    held = memo[auth.user_id] = LightConeResolver(store_db).grants_by_resource(
+                        auth.user_id, "user")
+        return held.get(str(resource_id), [])
 
-    def _check_grants(resource_id: str) -> Optional[GrantEntity]:
-        """An allow on this resource, or None; a deny here refuses (the artifact's own deny)."""
-        if _denied_at(resource_id):
-            _witness("denied", "deny_grant")
-            raise HTTPException(status_code=404, detail="Not found")
+    def _direct(resource_id: str) -> Optional[GrantEntity]:
+        """An allow sitting on this resource itself."""
         for g in _grants_at(resource_id):
-            if grant_is_allow(g) and getattr(g, flag_attr, False):
-                return g
+            if not grant_is_deny(g) and mask_of(g).allows(action):
+                return _as_grant_entity(g)
         return None
 
-    # --- A timer's delegation: within its reach, or nothing (John, 2026-11-10) ---
+    # --- A timer's delegation: within its reach, or nothing ---
     #
     # Decided before the person's grants, and in addition to them: inside the reach the person's
     # own grants and denies still decide, so the timer never does more than its owner may.
@@ -1599,7 +1697,7 @@ def check_access(
         try:
             inside = within_job_reach(store_db, artifact_id, action, doc, reach,
                                       reach_actions_of(auth), reach_by_of(auth),
-                                      edge_memo=read_memo.setdefault("edges", {})
+                                      memo=read_memo.setdefault("job_reach", {})
                                       if read_memo is not None else None)
         except db_store.OriginChainUnterminated:
             inside = False
@@ -1607,49 +1705,64 @@ def check_access(
             _witness("denied", "outside_job_reach")
             raise HTTPException(status_code=404, detail="Not found")
 
-    # --- The light cone, walked upward ---
+    # --- The light cone, at this artifact ---
     #
-    # `origin_chain` yields where a grant could sit to reach this artifact under this action,
-    # nearest first: the artifact, then its root, then each origin ancestor, stopping at the first
-    # edge whose propagate mask does not carry the action. That mask is the attenuation, and the
-    # same operator prunes the subtree behind such an edge when `list_origin_descendants` walks the
-    # other way — so the two directions cannot disagree about which edges conduct.
+    # One rule decides, the one the list and search paths ask (`diamond.Visible`): the artifact is
+    # reached when an allow seed reaches it down `contains` edges that carry the action, and a deny
+    # seed reaching it down every creation edge, or a link that carries the action, beats every
+    # allow, however near. The seeds are the caller's grants; a key acts for its issuer, so its
+    # deny seeds are its own denies and its issuers' live ones: a deny the issuer holds below a
+    # key's member, or one put on them after minting, reaches the key. Grants sit on an
+    # artifact's root, and on a version id only for that version, so the cone is asked at both.
     #
-    # The walk lives in `lattice_api` beside its downward twin rather than here, because
-    # `oracle.LightConeGrantVerifier` asks the same question about a collection and answered it by
-    # materialising every descendant instead. Two implementations of one traversal is how they came
-    # to disagree at scale: a collection with more members than `edges_of` will return raised there
-    # while this function answered in milliseconds.
-    #
-    # `_check_grants` raises on a deny at every level it visits, so the order of this loop is the
-    # deny-first rule: nothing further up can re-allow what a nearer deny refused.
-    own = {str(artifact_id), str(doc.get("root_id") or artifact_id)}
-    try:
-        # BUG-074 (John, 2026-11-14): every `contains` edge conducts by its mask, not only the
-        # creation edge. A deny on the artifact itself refuses; a deny above it cuts the paths
-        # through it, and another path may still reach.
-        for resource in db_store.light_cone(
-                store_db, artifact_id, action,
-                root_id=doc.get("root_id") or artifact_id, cut=_denied_at,
-                edge_memo=read_memo.setdefault("edges", {}) if read_memo is not None else None):
-            if resource not in own and _denied_at(resource):
-                continue
-            held = _check_grants(resource)
-            if held is not None:
-                # Under threshold custody Origin's own walk must agree, for every action: a store
-                # that drifted from what Origin co-signed decides nothing alone (§51).
-                from mantle.services.authority_ledger import origin_allows
-                if consult_origin and not origin_allows(doc.get("root_id") or artifact_id, action):
-                    _witness("denied", "origin_refused")
-                    raise HTTPException(status_code=404, detail="Not found")
-                _witness("allowed")
-                return held
-    except db_store.OriginChainUnterminated:
-        _witness("denied", "origin_chain_did_not_terminate")
-        raise HTTPException(
-            status_code=500,
-            detail="origin chain did not terminate; the lattice is malformed",
-        )
+    # The seeds and the `Visible` are the caller's, the same for every artifact of the request:
+    # made once per action and kept in `read_memo`, so a page of members walks from the caller's
+    # seeds once and every later member reuses the nodes already settled.
+    root = str(doc.get("root_id") or artifact_id)
+    memo_denies = read_memo.setdefault("denies", {}) if read_memo is not None else {}
+    denies = memo_denies.get(action)
+    if denies is None:
+        _grants_at(artifact_id)
+        denies = _deny_set(held, action)
+        if is_key:
+            from mantle.search.mantle.lightcone import LightConeResolver
+            denies = set(denies)
+            for issuer in sorted({str(g.granted_by) for g in auth.grants if g.granted_by}):
+                denies |= _deny_set(LightConeResolver(store_db).grants_by_resource(issuer, "user"),
+                                    action)
+        memo_denies[action] = denies
+    memo_visible = read_memo.setdefault("visible", {}) if read_memo is not None else {}
+    visible = memo_visible.get(action)
+    if visible is None:
+        from mantle.search.mantle.diamond import Visible
+        cone_edges = None
+        if read_memo is not None:
+            # The inbound edges are the page prefetch's and the timer walk's, the same rows.
+            cone_edges = read_memo.setdefault("cone_edges", {
+                "in": read_memo.setdefault("edges", {}), "out": {}})
+        visible = memo_visible[action] = Visible(store_db, _allow_set(held, action), denies,
+                                                 action, edge_memo=cone_edges)
+
+    own = {str(artifact_id), root}
+    if str(artifact_id) in denies or visible.denied(own):
+        _witness("denied", "deny_grant")
+        raise HTTPException(status_code=404, detail="Not found")
+    allowed = _direct(artifact_id) or (_direct(root) if root != str(artifact_id) else None)
+    if allowed is None and visible.of(own):
+        # Reached through the cone: the grant carries the action asked, and nothing more.
+        allowed = GrantEntity(id="", resource_id=str(artifact_id),
+                              grantee_type="grant_key" if is_key else "user",
+                              grantee_id=str(auth.principal_id or auth.user_id or ""),
+                              granted_by="", **{flag_attr: True})
+    if allowed is not None:
+        # Under threshold custody Origin's own walk must agree, for every action: a store that
+        # drifted from what Origin co-signed decides nothing alone (§51).
+        from mantle.services.authority_ledger import origin_allows
+        if consult_origin and not origin_allows(root, action):
+            _witness("denied", "origin_refused")
+            raise HTTPException(status_code=404, detail="Not found")
+        _witness("allowed")
+        return allowed
 
     # --- The commons: made public, so no grant is needed ---
     #
@@ -1658,11 +1771,10 @@ def check_access(
     # how "made public" publishes off-node with no copy and no re-key. Without this check a resource
     # replicates to every peer while every API read of it 404s.
     #
-    # Placed last. `_check_grants` raises on a deny grant at every level it visits, so by the time
-    # control reaches here no deny naming this principal exists on the artifact, its root, or any
-    # propagating ancestor. Publicity therefore cannot overturn a deny: it answers only the case
-    # where nothing said anything. Placed before the walk it would make a public resource
-    # unrevokable for a named principal.
+    # Placed last. A deny reaching the artifact has already refused, so by the time control
+    # reaches here no deny naming this principal reaches it. Publicity therefore cannot overturn a
+    # deny: it answers only the case where nothing said anything. Placed before the cone it would
+    # make a public resource unrevokable for a named principal.
     #
     # `is_made_public` rather than `is_public`. The latter also answers True for "born public" —
     # ungrounded, or grounded in a collection no grant gates — which is the ordinary state of a
@@ -1695,7 +1807,6 @@ def check_access(
 
 
 def allowed_actions(auth: AuthContext, artifact_id: str, store_db: Database, *,
-                    grant_memo: Optional[Dict[str, list]] = None,
                     read_memo: Optional[Dict[str, dict]] = None) -> List[str]:
     """Every action *auth* may take on *artifact_id*, in `ACTIONS` order.
 
@@ -1717,15 +1828,81 @@ def allowed_actions(auth: AuthContext, artifact_id: str, store_db: Database, *,
     out: List[str] = []
     for action in ACTIONS:
         try:
-            check_access(auth, artifact_id, action, store_db, grant_memo=grant_memo,
-                         read_memo=read_memo, consult_origin=False, witness=False)
+            check_access(auth, artifact_id, action, store_db, read_memo=read_memo,
+                         consult_origin=False, witness=False)
         except HTTPException:
             continue
         out.append(action)
     return out
 
 
-def check_inbound_nonce(request: Optional[Request], auth: AuthContext) -> None:
+def prefetch_access(auth: AuthContext, artifact_ids, store_db: Database, *,
+                    read_memo: Optional[Dict[str, dict]]) -> None:
+    """Fill a page's ``read_memo`` in a few batched store reads before `check_access` runs once
+    per member.
+
+    Without it each member costs its own reads: its document and the inbound edges where its walk
+    starts. A page of N members is then about 2N store calls, each of which can wait on the
+    store's lock. Here they are one `IN (...)` read per kind: the documents, and the inbound
+    `contains` edges of each walk's first node. The caller's grants are the resolver's, read once.
+
+    The memo holds the same rows the per-member reads would have read, never a verdict, so every
+    deny-first scan and walk still runs per member in `check_access`. A batch read that fails, or
+    a node with more edges than one read returns, is left unseeded and read the usual way."""
+    ids = list(dict.fromkeys(str(a) for a in (artifact_ids or ()) if a))
+    if not ids or read_memo is None:
+        return
+    docs = read_memo.setdefault("doc", {})
+    want = [a for a in ids if a not in docs]
+    if want:
+        try:
+            got = db_store.get_raw_artifacts(store_db, want)
+        except Exception:  # noqa: BLE001 — each member then reads its own document
+            got = None
+        if got is not None:
+            for a in want:
+                docs[a] = got.get(a)
+    starts = []
+    for a in ids:
+        doc = docs.get(a)
+        if doc:
+            starts.append(str(doc.get("root_id") or a))
+    edges = read_memo.setdefault("edges", {})
+    todo = [n for n in dict.fromkeys(starts) if n not in edges]
+    if todo:
+        try:
+            edges.update(store_db.graph.edges_of_many(todo, label="contains", direction="in"))
+        except Exception:  # noqa: BLE001 — EdgesTruncated included: the walk reads and raises it
+            pass
+#: Actions a link never conducts, whatever its writer holds: passing them on is a grant decision,
+#: made by a grant or an invite, never by placing an artifact somewhere.
+LINK_WITHHOLDS = ("share", "admin")
+
+
+def link_mask(auth: AuthContext, artifact_id: str, store_db: Database) -> List[str]:
+    """What a link to *artifact_id* written by *auth* may conduct: the actions *auth* holds on it,
+    less `LINK_WITHHOLDS`, and nothing unless *auth* holds Share, since only a Share holder may
+    pass the artifact on at all.
+
+    Never wider than its writer's own authority. A link conducts through the light cone like any
+    containment edge, so a link with no mask carried every action to everyone who reaches the
+    container: a holder of Read and Share alone gained Update and Delete by linking the artifact
+    into a collection of its own. A link is written with this mask, never with none.
+
+    A narrowed delegation (Crystal's or a persona's server delegation, Ember's) links with the empty
+    mask: passing an artifact on is a share, which happens only in the person's own session, and
+    Origin co-signs a link made on such a delegation only when it conducts nothing. The link still
+    lists the artifact in the container, and it opens for those who already reach it."""
+    if is_narrowed(auth):
+        return []
+    held = allowed_actions(auth, artifact_id, store_db)
+    if "share" not in held:
+        return []
+    return [a for a in held if a not in LINK_WITHHOLDS]
+
+
+def check_inbound_nonce(request: Optional[Request], auth: AuthContext, *,
+                        store_db: Any = None) -> None:
     """Enforce nonce validation for keys with ``requires_nonce=True``.
 
     Applied to every authenticated request by :func:`enforce_token_bounds`, so a nonce-gated key
@@ -1734,7 +1911,11 @@ def check_inbound_nonce(request: Optional[Request], auth: AuthContext) -> None:
     nonce-gated callers. `request` is anything with ``headers``; with none there is no challenge,
     which refuses a nonce-gated key.
 
-    Raises 403 if the nonce is absent or invalid.
+    A challenge works once, within its time window: a valid one is spent in `store_db`'s ledger
+    (`spend_challenge`), and a second use is refused. With no ledger to spend it in, the
+    challenge is refused.
+
+    Raises 403 if the nonce is absent, invalid, expired or already used.
     """
     if auth.principal_type != "grant_key":
         return
@@ -1760,4 +1941,18 @@ def check_inbound_nonce(request: Optional[Request], auth: AuthContext) -> None:
         secret=config.INBOUND_NONCE_SECRET,
     ):
         raise HTTPException(status_code=403, detail="Invalid or expired nonce")
+    from mantle.services.auth_service import challenge_spend
+    digest, until = challenge_spend(nonce)
+    if not _spend_challenge(store_db, digest, until):
+        raise HTTPException(status_code=403, detail="Challenge already used")
+
+
+def _spend_challenge(store_db: Any, digest: str, until: float) -> bool:
+    """Spend a challenge in the store's ledger; False when it was spent before, or when there is
+    no store to hold the ledger (a used challenge must not pass for want of one)."""
+    if not hasattr(getattr(getattr(store_db, "artifacts", None), "db", None), "write"):
+        logger.warning("an inbound challenge was refused: no store holds the challenge ledger")
+        return False
+    from mantle.db import lattice_api
+    return lattice_api.spend_challenge(store_db, digest, until)
 

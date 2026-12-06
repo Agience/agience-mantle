@@ -23,6 +23,10 @@ A release and a ledger submission also carry the acting caller's own credential 
 
 Only a 404 whose body says `"absent": true` is read as "no share". A 404 from anything else (a
 proxy, an Origin without the route) is a failure like any other.
+
+A node that names an authority service (`config.authority_service_uri`, agience-authority) sends
+its ledger and share calls there instead, signed for the audience `authority`, by the same
+contract; what only Origin answers (reach verdicts, delegations, people) still goes to Origin.
 """
 from __future__ import annotations
 
@@ -47,6 +51,10 @@ CALL_TIMEOUT = httpx.Timeout(8.0, connect=3.0)
 _PATH = "/internal/key-shares/"
 _DELEGATION_PATH = "/internal/custody-delegations/"
 _ENTRIES_PATH = "/internal/authority/entries"
+_BOOTSTRAP_ENTRIES_PATH = "/internal/authority/entries/bootstrap"
+
+#: The most entries one bootstrap call carries (Origin's `MAX_BOOTSTRAP_ENTRIES`).
+BOOTSTRAP_CHUNK = 500
 ACTING_CREDENTIAL_HEADER = "X-Acting-Credential"
 
 #: The lifetime of a custody token; Origin refuses one that lives longer than 60 seconds.
@@ -62,6 +70,10 @@ class CustodianUnavailable(RuntimeError):
 
 class ShareConflict(CustodianUnavailable):
     """Origin holds a share of another key for this principal and kept it."""
+
+
+class OriginUnreachable(CustodianUnavailable):
+    """Origin did not answer: no connection, or the connection failed before a reply."""
 
 
 class AuthorityRefused(CustodianUnavailable):
@@ -136,28 +148,45 @@ class OriginShareCustodian:
     """Store and fetch Origin's share of a principal's master key; mint background delegations;
     submit ledger entries."""
 
-    def __init__(self, base_uri: Optional[str] = None, client: Optional[httpx.Client] = None):
+    def __init__(self, base_uri: Optional[str] = None, client: Optional[httpx.Client] = None,
+                 authority_uri: Optional[str] = None):
+        from mantle import config
+        if authority_uri is None:
+            authority_uri = config.authority_service_uri()
         if base_uri is None:
-            from mantle import config
-            base_uri = getattr(config, "ORIGIN_URI", "")
+            # The configured Origin, only when one was declared: `ORIGIN_URI`'s default names none.
+            named = config.authority_is_declared() or (
+                (getattr(config, "ORIGIN_URI", "") or "").strip()
+                != config._ORIGIN_URI_PHASE1_DEFAULT)
+            base_uri = getattr(config, "ORIGIN_URI", "") if named else ""
         self._base = (base_uri or "").strip().rstrip("/")
-        if not self._base:
-            raise ValueError("threshold custody needs ORIGIN_URI: Origin holds a share of each key")
+        #: Where the ledger and share 2 live: the named authority service, else Origin.
+        self._authority = (authority_uri or "").strip().rstrip("/") or self._base
+        self._authority_audience = "authority" if authority_uri else "origin"
+        if not self._authority:
+            raise ValueError("no Origin is configured (ORIGIN_URI) and no authority service "
+                             f"({config.AUTHORITY_SERVICE_SETTING}): one of them holds a share of "
+                             "each key under threshold custody")
         self._client = _Bounded(client or httpx.Client(timeout=CALL_TIMEOUT))
         self._minted: dict[str, tuple[float, str]] = {}
         self._minted_lock = threading.Lock()
 
     def _url(self, principal_id: str) -> str:
-        return f"{self._base}{_PATH}{quote(principal_id, safe='')}"
+        return f"{self._authority}{_PATH}{quote(principal_id, safe='')}"
 
-    def _token(self, method: str, path: str, claims: dict) -> str:
+    def _token(self, method: str, path: str, claims: dict, audience: str = "origin") -> str:
         return peer_signing.sign_service_jwt(
-            audience="origin", ttl_seconds=TOKEN_TTL,
+            audience=audience, ttl_seconds=TOKEN_TTL,
             additional_claims={"jti": uuid.uuid4().hex, "htm": method, "htu": path, **claims})
+
+    def _authority_token(self, method: str, path: str, claims: dict) -> str:
+        """A token for a ledger or share call, for whichever party holds them."""
+        return self._token(method, path, claims, audience=self._authority_audience)
 
     def _headers(self, method: str, principal_id: str, **scope) -> dict:
         claims = {"principal_id": principal_id, **{k: v for k, v in scope.items() if v}}
-        return {"Authorization": "Bearer " + self._token(method, _PATH + principal_id, claims)}
+        return {"Authorization": "Bearer " + self._authority_token(method, _PATH + principal_id,
+                                                                   claims)}
 
     def get_share(self, principal_id: str, *, credential: str,
                   collection_id: Optional[str] = None,
@@ -176,7 +205,7 @@ class OriginShareCustodian:
         try:
             resp = self._client.get(self._url(principal_id), headers=headers, params=params)
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code == 404:
             try:
                 absent = resp.json().get("absent") is True
@@ -207,7 +236,7 @@ class OriginShareCustodian:
         try:
             resp = self._client.put(self._url(principal_id), json=body, headers=headers)
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code == 409:
             raise ShareConflict(f"Origin holds a share of another key for {principal_id!r}")
         if resp.status_code in (401, 403):
@@ -221,7 +250,7 @@ class OriginShareCustodian:
     def background_delegation(self, principal_id: str, job: str) -> str:
         """A delegation Origin minted for `principal_id` and the named background `job`, reused
         until a minute before it expires. Origin mints one only under a live job grant naming
-        that job and covering that principal (John, 2026-11-02); otherwise this raises
+        that job and covering that principal; otherwise this raises
         `AuthorityRefused` naming why. The job is bound in the service token."""
         if not job:
             raise AuthorityRefused(403, "background work names no job, and Origin mints for "
@@ -241,7 +270,7 @@ class OriginShareCustodian:
                                      f"{quote(principal_id, safe='')}", headers=headers,
                                      json={"job": job})
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code in (401, 403):
             raise AuthorityRefused(resp.status_code, _detail(resp))
         if resp.status_code != 200:
@@ -262,13 +291,13 @@ class OriginShareCustodian:
         """This node activated the key: Origin's share of it is no longer replaceable. On the
         acting credential of the key's principal or an Admin on what it keys (review 25)."""
         path = f"/internal/key-shares/{principal_id}/activate"
-        headers = {"Authorization": "Bearer " + self._token("POST", path,
-                                                            {"principal_id": principal_id}),
+        headers = {"Authorization": "Bearer " + self._authority_token(
+                       "POST", path, {"principal_id": principal_id}),
                    ACTING_CREDENTIAL_HEADER: credential}
         try:
-            resp = self._client.post(f"{self._base}{path}", headers=headers)
+            resp = self._client.post(f"{self._authority}{path}", headers=headers)
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code != 200:
             raise AuthorityRefused(resp.status_code, _detail(resp))
 
@@ -283,7 +312,7 @@ class OriginShareCustodian:
             resp = self._client.get(f"{self._base}{path}", headers=headers,
                                     params={"resource_id": resource_id, "action": action})
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code != 200:
             raise AuthorityRefused(resp.status_code, _detail(resp))
         return resp.json().get("allowed") is True
@@ -300,7 +329,7 @@ class OriginShareCustodian:
         try:
             resp = self._client.post(f"{self._base}{path}", headers=headers, json=body)
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code != 200:
             raise AuthorityRefused(resp.status_code, _detail(resp))
         allowed = (resp.json() or {}).get("allowed") or {}
@@ -322,7 +351,7 @@ class OriginShareCustodian:
         try:
             resp = self._client.post(f"{self._base}{path}", headers=headers, json=body)
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code != 200:
             raise AuthorityRefused(resp.status_code, _detail(resp))
         verdict = (resp.json() or {}).get("verdict")
@@ -344,21 +373,22 @@ class OriginShareCustodian:
         try:
             resp = self._client.post(f"{self._base}{path}", headers=headers, json=body)
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code != 200:
             raise AuthorityRefused(resp.status_code, _detail(resp))
 
     def verify_reach(self, digest: dict) -> dict:
-        """Compare this store's digest of reach with Origin's replica: `{"match", "replica"}`."""
+        """Compare this store's digest of reach with the ledger's replica (Origin's, or the named
+        authority service's): `{"match", "replica"}`."""
         path = "/internal/authority/verify"
         body = {"digest": digest["digest"], "grants": int(digest["grants"]),
                 "edges": int(digest["edges"])}
-        headers = {"Authorization": "Bearer " + self._token("POST", path, {
+        headers = {"Authorization": "Bearer " + self._authority_token("POST", path, {
             "body_sha256": entry_digest(body)})}
         try:
-            resp = self._client.post(f"{self._base}{path}", headers=headers, json=body)
+            resp = self._client.post(f"{self._authority}{path}", headers=headers, json=body)
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code != 200:
             raise AuthorityRefused(resp.status_code, _detail(resp))
         return resp.json()
@@ -373,7 +403,7 @@ class OriginShareCustodian:
         try:
             resp = self._client.post(f"{self._base}{path}", headers=headers, json=body)
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code != 200:
             raise AuthorityRefused(resp.status_code, _detail(resp))
         charged = (resp.json() or {}).get("charged")
@@ -391,7 +421,7 @@ class OriginShareCustodian:
         try:
             resp = self._client.post(f"{self._base}{path}", headers=headers, json=body)
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code != 200:
             raise AuthorityRefused(resp.status_code, _detail(resp))
         kinds = (resp.json() or {}).get("kinds")
@@ -411,7 +441,7 @@ class OriginShareCustodian:
             resp = self._client.get(f"{self._base}{path}", headers=headers,
                                     params={"limit": int(limit), "offset": int(offset)})
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code != 200:
             raise AuthorityRefused(resp.status_code, _detail(resp))
         return resp.json()
@@ -419,12 +449,12 @@ class OriginShareCustodian:
     def ledger_feed(self, after: int) -> dict:
         """Ledger entries after `after` (`/internal/authority/feed`)."""
         path = "/internal/authority/feed"
-        headers = {"Authorization": "Bearer " + self._token("GET", path, {})}
+        headers = {"Authorization": "Bearer " + self._authority_token("GET", path, {})}
         try:
-            resp = self._client.get(f"{self._base}{path}", headers=headers,
+            resp = self._client.get(f"{self._authority}{path}", headers=headers,
                                     params={"after": int(after)})
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code != 200:
             raise AuthorityRefused(resp.status_code, _detail(resp))
         return resp.json()
@@ -434,12 +464,12 @@ class OriginShareCustodian:
         withdrawn."""
         path = "/internal/authority/confirm"
         body = {"seqs": [int(s) for s in seqs]}
-        headers = {"Authorization": "Bearer " + self._token("POST", path, {
+        headers = {"Authorization": "Bearer " + self._authority_token("POST", path, {
             "body_sha256": entry_digest(body)})}             # bound to exactly these seqs
         try:
-            resp = self._client.post(f"{self._base}{path}", headers=headers, json=body)
+            resp = self._client.post(f"{self._authority}{path}", headers=headers, json=body)
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code != 200:
             raise AuthorityRefused(resp.status_code, _detail(resp))
 
@@ -454,7 +484,7 @@ class OriginShareCustodian:
         try:
             resp = self._client.post(f"{self._base}{path}", headers=headers, json=body)
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code != 200:
             raise AuthorityRefused(resp.status_code, _detail(resp))
         return resp.json()
@@ -470,7 +500,7 @@ class OriginShareCustodian:
         try:
             resp = self._client.post(f"{self._base}{path}", headers=headers, json=body)
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code != 200:
             raise AuthorityRefused(resp.status_code, _detail(resp))
         return resp.json()
@@ -480,8 +510,9 @@ class OriginShareCustodian:
         _done(self, "/internal/authority/seed-done", credential)
 
     def bootstrap_done(self, credential: str) -> None:
-        """The bootstrap batch is over: Origin closes its credential, good for this batch only."""
-        _done(self, "/internal/authority/bootstrap-done", credential)
+        """The bootstrap batch is over: the ledger's co-signer closes its credential, good for this
+        batch only."""
+        _done(self, "/internal/authority/bootstrap-done", credential, ledger=True)
 
     def submit_entry(self, entry: dict, *, credential: str, bootstrap: bool = False,
                      proof: Optional[dict] = None, compensates: Optional[int] = None,
@@ -501,7 +532,8 @@ class OriginShareCustodian:
             claims["proof_sha256"] = entry_digest(proof)
         if batch:
             claims["batch"] = batch
-        headers = {"Authorization": "Bearer " + self._token("POST", _ENTRIES_PATH, claims),
+        headers = {"Authorization": "Bearer " + self._authority_token("POST", _ENTRIES_PATH,
+                                                                      claims),
                    ACTING_CREDENTIAL_HEADER: credential}
         body = {"entry": entry, "bootstrap": bootstrap}
         if proof:
@@ -511,23 +543,56 @@ class OriginShareCustodian:
         if batch:
             body["batch"] = batch
         try:
-            resp = self._client.post(f"{self._base}{_ENTRIES_PATH}", headers=headers, json=body)
+            resp = self._client.post(f"{self._authority}{_ENTRIES_PATH}", headers=headers,
+                                     json=body)
         except httpx.HTTPError as exc:
-            raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if 400 <= resp.status_code < 500:
             raise AuthorityRefused(resp.status_code, _detail(resp))
         if resp.status_code != 200:
             raise CustodianUnavailable(f"Origin answered {resp.status_code} for a ledger entry")
         return resp.json()
 
+    def submit_bootstrap_entries(self, entries: list, *, credential: str) -> list:
+        """Submit up to `BOOTSTRAP_CHUNK` bootstrap entries in one call, on the operator's
+        bootstrap credential. Origin's answer per entry, in order: its receipt, or
+        `{"outcome": "refused", "status", "detail"}`. A malformed entry (400) is answered and the
+        rest go on; any other refusal is the last item, and the entries after it were not
+        submitted. A refusal of the call itself is `AuthorityRefused`."""
+        if not credential:
+            raise CustodianUnavailable("no acting credential to show Origin")
+        if not 0 < len(entries) <= BOOTSTRAP_CHUNK:
+            raise ValueError(f"a bootstrap call carries 1 to {BOOTSTRAP_CHUNK} entries")
+        entries = list(entries)
+        headers = {"Authorization": "Bearer " + self._authority_token("POST",
+                                                                      _BOOTSTRAP_ENTRIES_PATH, {
+            "body_sha256": entry_digest(entries), "bootstrap": True}),
+            ACTING_CREDENTIAL_HEADER: credential}
+        try:
+            resp = self._client.post(f"{self._authority}{_BOOTSTRAP_ENTRIES_PATH}", headers=headers,
+                                     json={"entries": entries})
+        except httpx.HTTPError as exc:
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
+        if 400 <= resp.status_code < 500:
+            raise AuthorityRefused(resp.status_code, _detail(resp))
+        if resp.status_code != 200:
+            raise CustodianUnavailable(f"Origin answered {resp.status_code} for bootstrap entries")
+        receipts = resp.json().get("receipts")
+        if not isinstance(receipts, list) or not 0 < len(receipts) <= len(entries):
+            raise CustodianUnavailable("Origin's answer to bootstrap entries is not one item per "
+                                       "entry")
+        return receipts
 
-def _done(custodian, path: str, credential: str) -> None:
-    headers = {"Authorization": "Bearer " + custodian._token("POST", path, {}),
-               ACTING_CREDENTIAL_HEADER: credential}
+
+def _done(custodian, path: str, credential: str, *, ledger: bool = False) -> None:
+    """Close a credential: at the ledger's co-signer with `ledger`, else at Origin."""
+    token = (custodian._authority_token if ledger else custodian._token)("POST", path, {})
+    base = custodian._authority if ledger else custodian._base
+    headers = {"Authorization": "Bearer " + token, ACTING_CREDENTIAL_HEADER: credential}
     try:
-        resp = custodian._client.post(f"{custodian._base}{path}", headers=headers)
+        resp = custodian._client.post(f"{base}{path}", headers=headers)
     except httpx.HTTPError as exc:
-        raise CustodianUnavailable(f"Origin is unreachable ({type(exc).__name__})") from exc
+        raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
     if resp.status_code != 200:
         raise AuthorityRefused(resp.status_code, _detail(resp))
 

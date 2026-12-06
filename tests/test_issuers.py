@@ -276,10 +276,12 @@ class TestContainerEmitsChangeEvent:
         entity = MagicMock()
         db = MagicMock()
         db.conn.after_commit.side_effect = lambda fn: fn()   # no write open: runs at once
+        db.conn._depth.return_value = 0                     # outside a write, as a real one
         with patch("mantle.db.lattice_api._boundary.emit_artifact_change") as emit:
             dba.create_collection(db, entity)
         db.artifacts.put_artifact.assert_called_once()   # the write chokepoint
-        emit.assert_called_once_with(entity, "artifact.created")
+        # announced in the write that makes it
+        emit.assert_called_once_with(entity, "artifact.created", conn=db.conn)
 
 
 class TestTheManifestWins:

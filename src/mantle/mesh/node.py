@@ -72,7 +72,20 @@ class MeshNode:
 
     # -- accepting a shard (verify EVERYTHING before trusting the server) ------
     def import_shard(self, manifest: ShardManifest, items: Dict[str, bytes],
-                     authority_pub: Ed25519PublicKey) -> None:
+                     authority_pub: Ed25519PublicKey, *, region: Optional[str] = None) -> None:
+        """Accept a peer's shard only if it is the region asked for (``region``, when the caller
+        asked for one), newer than the copy held, signed, and every item it lists hashes to its
+        entry. Only the items the manifest lists are kept: an unlisted item is unsigned, and a
+        cell read could otherwise be served it. Raises :class:`ShardVerifyError` otherwise,
+        leaving what is held as it was."""
+        if region is not None and manifest.region_id != region:
+            raise ShardVerifyError(
+                f"{region}: the answer is a shard of {manifest.region_id}, not the region asked")
+        held = self.version_of(manifest.region_id)
+        if manifest.version <= held:
+            raise ShardVerifyError(
+                f"{manifest.region_id}: version {manifest.version} is not newer than the "
+                f"held {held}")
         if not verify_manifest(manifest, authority_pub):
             raise ShardVerifyError(f"{manifest.region_id}: bad signature or content_root")
         for si in manifest.items:
@@ -81,7 +94,8 @@ class MeshNode:
                 raise ShardVerifyError(f"{manifest.region_id}: item {si['id']} missing")
             if item_hash(content) != si["hash"]:
                 raise ShardVerifyError(f"{manifest.region_id}: item {si['id']} hash mismatch")
-        self._shards[manifest.region_id] = {"manifest": manifest, "items": dict(items)}
+        signed = {si["id"]: items[si["id"]] for si in manifest.items}
+        self._shards[manifest.region_id] = {"manifest": manifest, "items": signed}
 
     # -- sync: pull regions that are missing or newer than ours ---------------
     def sync_from(self, peer: "MeshNode", authority_pub: Ed25519PublicKey,
@@ -104,7 +118,8 @@ class MeshNode:
                 manifest, items = peer.get_shard(pm.region_id)
                 if manifest is None:
                     continue
-                self.import_shard(manifest, items, authority_pub)   # raises on tamper
+                self.import_shard(manifest, items, authority_pub,
+                                  region=pm.region_id)   # raises on tamper
                 synced.append(pm.region_id)
         return synced
 

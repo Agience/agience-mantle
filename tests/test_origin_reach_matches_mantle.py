@@ -12,8 +12,11 @@ holds them together:
    non-person grants, an admin who cannot read.
 2. Every change is journaled (`db.reach_journal`) as it is written, and Origin builds its replica
    from those entries alone, through its own `normalise`: the same path production takes.
-3. Every question either side can answer is asked of both, for every subject, node and action,
-   and the answers must be identical.
+3. Every question either side can answer is asked of both, for every subject, node and action.
+   The walks (chain, cone, root, granted roots, grant management) must answer identically, and so
+   must key release (`authorized`, and who the cone shows each node to): both sides hold one deny
+   rule, a deny reaching down every creation edge and every edge that conducts its action and
+   beating every allow (B-4928, B-4971), so the custodians never disagree in either direction.
 
 `test_the_parity_check_sees_a_divergence` breaks the port on purpose and requires this file to
 notice, so a comparison that silently compares nothing cannot pass.
@@ -32,7 +35,8 @@ from mantle.entities.grant import Grant
 origin_reach = pytest.importorskip("origin.services.authority_reach")
 origin_ledger = pytest.importorskip("origin.services.authority_ledger")
 
-SUBJECTS = ("alice", "bob", "carol", "erin", "frank", "gina", "hank", "ivan", "jill", "nobody")
+SUBJECTS = ("alice", "bob", "carol", "erin", "frank", "gina", "hank", "ivan", "jill", "kim", "lee",
+            "mo", "nobody")
 NODES = ("W1", "C1", "C2", "C3", "card", "L", "X", "E", "W2", "D1", "alice", "ghost")
 PRINCIPALS = ("W1", "W2", "alice", "bob")
 
@@ -75,6 +79,13 @@ GRANTS = [
     _g("g14", "alice", "W2", ("read",), expires_at="2999-01-01T00:00:00Z"),
     _g("g15", "jill", "C1", ("read", "create")),
     _g("g16", "jill", "W1", ("read", "create"), effect="deny"),   # a deny farther up the allow
+    _g("g17", "kim", "C3", ("admin", "share")),
+    _g("g18", "kim", "C1", ("admin", "share"), effect="deny"),  # up C3's creation chain
+    _g("g19", "lee", "W1", ("admin", "share")),                 # held on W1 only: no conduct
+    _g("g20", "lee", "L", ("admin", "share")),
+    _g("g21", "lee", "W1", ("admin",), effect="deny"),           # down the link W1 -> L
+    _g("g22", "mo", "C1", ("read",)),                            # C3's creation parent
+    _g("g23", "mo", "W2", ("read",), effect="deny"),             # down the link W2 -> C3
 ]
 
 
@@ -108,6 +119,9 @@ def shared(tmp_path):
     return db, origin_reach.Reach(replica), entries
 
 
+from mantle.search.mantle.lightcone import LightConeResolver  # noqa: E402
+
+
 def _mantle_verifier(db):
     from mantle.search.mantle.oracle import LightConeGrantVerifier
 
@@ -133,14 +147,15 @@ def mismatches(db, reach) -> list:
     for node in NODES:
         if str(la.get_origin_root(db, node)) != reach.root_of(node):
             out.append(("root", node))
-    for subject, node, action in itertools.product(SUBJECTS, NODES, ACTIONS):
-        if verifier._reaches(subject, "user", node, action) != reach.reaches(subject, node, action):
-            out.append(("reaches", subject, node, action))
-    # The deny walk (review 17, M2): a deny anywhere up the creation chain, whatever each edge
-    # on the way conducts, on both sides.
-    for subject, node, action in itertools.product(SUBJECTS, NODES, ACTIONS):
-        if verifier._denied(subject, "user", node, action) != reach.denies(subject, node, action):
-            out.append(("denies", subject, node, action))
+    # Mantle's cone shows a node to a subject exactly when Origin's walk reaches it.
+    resolver = LightConeResolver(db)
+    for subject, action in itertools.product(SUBJECTS, ACTIONS):
+        shown = set(resolver.visible_of(subject, NODES, action))
+        for node in NODES:
+            if node in shown and not reach.reaches(subject, node, action):
+                out.append(("cone wider than origin", subject, node, action))
+            elif node not in shown and reach.reaches(subject, node, action):
+                out.append(("origin wider than cone", subject, node, action))
     for subject, action in itertools.product(SUBJECTS, ACTIONS):
         if verifier._granted_roots(subject, "user", action) != reach.granted_roots(subject,
                                                                                    action):
@@ -153,7 +168,7 @@ def mismatches(db, reach) -> list:
         o = reach.authorized(subject=subject, principal_id=principal, collection_id=coll,
                              action=action, artifact_id=art)
         if m != o:
-            out.append(("authorized", subject, principal, coll, art, action))
+            out.append(("authorized", subject, principal, coll, art, action, m, o))
     for subject, node in itertools.product(SUBJECTS, NODES):
         for actions in (("share", "admin"), ("admin",), ("read",)):
             if grant_service.user_has_any_action(db, subject, node, *actions) != \
@@ -184,7 +199,9 @@ def test_the_fixture_exercises_both_answers(shared):
     assert not reach.reaches("gina", "W1", "read")
     assert reach.authorized(subject="hank", principal_id="W2", collection_id=None, action="read")
     assert not reach.reaches("ivan", "C1", "read") and reach.reaches("ivan", "C2", "read")
-    assert reach.reaches("jill", "C3", "read") and not reach.reaches("jill", "W1", "read")
+    assert not reach.reaches("jill", "C3", "read") and not reach.reaches("jill", "W1", "read")
+    assert reach.reaches("mo", "C1", "read") and not reach.reaches("mo", "C3", "read")
+    assert not reach.reaches("mo", "card", "read"), "down C3's creation edge from the denied link"
 
 
 def test_the_parity_check_sees_a_divergence(shared, monkeypatch):
@@ -192,7 +209,25 @@ def test_the_parity_check_sees_a_divergence(shared, monkeypatch):
     db, reach, _ = shared
     monkeypatch.setattr(origin_reach, "propagates", lambda value, action: True)
     found = mismatches(db, reach)
-    assert any(m[0] == "chain" for m in found) and any(m[0] == "reaches" for m in found)
+    assert any(m[0] == "chain" for m in found) and any(m[0] == "cone" for m in found)
+
+
+def test_the_parity_check_sees_mantle_release_what_origin_refuses(shared, monkeypatch):
+    """Make the port refuse everything and the checks must report what Mantle still opens."""
+    db, reach, _ = shared
+    monkeypatch.setattr(reach, "reaches", lambda *a, **k: False)
+    monkeypatch.setattr(reach, "authorized", lambda **k: False)
+    found = {m[0] for m in mismatches(db, reach)}
+    assert {"cone wider than origin", "authorized"} <= found
+
+
+def test_the_parity_check_sees_origin_release_what_mantle_refuses(shared, monkeypatch):
+    """Make the port open everything and the checks must report what Mantle refuses."""
+    db, reach, _ = shared
+    monkeypatch.setattr(reach, "reaches", lambda *a, **k: True)
+    monkeypatch.setattr(reach, "authorized", lambda **k: True)
+    found = {m[0] for m in mismatches(db, reach)}
+    assert {"origin wider than cone", "authorized"} <= found
 
 
 def test_both_sides_hash_an_entry_the_same_way(shared):

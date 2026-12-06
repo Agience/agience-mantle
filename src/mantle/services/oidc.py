@@ -1,12 +1,13 @@
 """External OIDC IdP token verification — makes Mantle's auth IdP-agnostic.
 
 Besides the platform's Origin-signed JWTs, Mantle can verify tokens issued
-DIRECTLY by any configured trusted OIDC issuer (Microsoft Entra, Auth0, Okta, …).
+DIRECTLY by any configured trusted OIDC issuer (Microsoft Entra, Auth0, …).
 Each issuer in ``config.TRUSTED_ISSUERS`` declares::
 
     {"issuer": "<iss>", "audience": "<client-id>",
      "jwks_uri": "<jwks url>"   # OR
-     "jwks": {"keys": [...]} }  # inline (no fetch)
+     "jwks": {"keys": [...]},   # inline (no fetch)
+     "subject_claim": "sub"}    # or "email": which claim names the person (default "sub")
 
 If only ``issuer`` is given, the JWKS URL is discovered from
 ``<issuer>/.well-known/openid-configuration``. Keys are cached and refreshed on a
@@ -22,7 +23,6 @@ import os
 import threading
 import time
 import uuid
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -47,14 +47,13 @@ _MANIFEST_REREAD_S = 5.0
 
 
 def _read_authority_manifest() -> Optional[dict]:
-    """Read the on-disk authority manifest (KEYS_DIR/authority.manifest.json).
+    """Read the on-disk authority manifest (`config.keys_dir()/authority.manifest.json`).
 
     Mantle reads it ITSELF — it is just a JSON file of per-issuer inline JWKS, so
     the database verifies tokens with no trust LIBRARY, only this generic seam.
     """
-    keys_dir = os.getenv("KEYS_DIR") or "/data/keys"
     try:
-        return json.loads((Path(keys_dir) / "authority.manifest.json").read_text())
+        return json.loads((config.keys_dir() / "authority.manifest.json").read_text())
     except (OSError, ValueError):
         return None
 
@@ -102,6 +101,23 @@ def jwks_fetch_allowed(url: Optional[str], configured: Optional[list] = None) ->
 # external user. See `OidcVerifier.external_user_id`.
 _USER_NS = uuid.UUID("a9c1e0de-1d9f-4e7a-8b2c-9f0e1d2c3b4a")
 
+#: The claims an issuer may name a person by (`subject_claim`). `sub` is the issuer's own stable
+#: id and the default. `email` is the address, taken only from an `email` claim the issuer marks
+#: `email_verified`: a person keeps one Agience id across issuers that agree on it within one
+#: tenant, and an issuer that reassigns addresses hands the id on with the address.
+SUBJECT_CLAIMS = ("sub", "email")
+
+
+def _verified_email(claims: Dict[str, Any]) -> Optional[str]:
+    """The `email` claim, lower-cased, when the issuer asserts `email_verified`; else None."""
+    email = claims.get("email")
+    verified = claims.get("email_verified")
+    if isinstance(verified, str):
+        verified = verified.strip().lower() == "true"
+    if not isinstance(email, str) or "@" not in email or verified is not True:
+        return None
+    return email.strip().lower()
+
 
 class OidcVerifier:
     # Minimum spacing between refresh-on-miss reloads from the artifact store — an
@@ -143,6 +159,10 @@ class OidcVerifier:
         for d in self._env_issuers:
             iss = d.get("issuer")
             if not iss or iss in pinned:
+                continue
+            if d.get("subject_claim", "sub") not in SUBJECT_CLAIMS:
+                logger.error("oidc: issuer %s names subject_claim=%r; only %s are taken, so its "
+                             "tokens are refused", iss, d.get("subject_claim"), ", ".join(SUBJECT_CLAIMS))
                 continue
             platform = d.get("role", "external") == "platform"
             if from_store and not platform and iss not in live:
@@ -235,12 +255,23 @@ class OidcVerifier:
         (or Entra tenants) can mint the same ``sub``. Namespacing the id by the
         issuer's tenant key keeps tenants isolated — the core multi-tenant
         guarantee. Deterministic: same (tenant, sub) → same user on every login.
+
+        An issuer configured with ``"subject_claim": "email"`` names the person by
+        their verified address instead (`_verified_email`), in its own namespace
+        within the tenant, so an address never collides with a ``sub``. A token
+        without a verified ``email`` then names no one, and is refused.
         """
         iss = claims.get("iss", "")
-        sub = claims.get("sub")
-        if not sub or iss not in self._external:
+        cfg = self._external.get(iss)
+        if cfg is None:
             return None
         tenant = self.tenant_for(iss) or iss
+        if cfg.get("subject_claim", "sub") == "email":
+            email = _verified_email(claims)
+            return str(uuid.uuid5(_USER_NS, f"{tenant}\nemail:{email}")) if email else None
+        sub = claims.get("sub")
+        if not sub:
+            return None
         return str(uuid.uuid5(_USER_NS, f"{tenant}\n{sub}"))
 
     def verify(self, token: str, *, expected_audience: Optional[str] = None) -> Optional[Dict[str, Any]]:

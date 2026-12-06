@@ -139,8 +139,12 @@ def test_the_router_passes_the_omission_through_rather_than_defaulting_it():
     from mantle.routers import artifacts_router
 
     tree = ast.parse(_io.open(artifacts_router.__file__, encoding="utf-8").read())
+    # The PATCH handler's own calls: the content PUT completes an upload it finished storing, and
+    # passes `complete` because that is what it did, not what a client asked.
+    route = next(n for n in ast.walk(tree)
+                 if isinstance(n, ast.AsyncFunctionDef) and n.name == "upload_status")
     passed = []
-    for node in ast.walk(tree):
+    for node in ast.walk(route):
         if not isinstance(node, ast.Call):
             continue
         for kw in node.keywords:

@@ -133,7 +133,7 @@ v["numpy_in_sys_modules"] = "numpy" in sys.modules
 
 # ── 4. the semantic surface must fail, or the split is over-declared ────────────────────────────
 try:
-    import mantle.search.beacon.engine                     # noqa: F401
+    import mantle.search.beacon.density                    # noqa: F401
     v["semantic_fails"] = False
 except ImportError as exc:
     v["semantic_fails"] = MARK in str(exc)
@@ -194,7 +194,7 @@ def test_lexical_surface_imports_and_works_without_numpy() -> None:
 
 
 def test_semantic_surface_still_requires_numpy() -> None:
-    """The other half of the split: `mantle.search.beacon.engine` must fail without numpy.
+    """The other half of the split: `mantle.search.beacon.density` must fail without numpy.
 
     If this ever passes, `[semantic]` declares a dependency the code does not have: the split has
     drifted, and the extras describe an arrangement that is not the one in the tree."""

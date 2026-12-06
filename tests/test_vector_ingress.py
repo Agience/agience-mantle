@@ -50,7 +50,7 @@ def _no_live_anchorset(monkeypatch):
     steps aside — which is the deployment state a bare node is in. The two tests that
     care about the width install one explicitly.
     """
-    monkeypatch.setattr("mantle.api.vectors.anchorset_dim", lambda: None)
+    monkeypatch.setattr("mantle.api.vectors.anchorset_dim", lambda *_: None)
 
 
 # ---------------------------------------------------------------------------
@@ -103,7 +103,7 @@ def test_the_wrong_width_for_this_nodes_anchors_is_refused(monkeypatch):
     """The AnchorSet is the one coordinate system. A vector of another width cannot be
     routed, and the writer should learn that at the write rather than from a background
     index job they never see."""
-    monkeypatch.setattr("mantle.api.vectors.anchorset_dim", lambda: 1024)
+    monkeypatch.setattr("mantle.api.vectors.anchorset_dim", lambda *_: 1024)
     with pytest.raises(VectorIngressError, match="anchor geometry"):
         validate_vector(_VEC, _SPACE)
     assert validate_vector([0.1] * 1024, _SPACE).space_id == _SPACE
@@ -181,7 +181,7 @@ class _Indexer:
     def __init__(self):
         self.chunks = None
 
-    def index_artifact(self, principal_id, collection_id, chunks, request):
+    def index_artifact(self, principal_id, collection_id, chunks, request, **_):
         self.chunks = list(chunks)
         return len(self.chunks)
 
@@ -192,8 +192,8 @@ def wired(monkeypatch):
     indexer = _Indexer()
     # A seeded set that names no space: the record's `model_id` then falls through to the
     # writer's own `space_id`, which is what these tests are about.
-    anchorset = SimpleNamespace(model_id=None)
-    monkeypatch.setattr("mantle.search.anchors.store.require_live_anchorset", lambda: anchorset)
+    anchorset = SimpleNamespace(model_id=None, anchors=[])
+    monkeypatch.setattr("mantle.search.anchors.store.require_live_anchorset", lambda *_: anchorset)
     monkeypatch.setattr("mantle.services.dependencies.get_store_db", lambda: iter([object()]))
     monkeypatch.setattr("mantle.search.mantle.principal.resolve_cell_principal",
                         lambda db, cid: "principal-1")
@@ -226,6 +226,7 @@ def test_the_stored_provenance_is_the_space_the_writer_named(wired):
     record = wired.chunks[0]
     assert record["space_id"] == "acme:custom@3"
     assert record["model_id"] == "acme:custom@3"
+    assert record["dimension"] == len(_VEC), "the record names its width beside its model"
 
 
 def test_a_vector_bearing_write_is_one_chunk_however_long_the_content(wired):
@@ -245,6 +246,19 @@ def test_a_write_without_a_vector_still_skips(wired):
     )
     assert outcome == pipeline_unified.ARM_SKIPPED
     assert wired.chunks is None
+
+
+def test_a_supplied_vector_reaches_the_cells_with_no_body(wired):
+    """B-4761: an artifact that holds its content by reference has no body, and its vector is still
+    the artifact's: it is indexed, with what the artifact states about itself as the record's text."""
+    outcome = pipeline_unified._mantle_index_artifact(
+        _artifact(), "ws-1", {"title": "Quarterly planning call", "description": "the Q1 plan"},
+        vector=SuppliedVector(values=_VEC, space_id=_SPACE),
+    )
+    assert outcome == pipeline_unified.ARM_WRITTEN
+    assert [(r["embedding"], r["text"]) for r in wired.chunks] == [(_VEC, "Quarterly planning call the Q1 plan")]
+    assert pipeline_unified._mantle_index_artifact(_artifact(), "ws-1", {"title": "no vector"}) == \
+        pipeline_unified.ARM_SKIPPED, "no body and no vector: nothing for the arm"
 
 
 def test_index_artifact_carries_the_vector_to_the_vector_arm_only():

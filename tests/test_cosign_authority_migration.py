@@ -24,7 +24,7 @@ class FakeOrigin:
     """Holds what it was sent; answers `unchanged` for an entry it already holds."""
 
     def __init__(self):
-        self.held, self.calls = {}, []
+        self.held, self.calls, self.batches = {}, [], []
 
     def submit_entry(self, entry, *, credential, bootstrap=False, proof=None, compensates=None):
         self.calls.append((entry["kind"], credential, bootstrap))
@@ -34,6 +34,22 @@ class FakeOrigin:
         seq = len(self.held) + 1
         self.held[key] = {"seq": seq, "entry_hash": f"h{seq}", "signature": "s", "kid": "k"}
         return {**self.held[key], "outcome": "appended"}
+
+    def submit_bootstrap_entries(self, entries, *, credential):
+        """Origin's batch route: each entry as `submit_entry` answers it; a refusal is answered
+        in place, and one that is not a malformed entry ends the call."""
+        from mantle.clients.origin_key_share_client import AuthorityRefused
+
+        self.batches.append(len(entries))
+        out = []
+        for entry in entries:
+            try:
+                out.append(self.submit_entry(entry, credential=credential, bootstrap=True))
+            except AuthorityRefused as exc:
+                out.append({"outcome": "refused", "status": exc.status, "detail": exc.detail})
+                if exc.status != 400:
+                    break
+        return out
 
 
 @pytest.fixture
@@ -118,6 +134,36 @@ def test_a_member_with_two_creation_edges_goes_with_one(db):
     assert ca.cosign(db, FakeOrigin(), "b")["secondary"] == 1
 
 
+def test_the_counts_are_the_stores_own_and_move_with_what_it_gains(db):
+    """B-4588: what promote compares between two readings, without planning the lattice."""
+    before = ca.store_counts(db)
+    assert before == {"edges": 2, "roots": 1, "grants": 2}             # the link is not containment
+    la.add_artifact_to_collection(db, "C", "card2", origin=True)
+    la.create_grant(db, Grant(id="g3", resource_id="C", grantee_type="user", grantee_id="carol",
+                              granted_by="alice", name="n", can_read=True))
+    assert ca.store_counts(db) == {"edges": 3, "roots": 1, "grants": 3}
+
+
+def test_a_store_whose_edge_labels_are_not_measured_has_no_count(db, monkeypatch):
+    """An absent counter is no count: promote then decides by the plan."""
+    monkeypatch.setattr(db.graph, "count_edges_by_label", lambda label: None)
+    assert ca.store_counts(db) is None
+
+
+def test_the_count_mode_needs_no_credential_and_reads_no_plan(db, monkeypatch, capsys):
+    import mantle.services.dependencies as deps
+    import prism.trust.key_manager as km
+    from mantle.services import peer_signing
+
+    monkeypatch.setattr(deps, "get_store_db", lambda: iter([db]))
+    monkeypatch.setattr(km, "init_encryption_key", lambda: None)
+    monkeypatch.setattr(km, "init_nonce_secret", lambda: None)
+    monkeypatch.setattr(peer_signing, "init", lambda: None)
+    monkeypatch.setattr(ca, "plan", lambda *a, **k: pytest.fail("--count planned the lattice"))
+    assert ca.main(["--count"]) == 0
+    assert capsys.readouterr().out.strip() == "mantle counts: edges=2 roots=1 grants=2"
+
+
 def test_the_cli_needs_the_bootstrap_credential_unless_it_is_a_dry_run():
     with pytest.raises(SystemExit):
         ca.main([])
@@ -147,3 +193,83 @@ def test_a_malformed_row_is_counted_by_reason_and_the_run_goes_on(db):
 
     with pytest.raises(AuthorityRefused):
         ca.cosign(db, Refusing(), "b")
+
+
+def test_entries_go_to_origin_many_to_a_call(db, monkeypatch):
+    """One call carries up to `BOOTSTRAP_CHUNK` entries; the receipts before a refusal that stops
+    the run are kept."""
+    from mantle.clients import origin_key_share_client as oc
+
+    monkeypatch.setattr(oc, "BOOTSTRAP_CHUNK", 2)
+    origin = FakeOrigin()
+    assert ca.cosign(db, origin, "b")["appended"] == 5
+    assert origin.batches == [2, 2, 1]
+
+    class StopsAtGrants(FakeOrigin):
+        def submit_entry(self, entry, **kw):
+            if entry["kind"] == "grant":
+                raise oc.AuthorityRefused(403, "not in the window")
+            return super().submit_entry(entry, **kw)
+
+    db2 = db
+    with db2.graph.db.write() as cur:
+        cur.execute("DELETE FROM authority_receipt")
+    with pytest.raises(oc.AuthorityRefused):
+        ca.cosign(db2, StopsAtGrants(), "b")
+    assert _receipt(db2, "edge:C card")["entry_hash"]
+    assert _receipt(db2, "grant:g1") is None
+
+
+def test_pending_is_linear_in_the_rows_co_signed_before(db):
+    """A store whose rows mostly carry receipts already (every change journaled since) is read in
+    one pass: 40,000 co-signed edges take well under a second, not the hours a check of each
+    entry against a list of the co-signed ones took."""
+    import time
+
+    n = 40_000
+    edges = [{"kind": "edge.add", "src": "W", "dst": f"n{i}", "origin": True, "propagate": None}
+             for i in range(n)]
+    with db.graph.db.write() as cur:
+        cur.executemany("INSERT INTO authority_receipt(subject, kind, seq, entry_hash, signature, kid)"
+                        " VALUES(?,?,?,?,?,?)",
+                        [(f"edge:W n{i}", "edge.add", i, "h", "s", "k") for i in range(n - 1)])
+    started = time.monotonic()
+    left = ca.pending(db, {"edges": edges, "roots": [], "grants": [], "secondary": 0})
+    assert time.monotonic() - started < 5
+    assert [e["dst"] for e in left["edges"]] == [f"n{n - 1}"] and left["held"] == n - 1
+
+
+def test_a_long_run_says_where_it_is(caplog):
+    t = [0.0]
+    p = ca.Progress(100, clock=lambda: t[0])
+    with caplog.at_level("INFO", logger="mantle.system.cosign_authority"):
+        for _ in range(40):
+            p.step("edges")
+            t[0] += 1.0
+        p.done()
+    lines = [r.getMessage() for r in caplog.records]
+    assert any(m.startswith("co-sign: 15/100 (15%), at edges; 1.0/s, about 85s left") for m in lines)
+    assert lines[-1] == "co-sign: 40/100 in 40.0s"
+
+
+def test_a_run_told_its_ids_plans_only_what_touches_them_without_a_full_scan(db, monkeypatch):
+    """B-4636: each seed pass replanned the whole 20 GB store (about 12 of its 30 window minutes)
+    before it posted. Told its ids, the plan reads only the edges with a listed end, the roots of
+    listed principals and the grants naming a listed id."""
+    full = ca.plan(db)
+    monkeypatch.setattr(ca, "_contains_edges", lambda d: (_ for _ in ()).throw(AssertionError("full scan")))
+    monkeypatch.setattr(ca, "IDS_CHUNK", 1)                   # several chunks, each edge once
+    only = {"W", "C", "g1"}
+    p = ca.plan(db, only)
+    touches = lambda e: bool(set(ca.entry_ids(e)) & only)
+    for g in ("edges", "roots", "grants"):
+        assert sorted(map(repr, p[g])) == sorted(repr(e) for e in full[g] if touches(e)), g
+    assert ca.plan(db, {"nobody"}) == {"edges": [], "roots": [], "grants": [], "secondary": 0}
+
+
+def test_a_run_told_its_ids_states_what_a_full_plan_would_have(db, monkeypatch):
+    origin = FakeOrigin()
+    monkeypatch.setattr(ca, "_contains_edges", lambda d: (_ for _ in ()).throw(AssertionError("full scan")))
+    counts = ca.cosign(db, origin, "b", only={"W", "C", "card", "g1", "g2"})
+    assert sorted(k for k, _, _ in origin.calls) == ["edge.add", "edge.add", "grant", "grant", "root"]
+    assert counts["left_out"] == 0

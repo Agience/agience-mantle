@@ -49,13 +49,23 @@ def _verifier(pairs=(), grants=(), roots=None):
     """A real verifier whose reach is exactly what is described here — `()` is a virgin store.
 
     Two seams, because the verifier asks two different questions. A request naming a COLLECTION is
-    answered by walking up from it and testing each resource against the requester's grants, so
-    that case is described by `grants` plus a chain. A request naming no collection falls to the
-    principal-scoped tail, which still reads resolved pairs.
+    answered by the resolver's cone over it, which in a flat store holds what a `grants` entry
+    names. A request naming no collection falls to the principal-scoped tail, which still reads
+    resolved pairs.
     """
+    from mantle.entities.grant import mask_of
+
+    class _FlatResolver:
+        def visible_of(self, requester_id, targets, action="read", *, principal_type="user"):
+            held = {str(g.resource_id) for g in grants if mask_of(g).allows(action)}
+            return {t for t in targets if t in held}
+
     v = LightConeGrantVerifier.__new__(LightConeGrantVerifier)
+    v._resolver = _FlatResolver()                                            # noqa: SLF001
     v._contexts = lambda requester_id, requester_type, action: set(pairs)   # noqa: SLF001
     v._grants = lambda requester_id, requester_type: list(grants)           # noqa: SLF001
+    v._grants_on = lambda requester_id, requester_type, resource_id: [       # noqa: SLF001
+        g for g in grants if str(getattr(g, "resource_id", "")) == str(resource_id)]
     # A flat store: every collection is its own root and has no parent, so the chain is the
     # collection itself. Tests that need a container describe one explicitly.
     v._chain = lambda collection_id, action, cut=None: iter([collection_id])  # noqa: SLF001

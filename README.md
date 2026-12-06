@@ -47,28 +47,38 @@ Durability is an operator responsibility — [Backing a node up](#backing-a-node
 
 ## Run it
 
+Mantle runs on Python 3.11, 3.12 and 3.13.
+
 **Mantle is the database.** The store is one SQLite file (`MANTLE_LATTICE_PATH`, schema created on
 open) plus a filesystem CAS, opened in-process — zero external database processes to provision.
 
+<!-- quickstart: serves -->
 ```bash
 pip install 'agience-mantle[service]'
 
 # A fresh KEYS_DIR does not boot: the lifespan loads key material. This writes a
 # throwaway development keyset.
+# Its secret files are 0600 in a 0700 directory, and the server refuses to start while
+# another user can read one. KEYS.md names what each key protects and how to replace it;
+# ENCRYPTION.md says which stored bytes each key seals.
 mantle-init-keys --keys-dir ./.data/keys
 
 AGIENCE_BASE_DIR=$PWD KEYS_DIR=./.data/keys MANTLE_LATTICE_PATH=./.data/mantle.db \
   mantle-serve --port 8081
 ```
 
-An install puts four commands on the path:
+An install puts eight commands on the path:
 
 | command | what it does |
 |---|---|
 | `mantle-serve` | wraps uvicorn, so the app object, the default port and the log config travel with the package. Needs `[service]` |
 | `mantle-init-keys` | writes a development keyset — the signing key *and* the trust anchor that verifies it, so a node trusts its own key from first boot |
 | `mantle-token` | mints a user token against that keyset, offline, over `KEYS_DIR` |
+| `mantle-mcp` | serves the MCP tools over stdio for a desktop MCP client, as the local operator: `mantle-mcp --data-dir DIR` starts the node in its own process, answers one JSON-RPC message per line, and opens no network port. It exits 3 while `mantle-serve` holds the same data directory |
+| `mantle-anchors` | loads and shows the shard's AnchorSet, which switches semantic search on: `mantle-anchors --data-dir DIR load anchors.json`, then `show`. It verifies every anchor id against its own content. A running node reads its set when it starts, so a load exits 3 while `mantle-serve` holds the data directory |
+| `mantle-doctor` | checks, read-only, that a local shard is safe for real data: owner-only keys and directories, a server on loopback only, a content key that opens the store, the schema step this release knows, and free disk. One line per check; non-zero on any fail |
 | `mantle-wal-checkpoint` | reclaims the write-ahead log without a restart, for a node that has been up for weeks and cannot be bounced. It needs the readers quiet and exits non-zero when they were not |
+| `mantle-service` | on macOS, runs a local shard as a per-user launchd agent: `mantle-service install --data-dir DIR` starts it at login, on 127.0.0.1 only, and launchd starts it again within seconds after a crash. `start`, `stop`, `status` and `remove` act on it; `remove` keeps the data. One agent serves one data directory. Its log is `DIR/.data/logs/mantle-service.log` |
 
 **Set `AGIENCE_BASE_DIR` on a pip-installed node.** It is the root every derived default hangs off —
 the SSE index, the encrypted cells, `KEYS_DIR` and `MANTLE_LATTICE_PATH`.
@@ -81,19 +91,24 @@ data through the API.
 
 ### Connect a client
 
+To sign people in with your own OIDC issuer's tokens instead, see
+[EXTERNAL-ISSUERS.md](EXTERNAL-ISSUERS.md).
+
 A standalone node is a complete node — one keyset, one file, no bootstrap step. In a second shell:
 
+<!-- quickstart -->
 ```bash
 mantle-token --keys-dir ./.data/keys
 ```
 
+<!-- quickstart: output -->
 ```text
 Minted a user token, signed by ./.data/keys/mantle.private.pem and trusted by this node's own
 authority.manifest.json anchor. DEVELOPMENT ONLY - these keys have no custody.
 
     subject   d99d859b-876e-57f6-b196-7b22fa54335c
     audience  http://localhost:8080   (config.AUTHORITY_ISSUER - what the verifier requires)
-    expires   2026-08-12T13:55:49Z   (12 hours)
+    expires   2026-08-12T03:55:49Z   (12 hours)
 
 Add it to Claude Code:
 
@@ -111,6 +126,7 @@ identity on the same keyset.
 
 Paste the `claude mcp add` line and the client is connected. The same thing over `curl`:
 
+<!-- quickstart -->
 ```bash
 TOKEN=$(mantle-token --keys-dir ./.data/keys --token-only)
 
@@ -122,6 +138,7 @@ curl -s http://localhost:8081/mcp \
                     "content":"We agreed to ship the encrypted lexical arm first."}}}'
 ```
 
+<!-- quickstart: output -->
 ```json
 {"jsonrpc":"2.0","id":1,"result":{
  "structuredContent":{"id":"df65a79f-1a57-4a5b-b10d-62f4032557fc","name":"Kickoff notes",
@@ -142,6 +159,7 @@ of — `file:/repo/README.md`, `session:7c7bcb7b` — and the artifact's id is d
 (`services/artifact_identity`), so the write is idempotent: storing the same thing again updates that
 one artifact.
 
+<!-- quickstart -->
 ```bash
 curl -s http://localhost:8081/mcp \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -162,6 +180,7 @@ needs create permission on that collection): the identity then names the member'
 the same way, and a repeat write overwrites that member's live version in place rather than
 filing a second member. An overwrite does not answer `201 Created`.
 
+<!-- quickstart -->
 ```bash
 curl -s http://localhost:8081/mcp \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -170,19 +189,20 @@ curl -s http://localhost:8081/mcp \
        "arguments":{"query_text":"encrypted lexical arm"}}}'
 ```
 
+<!-- quickstart: output -->
 ```json
 {"jsonrpc":"2.0","id":2,"result":{"structuredContent":{
   "hits":[{"id":"df65a79f-1a57-4a5b-b10d-62f4032557fc","score":3.0,
            "root_id":"df65a79f-1a57-4a5b-b10d-62f4032557fc","collection_id":"",
-           "title":null,"description":null,
+           "title":"Kickoff notes","description":null,
            "content":"We agreed to ship the encrypted lexical arm first."}],
   "total":1,"ordering":"coverage","applied_filters":[],"corrections":[],
   "query_text":"encrypted lexical arm","size":20,"from":0}}}
 ```
 
 Results are under **`hits`**. `ordering: "coverage"` is the lexical arm answering, and `score` is the
-count of distinct query stems that hit carries. `title` is null because `name` and `title` are
-different fields — `title` comes from the `context` JSON.
+count of distinct query stems that hit carries. The create sent no `title` in its `context` JSON,
+so the artifact is titled by its `name`.
 
 **`KEYS_DIR` is the root credential of a standalone node.** Read access to it is full access to the
 store, bounded by no grant, no revocation and no expiry. `mantle-token` names that exposure rather
@@ -203,7 +223,7 @@ a fresh node has none.
 
 The contract is three steps:
 
-1. **Seed a set.** `python -m mantle.system.manage_anchors --action load --path anchors.json`
+1. **Seed a set.** `mantle-anchors load anchors.json`
 2. **Send query vectors in that set's space** — `space_id` must equal the set's `model_id`, and the
    width must equal its `dim`.
 3. **Read ranked results.** `POST /artifacts/recall` returns them with `ordering: "semantic"` and a
@@ -230,7 +250,7 @@ Until a set is seeded:
 the platform system principal from it:
 
 ```bash
-python -m mantle.system.manage_anchors --action inspect
+mantle-anchors show
 ```
 
 It names the live set's anchor count, model, dimension and **fingerprint** — a hash over the anchor
@@ -241,7 +261,7 @@ exporting an anchor, a label or a vector. `/status` carries the same value.
 **is the collection** of them (slug `agience-anchorset`, created on first use):
 
 ```bash
-python -m mantle.system.manage_anchors --action load --path anchors.json
+mantle-anchors load anchors.json
 ```
 
 `anchors.json` is the single-file form `AnchorSet.save`/`load` emits. `--dry-run` verifies the file
@@ -264,6 +284,30 @@ anchor disagrees.
 | `REFUSED:` from `--action load` | an anchor's stated id disagrees with its own content. Re-export with `AnchorSet.save`; the ids cannot be repaired by hand, because the id **is** the content hash |
 | the arm refuses after it worked | the seeded set is a different space from the one this store's cells were written under. Restore that set, or drop the cells and reindex |
 
+**Several embedding spaces.** A node serves one AnchorSet per space, side by side, up to
+`MANTLE_MAX_SPACES` (default 2). Loading a set whose `model_id` is a new space adds it in a collection
+of its own. A recall or a write picks the set by its `space_id`; a call that names none reads
+`MANTLE_DEFAULT_SPACE`, else the first set loaded. Cluster ids derive from each anchor's model, so two
+spaces never share a cell, a key or a region. To re-embed with no downtime:
+
+1. Load the new space's set (`--action load`).
+2. Write each artifact's vector in the new space (`PATCH` with `vector` and the new `space_id`). Its
+   vector in the old space stays and keeps serving.
+3. Set `MANTLE_DEFAULT_SPACE` to the new space and restart.
+4. Drop the old space: `mantle-anchors drop OLD`. Its anchors
+   stop routing and its cells are deleted. The default space is never dropped.
+
+`--action inspect` lists every space, the default first, and `/status` reports each under
+`anchorset.spaces`. A peer routes a mesh query in the query's own space, and refuses a space it does
+not serve by name.
+
+**Recall orders.** Recall narrows by the query's terms and ranks what survives by the vector's cosine
+(`ordering: "semantic"`). `sort: "fused"` instead fuses the coverage order with a cosine order over
+everything the caller can read, by reciprocal rank fusion (`1/(60 + rank)` from each), so a hit near
+the vector can come back without the terms; each hit carries `rank_lexical` and `rank_vector`. Type
+and date filters (`type:`, `field:>date`) narrow both. Every score is comparable within one response
+only.
+
 ## The surfaces
 
 Everything is an artifact, so most of what follows is a `content_type` rather than a new plane.
@@ -275,10 +319,29 @@ and `POST /system/erasure/{person_id}`), and `/mcp`.
 
 `/mcp` is Model Context Protocol over Streamable HTTP, and the surface is round: `create_artifact`
 stores and `recall` finds, beside `update_artifact`, `delete_artifact`, `list_artifacts`,
-`get_artifact` and `get_children` — seven tools. Every tool dispatches into the REST handler that
-owns the verb with the caller's own principal, so the write is the one `POST /artifacts` makes and
-the search is the one `POST /artifacts/recall` makes, including the field filters, the coverage
-ordering, and every 400 and 401 verbatim.
+`get_artifact` and `get_children`, with `list_grants`, `issue_grant` and `revoke_grant` for grants.
+Every tool dispatches into the REST handler that owns the verb with the caller's own principal, so
+the write is the one `POST /artifacts` makes and the search is the one `POST /artifacts/recall`
+makes, including the field filters, the coverage ordering, and every 400 and 401 verbatim.
+
+**Grants.** A node issues, revokes and lists its grants itself, over HTTP or MCP, with no other
+service:
+
+| | HTTP | MCP |
+|---|---|---|
+| Issue | `POST /grants` | `issue_grant` |
+| Revoke | `DELETE /grants/{grant_id}` | `revoke_grant` |
+| List | `GET /grants?resource_id=` | `list_grants` |
+
+A grant names a user, a provider group (its name within its issuer tenant; members reach the
+resource while their tokens' `groups` claim names it) or an invite, and its actions as a `role`
+(`GET /grants/roles`) or `can_*` flags. Issuing and listing need admin on the resource; an invite
+needs share or admin. A grant is narrowed to what its issuer holds. Each write updates the access
+resolver's `grant_reach` rows in the same store write, so the next check sees it, in the same
+request or any later one. With an authority named, each grant write is sent to it to be co-signed,
+on the person's own credential, and its receipt is kept beside the grant. A refusal writes nothing;
+under threshold custody, neither does an authority that cannot be asked. Grant keys are minted at
+the authority's own page, and the key routes answer 409 naming it.
 
 `/docs` and `/openapi.json` are always served: the schema is the API's contract, and every route
 behind it enforces its own authorization. A secret is a `vnd.agience.credential+json` artifact whose
@@ -310,6 +373,14 @@ comparable only within a named space. `api/vectors.py` validates shape — finit
 positive dimension, a non-zero norm. `POST /artifacts/recall` takes the same pair as the reader's
 half of that seam.
 
+**Streams.** A transcript that grows for an hour is a stream: `POST /artifacts/{id}/segments`
+appends a segment, a member of the stream with its own text, `start` and `end` seconds and,
+optionally, its own `vector`. Each segment is indexed and recalled on its own, and an append never
+rewrites the stream. The first append marks the stream `context.stream.state: "open"`, so a client
+that stops mid-way leaves a readable stream marked open. `POST /artifacts/{id}/finalise` joins the
+segments in order into the stream's content once and records `segments` and the content's `sha256`;
+a finalised stream refuses appends with 409.
+
 **Query syntax.** `query_text` carries terms and filters together. Terms: `+term` (required),
 `!term` (excluded), `~term` (selects what gets embedded), `="phrase"` (exact).
 
@@ -322,7 +393,7 @@ half of that seam.
 | Not a filter at all | any other word — it searches as an ordinary term |
 
 **`word:value` is a filter only when `word` is a field on one of those two rows**, so
-`https://example.com`, `meeting at 3:30`, `C:\Users\example` and `ratio 16:9` are ordinary searches.
+`https://example.com`, `meeting at 3:30`, `D:\notes\example` and `ratio 16:9` are ordinary searches.
 The parser holds no field list of its own — it asks `search/field_filters.is_filter_field`, the same
 roster the resolver resolves against. The cost is that a **misspelled field is a search term**:
 `titel:foo` searches for the literal text and finds nothing, so check the Filterable row when a
@@ -358,6 +429,17 @@ Four properties hold across the codebase, are asserted by tests, and must surviv
 4. **Revocation requires no re-encryption.** Removing a grant alone prevents routing to, deriving
    keys for, and decrypting the affected cells.
 
+**One rule decides what a principal reaches**, for listing, search and a collection key alike
+(`search/mantle/lightcone.py`, `diamond.py`). An allow reaches down every `contains` edge whose
+`propagate` mask carries the action, a creation edge or a link. A link conducts only when the
+person who made it held Share on the item, so it reaches no one its maker could not share with. A
+live deny for an action reaches down those edges and down every creation edge whatever it conducts,
+and beats every allow however that allow reaches. Context edges carry no authority.
+Share and admin are held directly on the item and do not reach down any edge, but the same deny
+rule refuses them: a deny for share or admin on the item, up its creation chain, or down an edge
+that carries the action beats a direct allow. Origin co-signs a grant change by this rule too.
+`tests/test_one_deny_rule_for_listing_get_and_keys.py` holds the rule over swept shapes.
+
 **Composition along a path is monotone and non-amplifying**, and one operator makes it so.
 [`src/mantle/attenuation.py`](src/mantle/attenuation.py) holds the meet: a bounded meet-semilattice
 over the CRUDEASIO action set, with an absorbing deny and a full-authority identity. Both storage
@@ -382,7 +464,7 @@ server recorded in `actor`, and the peer that issues it is the authority issuer.
 | [`services/`](src/mantle/services/) | orchestration — workspaces, collections, grants, content, contexts, OIDC, seed provisioning, and `peer_signing.py`. `content_crypto.py` is the per-principal content envelope; `acting_principal.py` answers who is acting, `principal.py` what artifact a principal *is* |
 | [`api/`](src/mantle/api/) | Pydantic request/response models by domain, including `vectors.py` |
 | [`entities/`](src/mantle/entities/) | entity models and serialization. A collection *is* an artifact; `collection.py` says so literally, and `context.py` and `subscription.py` are the same move |
-| [`search/`](src/mantle/search/) | retrieval. `embeddings.py` is the vector arm's provider facade, which takes a writer's vectors and makes none; `mantle/sse/` is the encrypted lexical arm; `mantle/lightcone.py` is authorization as reachability; `anchors/` and `beacon/` are the semantic arm and its result cut; `ingest/` is the indexing queue |
+| [`search/`](src/mantle/search/) | retrieval. `embeddings.py` is the vector arm's provider facade, which takes a writer's vectors and makes none; `mantle/sse/` is the encrypted lexical arm; `mantle/lightcone.py` is authorization as reachability; `anchors/` is the semantic arm, whose result cut is `entroptics_context.cut`, and `beacon/density.py` picks a hit's dense excerpt; `ingest/` is the indexing queue |
 | [`attenuation.py`](src/mantle/attenuation.py) | the one authorization meet — CRUDEASIO masks, deny absorbing, composed along every path |
 | [`events/`](src/mantle/events/) | the change feed: in-process fan-out with a durable log, plus the optional back-plane |
 | [`system/`](src/mantle/system/) | boot and operations — logging, `runner_hooks.py`, and the `manage_*.py` bootstrap, seed, addon and anchor operations |
@@ -395,6 +477,21 @@ server recorded in `actor`, and the peer that issues it is the authority issuer.
 | [`tools/`](src/mantle/tools/) | one-shot migrations |
 | [`tests/e2e/`](tests/e2e/) | the blackbox HTTP suite, driving a live stack over the wire — see [tests/e2e/README.md](tests/e2e/README.md) |
 | [`.env.example`](.env.example) | config template. Only `MANTLE_LATTICE_PATH` and `KEYS_DIR` are set outright, so an untouched copy runs on defaults |
+
+## Running a node
+
+With no token: `/health` answers 200 `{"status": "ok"}` when the store answers and 503 with
+`Retry-After` when it does not (a readiness probe); `/status` gives the detail; `/version` names
+the release and commit. `/openapi.json`'s `info.version` is the release that serves it. A second
+`mantle-serve` on the same store prints one `already running` line and exits with status 3.
+[OUTBOUND.md](OUTBOUND.md) lists every connection the node may open, and how to turn each off.
+[ORIGIN.md](ORIGIN.md) covers running without Origin, adding it later, and what it holds.
+[ENCRYPTION.md](ENCRYPTION.md) says which stored bytes are encrypted, under which key, and where
+the keys live; [KEYS.md](KEYS.md) says how to keep and replace each key.
+
+## Concurrent writers
+
+A node has one writer at a time. A request's write that waits too long for the lock answers 503 with `Retry-After`. [CONCURRENCY.md](CONCURRENCY.md) describes the model and how to shard by type or by time.
 
 ## Backing a node up
 
@@ -411,6 +508,11 @@ A node is **four** things, and a backup missing any one of them does not restore
 | content | the local CAS under `AGIENCE_BASE_DIR/.data`, and/or the content bucket | whichever tiers this node uses — see `CONTENT_*` in `.env.example` |
 | the indexes | `MANTLE_SSE_DIR`, `MANTLE_CELL_DIR` | derived from the lattice, and a full rebuild is measured in days-to-weeks under write contention, so treat them as data |
 
+**Take the lattice with the backup API or command.** A platform admin downloads a consistent copy
+of the running store with `GET /system/backup`; on the node, `python -m mantle.scripts.backup --to
+/backups/mantle-lattice.db` writes one. Both use `VACUUM INTO`, described next, and never copy the
+database file.
+
 **Copy the lattice with `VACUUM INTO`.** A plain file copy of a WAL-mode database while the service
 is running captures the `.db` without the committed pages still in the `-wal`, and the result opens
 without complaint and is missing recent writes. `VACUUM INTO` runs inside a read transaction and
@@ -424,11 +526,50 @@ Copy `KEYS_DIR` and the content tiers with an ordinary file copy, and take the k
 **separately and under different custody**: a copy of the lattice without `encryption.key` decrypts
 to nothing, and a copy of both in one place is a single object that surrenders the whole store.
 
-**Restoring** is placing those parts back where the environment points and starting the service.
-Restore into a node whose `KEYS_DIR` holds the *same* keyset the backup was taken under; a different
-one leaves every secret and platform setting permanently unreadable, which `.env.example` warns about
-at length. A backup you have not restored is a hypothesis: restore into a scratch node and read an
-artifact back. Scheduling, retention, verification and off-site replication belong in your platform.
+**Restore with the restore command.** It puts the parts back into an empty data directory and
+prints the settings that start a node there:
+
+```bash
+python -m mantle.scripts.restore --backup /backups/mantle-lattice.db --keys /custody/keys \
+  --cas /backups/cas --sse /backups/sse --cells /backups/cells --into /data/restored
+```
+
+A backup records a check value for each key the store is sealed under (`encryption.key` and
+`content.key`): a keyed hash that names the key and reveals nothing of it. The restore compares the
+keys it is given against those values and writes nothing when one differs or is missing, since a
+store opened under the wrong keys reads as one with nothing in it. A backup that records no check
+values restores only with `--unverified`, on your word that the keys are its keys.
+
+A backup you have not restored is a hypothesis: restore into a scratch directory and read an
+artifact back. Scheduling, verification and off-site replication belong in your platform.
+
+**What an erase keeps.** Erasing an artifact removes every version's row, its blobs in the CAS and
+the content bucket, its edges, and its entries in the search index, and leaves none of their bytes
+in any file of the shard. It keeps three records, none of which holds content: the tombstone (the
+row's vacated sequence number, which tells a peer the row is gone), the access history (who read
+which id, when), and the change feed's rows about it, each cut to the artifact's id.
+
+**A nearly full disk refuses writes, not reads.** Before a create, an update or an upload writes
+anything, the node measures the free space under its store file and its CAS. Below the reserve
+(the platform setting `storage.reserve_mb`, else `MANTLE_DISK_RESERVE_MB`, else 512 MB) it
+answers 507 with nothing written. Reading, recall and erase go on working, so the owner can erase
+to make room. A write that fails for space part-way removes the body it stored.
+
+**A backup undoes a later erasure.** A backup holds what the store held when it was taken, so
+restoring one brings back everything erased since, a person's erasure included. Keep backups no
+longer than an erasure may wait, or erase from them by the same rule as from the store.
+
+## Releases
+
+Mantle's version is `0.MINOR.PATCH`. Each release is tagged `vX.Y.Z` in this repository and
+published to PyPI as `agience-mantle`; a node names the release it runs at `/version` and in
+`/openapi.json`'s `info.version`.
+
+Each release has an entry in [CHANGELOG.md](CHANGELOG.md) (Added, Changed, Fixed, Removed,
+Security), and each change a caller has to act on is listed under **Breaking** with what to change.
+Before 1.0 any release can carry a breaking change, so read that section before upgrading. Fixes,
+security fixes included, ship in the next release; earlier releases are not patched. How to report a
+security issue is in [SECURITY.md](SECURITY.md).
 
 ## Contributing
 
@@ -446,7 +587,8 @@ contributions must follow.
  </picture>
 </a>
 
-Security issues: email **connect@agience.ai** rather than opening a public issue.
+Security issues: email **connect@agience.ai** rather than opening a public issue; see
+[SECURITY.md](SECURITY.md).
 
 Licensed under Apache-2.0 — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 

@@ -266,9 +266,16 @@ async def lifespan(app: FastAPI):
     # Explicit, at startup — importing the shared `origin.config` must not pull origin's `.env`
     # into this process.
     config.load_env(Path(__file__).resolve().parent.parent)
+    # No key is loaded while another user can read it (`mantle.key_files`, KEYS.md): the keys
+    # directory, and the one beside the lattice where `content.key` can also live.
+    from mantle import key_files
+    from mantle.services.content_service import _lattice_root_and_keys
+    _lattice_root, _lattice_keys = _lattice_root_and_keys()
+    key_files.check_key_modes([config.keys_dir(), _lattice_keys,
+                               _lattice_root / "keys"])
     # The server's lock, held for the life of this process (reviews 32 and 33): step 21's
-    # rotation of charged roots' keys refuses while it is held. On the production plane a server
-    # that cannot take it does not start; elsewhere it is logged.
+    # rotation of charged roots' keys refuses while it is held. A server that cannot take it does
+    # not start, on every plane, unless its parent holds it or MANTLE_SERVER_LOCK=shared.
     from mantle.services import server_lock
     _clock = _StartupClock()
     server_lock.take_for_server()
@@ -303,8 +310,18 @@ async def lifespan(app: FastAPI):
         )
         from mantle.services import peer_signing
 
-        init_encryption_key()
-        init_nonce_secret()
+        # Under a key provider other than files (`mantle.key_provider`) the two secrets are read
+        # from it; with files, the trust floor reads its own `KEYS_DIR` as before.
+        from mantle import key_provider
+        _provider = key_provider.check_usable()
+        if _provider:
+            logger.info("Key material: %s", _provider)
+            _kd = config.keys_dir()
+            init_encryption_key(key_provider.key_ref(_kd, "encryption.key"))
+            init_nonce_secret(key_provider.key_ref(_kd, "inbound_nonce.secret"))
+        else:
+            init_encryption_key()
+            init_nonce_secret()
         # Mantle signs its own outbound peer JWTs with mantle.private.pem via its
         # self-contained signer (no shared trust library). It does NOT sign user
         # tokens — only Origin does; inbound peer JWTs are verified generically.
@@ -423,14 +440,10 @@ async def lifespan(app: FastAPI):
     # says which fields the indexer reads for its title, description and tags, and which types keep
     # their context readable. Loaded before the startup seeds write and before the index worker
     # starts, so an issuer is not sealed and nothing is indexed under the default offer of a type
-    # that declares one. Non-fatal: without them every type reads the default.
-    try:
-        from mantle.services import type_offers
-        from mantle.services.system_identity import system_acting_context
-        with system_acting_context(scope="platform.types-load"):
-            type_offers.load_definitions(store_db)
-    except Exception:
-        logger.warning("Type definition load at startup failed (non-fatal)", exc_info=True)
+    # that declares one. A failed load is tried again until it succeeds; until then the node
+    # reports not ready and refuses every write that checks a type's rules (`type_offers.load_error`).
+    from mantle.services import type_offers
+    type_offers.load_until_loaded(store_db)
 
     _clock.mark("platform ids and type definitions")
 
@@ -564,8 +577,7 @@ async def lifespan(app: FastAPI):
     # and inside that node only a process holding the same content tier and the same configured S3
     # client can do it without resolving all of that a second time. The mesh daemon is a per-box
     # ember process that reaches operators through a wired runner mantle does not have; a CLI would
-    # be a second claimant on the same pool, which would oblige mantle to grow the stale-claim
-    # reclamation it currently has nowhere.
+    # be a second claimant on the same pool.
     #
     # `start_mirror_drain` DECLINES on a node with no object store, so an air-gapped node creates
     # no task and schedules no wake-up. When it does start, it never polls: it sleeps until the
@@ -603,6 +615,33 @@ async def lifespan(app: FastAPI):
         logger.warning("Trash purge not started (non-fatal)", exc_info=True)
         trash_purge_task = None
 
+    # Retention: erase what is past its expiry, its own or its type's, hourly, through the erase a
+    # delete runs (`services/retention.py`).
+    try:
+        from mantle.services.retention import run_expiry_loop
+        retention_task = asyncio.create_task(run_expiry_loop())
+    except Exception:
+        logger.warning("Retention run not started (non-fatal)", exc_info=True)
+        retention_task = None
+
+    # Leases: return every claim whose lease has lapsed to its queue, every renew interval
+    # (`services/work_queue.sweep`, which a claim also runs).
+    try:
+        from mantle.services.work_queue import run_sweep_loop
+        lease_sweep_task = asyncio.create_task(run_sweep_loop())
+    except Exception:
+        logger.warning("Lease sweep not started (non-fatal)", exc_info=True)
+        lease_sweep_task = None
+
+    # Schedules: each minute, every schedule due fires once, as a work item on its collection's
+    # queue (`services/schedules.py`).
+    try:
+        from mantle.services.schedules import run_schedule_loop
+        schedule_task = asyncio.create_task(run_schedule_loop())
+    except Exception:
+        logger.warning("Schedules not started (non-fatal)", exc_info=True)
+        schedule_task = None
+
     # Mantle stores content_type as an opaque label and emits change events; no
     # type/operation runtime (resolution, dispatch, warming) runs here. Type
     # definitions remain ordinary artifacts in the store.
@@ -629,6 +668,13 @@ async def lifespan(app: FastAPI):
             "conflicts). Set MANTLE_REINDEX_ON_BOOT=1 to restore, or call reindex_all_artifacts() "
             "explicitly. Search serves whatever is already indexed.")
     search_init_task = asyncio.create_task(_run_phase4_search_async(is_post_setup=_reindex_on_boot))
+    # The resolver warmed for the principals served in the last day, on a thread of its own;
+    # /health is not ready until it is done or its bound passes (services.warmup).
+    from mantle.services import warmup
+    try:
+        warmup.start(store_db)
+    except Exception:  # noqa: BLE001 — a warm-up that cannot start leaves each first search to warm itself
+        logger.warning("warm-up did not start", exc_info=True)
     _clock.mark("background tasks")
     _clock.report()
 
@@ -650,6 +696,24 @@ async def lifespan(app: FastAPI):
             await trash_purge_task
         except (asyncio.CancelledError, Exception):
             pass
+    if retention_task is not None:
+        retention_task.cancel()
+        try:
+            await retention_task
+        except (asyncio.CancelledError, Exception):
+            pass
+    if schedule_task is not None:
+        schedule_task.cancel()
+        try:
+            await schedule_task
+        except (asyncio.CancelledError, Exception):
+            pass
+    if lease_sweep_task is not None:
+        lease_sweep_task.cancel()
+        try:
+            await lease_sweep_task
+        except (asyncio.CancelledError, Exception):
+            pass
     search_init_task.cancel()
     try:
         await search_init_task
@@ -666,9 +730,8 @@ async def lifespan(app: FastAPI):
         logger.error(f"Failed to stop audit worker: {e}")
     try:
         # Cancelled, not drained: an in-flight mirror write holds a claim, and `settle` compares on
-        # `claimed_by`, so an attempt killed mid-flight simply never settles. That row is recovered
-        # by the next boot — `_reclaim_own` returns any task still claimed under this worker's own
-        # `<origin>:<pid>` to `pending` before its first pass — so nothing is lost by stopping,
+        # `claimed_by`, so an attempt killed mid-flight simply never settles. That row returns to
+        # `pending` once its lease lapses (`work_queue.sweep`) — so nothing is lost by stopping,
         # while waiting would mean waiting on a WAN write to the store that is, by construction,
         # the one not answering.
         from mantle.services.mirror_drain import stop_mirror_drain
@@ -682,7 +745,7 @@ async def lifespan(app: FastAPI):
     # checkpoint cannot pass an active reader's snapshot — so this is the one moment in the
     # process's life when a TRUNCATE checkpoint can actually reset the file.
     #
-    # The measurement this exists for: on node 71 `lattice.db-wal` reached 30.4 GiB against a
+    # The measurement this exists for: on a deployed node `lattice.db-wal` reached 30.4 GiB against a
     # 9.58 GiB database, and one query measured >45 s cold against 6.28 s warm. `schema.PRAGMAS`
     # sets `wal_autocheckpoint=2000`, but that only bounds growth — autocheckpoint runs passive
     # checkpoints, which reuse the WAL from its start and leave the file at its high-water mark
@@ -691,7 +754,7 @@ async def lifespan(app: FastAPI):
     # What this adds, precisely, is not the reclaim itself: SQLite already checkpoints and deletes
     # the WAL when the last connection to a database closes, so a node that is the sole holder
     # reclaims on exit with or without this block. What it adds is the case that actually happens:
-    # node 71 is read by `mantle` and `ember`, so neither process's exit is the last close, the
+    # a deployed node's store is read by `mantle` and `ember`, so neither process's exit is the last close, the
     # automatic path never fires, and the WAL survives every restart. This block cannot fix that
     # either — with another reader holding a snapshot TRUNCATE returns busy=1 and moves nothing —
     # but it makes that visible, where it would otherwise stay missing while the file grows to
@@ -740,7 +803,9 @@ async def lifespan(app: FastAPI):
 # the node it is actually talking to rather than a copy of the schema from somewhere else.
 app = FastAPI(
     title="Agience API",
-    version=BUILD_INFO.get("version") or "unknown",
+    # The schema's version is the release that serves it (`/version`), so a client can tell
+    # which API it reads; the CHANGELOG lists what each release changed in it.
+    version=BUILD_INFO.get("version") or "0.0.0+unknown",
     docs_url="/docs",
     openapi_url="/openapi.json",
     redoc_url=None,
@@ -890,9 +955,21 @@ async def http_exception_logger(request: Request, exc: HTTPException):
 
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=headers)
 
+from mantle.db.seq import StoreBusy as _StoreBusy  # noqa: E402
+
+
+@app.exception_handler(_StoreBusy)
+async def store_busy(request: Request, exc: _StoreBusy):
+    """A write that could not take the store's write lock in time: 503 with `Retry-After`.
+    Nothing was written, so the caller may send it again."""
+    logger.warning("HTTP 503 %s %s: %s", request.method, request.url.path, exc)
+    return JSONResponse(status_code=503, content={"detail": str(exc)},
+                        headers={"Retry-After": str(exc.retry_after_s), **_cors_for(request)})
+
+
 @app.exception_handler(AddSealPending)
 async def add_seal_pending(request: Request, exc: AddSealPending):
-    """An Add-only write that must wait for a reader's open (John, 2026-11-03): 503, try again
+    """An Add-only write that must wait for a reader's open : 503, try again
     later."""
     logger.info("HTTP 503 %s %s: %s", request.method, request.url.path, exc)
     return JSONResponse(status_code=503, content={"detail": str(exc)},
@@ -902,7 +979,7 @@ async def add_seal_pending(request: Request, exc: AddSealPending):
 def _cors_for(request: Request) -> dict:
     """The CORS headers an allowed browser origin gets. The catch-all handler below answers from
     Starlette's outermost error middleware, outside the CORS middleware, so without these a server
-    error reaches the web app as a CORS failure and its real status is never seen (BUG-056)."""
+    error reaches the web app as a CORS failure and its real status is never seen."""
     origin = request.headers.get("origin") or ""
     if origin and origin.lower() in _CORS_ORIGINS:
         return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
@@ -1019,7 +1096,7 @@ async def _security_headers(request: Request, call_next):
 # ----------------------------
 _RL_WINDOW_S = 60.0
 _RL_MAX = int(os.getenv("AGIENCE_RATE_LIMIT_PER_MIN", "600"))
-_RL_EXEMPT = frozenset(("/status", "/version", "/openapi.json", "/docs"))
+_RL_EXEMPT = frozenset(("/status", "/health", "/version", "/openapi.json", "/docs"))
 
 #: The same-host edge: every loopback address, IPv4 and IPv6.
 _LOOPBACK_PROXIES = "127.0.0.0/8,::1"
@@ -1161,6 +1238,26 @@ PAGE_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.j
             "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
 
 
+def _write_wait_s() -> "float | None":
+    """How long a request's write waits for the store's write lock before it answers 503
+    (`MANTLE_WRITE_WAIT_S`, 10 s; 0 or less waits without limit)."""
+    raw = os.getenv("MANTLE_WRITE_WAIT_S", "").strip()
+    try:
+        value = float(raw) if raw else 10.0
+    except ValueError:
+        value = 10.0
+    return value if value > 0 else None
+
+
+@app.middleware("http")
+async def _bounded_writes(request: Request, call_next):
+    """A write made for a request waits a bounded time for the store's write lock
+    (`db.seq.bounded_write_wait`); one that cannot take it answers 503 with `Retry-After`."""
+    from mantle.db.seq import bounded_write_wait
+    with bounded_write_wait(_write_wait_s()):
+        return await call_next(request)
+
+
 @app.middleware("http")
 async def _deferred_mints(request: Request, call_next):
     """A collection made by this request gets its own key once the request is done
@@ -1195,6 +1292,23 @@ async def _rate_limit(request: Request, call_next):
             headers={"Retry-After": str(int(_RL_WINDOW_S)), **_cors_for(request)},
         )
     return await call_next(request)
+
+
+@app.middleware("http")
+async def _route_latency(request: Request, call_next):
+    """Each answer's time, by route template, method and status class
+    (`services.route_metrics`, served at `GET /system/metrics`). Added after the middlewares above,
+    so it times them too, a rate-limited request included."""
+    from mantle.services import route_metrics
+    started = time.perf_counter()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        route_metrics.observe(request.method, route_metrics.route_template(request.scope),
+                              status, time.perf_counter() - started)
 
 
 class _WebSocketRateLimit:
@@ -1233,6 +1347,8 @@ app.add_middleware(
     allow_origins=_CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
+    # The web app reads an artifact's ETag to send it back as If-Match on a save.
+    expose_headers=["ETag"],
 )
 
 # SessionMiddleware lives in Origin alongside the OAuth flows. Mantle carries no OAuth
@@ -1361,7 +1477,9 @@ def _anchorset_status() -> dict:
         from mantle.search.anchors import get_live_anchorset, indexed_geometry, live_fingerprint
         aset = get_live_anchorset()
         if aset is None or len(aset) == 0:
-            return {"anchorset": {"provisioned": False}}
+            # Semantic search is off until a set is seeded; this names the command that seeds it.
+            return {"anchorset": {"provisioned": False,
+                                  "load_with": "mantle-anchors load anchors.json"}}
         fp = live_fingerprint()
         rec = indexed_geometry() or {}
         return {"anchorset": {
@@ -1372,11 +1490,27 @@ def _anchorset_status() -> dict:
             "fingerprint": fp,
             "indexed_fingerprint": rec.get("fingerprint"),
             "matches_cells": None if not rec else (rec.get("fingerprint") == fp),
+            # Every embedding space this node serves, the default (described above) first.
+            "spaces": _spaces_status(),
         }}
     except Exception as e:
         # An AnchorSet that cannot be read is itself the answer, and `/status` is where an
         # operator looks for it — so it is reported rather than swallowed into absence.
         return {"anchorset": {"provisioned": None, "error": str(e)}}
+
+
+def _spaces_status() -> list:
+    from mantle.search.anchors import get_live_anchorset, indexed_geometry, live_fingerprint
+    from mantle.search.anchors import store as anchor_store
+    out = []
+    for space in anchor_store.live_spaces():
+        aset = get_live_anchorset(space)
+        fp = live_fingerprint(space)
+        rec = (indexed_geometry() if space == anchor_store._first_space
+               else indexed_geometry(space)) or {}
+        out.append({"space_id": space, "anchors": len(aset), "dim": aset.dim, "fingerprint": fp,
+                    "matches_cells": None if not rec else (rec.get("fingerprint") == fp)})
+    return out
 
 
 def _work_pool_status() -> dict:
@@ -1468,6 +1602,29 @@ async def check_backend_status():
                 "status_threads_busy": lane.borrowed_tokens}
     return result
 
+@app.get("/health", include_in_schema=False)
+async def health():
+    """Readiness, with no token: 200 `{"status": "ok"}` when the type definitions are loaded, the store
+    answers and the start-up warm-up of recent principals is done or past its bound
+    (services.warmup), else 503 with why (types, warming, busy, or unreadable). `/status` gives the
+    detail."""
+    from mantle.services import type_offers, warmup
+    unloaded = type_offers.load_error()
+    if unloaded:
+        return JSONResponse(status_code=503, headers={"Retry-After": "5"},
+                            content={"status": "types",
+                                     "detail": "type definitions not loaded: " + unloaded})
+    if not warmup.ready():
+        return JSONResponse(status_code=503, headers={"Retry-After": "5"},
+                            content={"status": "warming", "detail": warmup.status()})
+    s = await check_backend_status()
+    if s.get("store_status"):
+        return {"status": "ok"}
+    return JSONResponse(status_code=503, headers={"Retry-After": "5"},
+                        content={"status": s.get("status") or "unavailable",
+                                 "detail": s.get("error") or "the store did not answer"})
+
+
 @app.get("/version", include_in_schema=False)
 async def version():
     return {
@@ -1524,7 +1681,7 @@ def agience_source(request: Request):
     does not carry is listed with no URL rather than omitted — an omission would read as "there is
     nothing else in this image", which is the one thing this document must not imply.
     """
-    from mantle.routers.git_router import SERVED, served_name_for_repo, _root
+    from mantle.routers.git_router import served_name_for_repo, _root
 
     base = str(request.base_url).rstrip("/")
     git_on = _root() is not None
@@ -1576,7 +1733,7 @@ if __name__ == "__main__":
     import uvicorn
     uvicorn.run(
         "main:app",
-        host="0.0.0.0",
+        host="127.0.0.1",
         port=8081,
         reload=True,
         reload_dirs=["mantle", "platform"],

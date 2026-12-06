@@ -86,7 +86,7 @@ def _wire(origin, grant_id, key):
 
 
 def _reach(store, who="alice"):
-    return LightConeResolver(store).resolve_uncached(who, "read")
+    return LightConeResolver(store).walk(who, "read")
 
 
 def test_a_grant_written_on_the_origin_is_applied_on_the_peer(origin, peer, key) -> None:

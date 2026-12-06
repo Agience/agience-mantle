@@ -44,7 +44,7 @@ def test_both_shapes_are_declared(spec):
 def test_the_outcome_vocabulary_reaches_the_client(spec):
     """Q7. `ordering` is the whole point of the response model for a caller who sent `sort`."""
     props = spec["components"]["schemas"]["ArtifactRecallResponse"]["properties"]
-    assert props["ordering"].get("enum") == ["semantic", "reach", "coverage", "recency"], (
+    assert props["ordering"].get("enum") == ["semantic", "reach", "coverage", "recency", "fused"], (
         props["ordering"])
 
 
@@ -54,7 +54,7 @@ def test_the_request_vocabulary_points_at_the_outcome_one(spec):
     ref = (spec["paths"]["/artifacts/recall"]["post"]["requestBody"]["content"]
            ["application/json"]["schema"]["$ref"].split("/")[-1])
     sort = spec["components"]["schemas"][ref]["properties"]["sort"]
-    assert sort["anyOf"][0]["enum"] == ["relevance", "recency"], sort
+    assert sort["anyOf"][0]["enum"] == ["relevance", "recency", "fused"], sort
     assert "ordering" in (sort.get("description") or ""), (
         "`sort` does not tell the caller where to read what actually happened")
 

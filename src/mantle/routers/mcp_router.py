@@ -12,6 +12,12 @@ collection is an artifact like any other (`content_type` `application/vnd.agienc
 so these five tools are also the whole CRUD+recall surface for collections — there is no
 second set of collection-shaped tools to keep in step with these.
 
+Grants are managed here too: `issue_grant`, `revoke_grant` and `list_grants` dispatch into the
+`/grants` handlers, so the admin check, the clamp to what the issuer holds, the group grantee and
+the cache drop are the API's own. A grant written here updates the resolver's `grant_reach` rows in
+the same store write, so the next check, in this request or any other, sees it. While Origin's
+authority ledger is installed, issue and revoke answer as `POST`/`DELETE /grants` do there.
+
 TRANSPORT. Streamable HTTP (the transport that replaced HTTP+SSE): a single endpoint where the client
 POSTs JSON-RPC 2.0 and MAY open a GET stream for server-initiated messages. This server is
 request/response only — it originates nothing — so `GET /mcp` answers 405 with an `Allow` header,
@@ -21,6 +27,7 @@ worse than refusing: the client waits on a channel that will never carry anythin
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -30,6 +37,7 @@ from pydantic import BaseModel, Field, ValidationError
 from mantle.db.store import Database
 from mantle.services.dependencies import AuthContext, get_auth, get_store_db, job_reach_of, offload_sync
 from mantle.routers import artifacts_router as artifacts
+from mantle.routers import grants_router as grants
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +105,7 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "list_artifacts",
         "title": "List artifacts",
         "description": (
-            "List artifacts the caller may act on, in id order — NOT newest first, and not by "
+            "List artifacts the caller may act on, in id order unless `sort` names a field — NOT newest first, and not by "
             "relevance to anything. This tool matches on nothing; use `recall` to find something. "
             "Returns only what the caller's grants reach, so an artifact absent from this list "
             "may exist and simply not be visible."
@@ -109,6 +117,10 @@ TOOLS: List[Dict[str, Any]] = [
                                  "description": "Exact MIME content_type filter. Omit for all."},
                 "action": {"type": "string", "default": "read",
                            "description": "CRUDEASIO action to filter by (read, create, update, …)."},
+                "sort": {"type": "string",
+                         "description": "A field to page by, lowest first, then oldest first: the "
+                                        "artifact's own field, else its context's; `-field` for "
+                                        "highest first. Needs content_type."},
                 "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000,
                           "description": "Page size."},
                 "offset": {"type": "integer", "default": 0, "minimum": 0,
@@ -134,7 +146,8 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "get_children",
         "title": "List collection members",
-        "description": "List the artifacts contained by a collection artifact.",
+        "description": ("List the artifacts contained by a collection artifact. A page with more "
+                        "after it carries `next_cursor`: send it as `cursor` for the next page."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -144,6 +157,12 @@ TOOLS: List[Dict[str, Any]] = [
                           "description": "Page size."},
                 "offset": {"type": "integer", "default": 0, "minimum": 0,
                            "description": "How many children to skip."},
+                "cursor": {"type": "string",
+                           "description": (
+                               "The `next_cursor` of the page before: the next page starts "
+                               "right after the last member it showed, and costs what the first "
+                               "page does however deep it is. Not with `offset`."
+                           )},
                 "state": {"type": "string", "enum": ["live", "archived"], "default": "live",
                           "description": (
                               "`live` lists the members a reader works with; `archived` lists only "
@@ -189,6 +208,15 @@ TOOLS: List[Dict[str, Any]] = [
                     ),
                 },
                 "name": {"type": "string", "description": "Short human-readable label."},
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Ids of group artifacts to file it in as well, one membership each: a tag "
+                        "is a membership, and `recall` finds it with `tag:<group id>`. Every group "
+                        "must take the caller's add, or nothing is created."
+                    ),
+                },
                 "description": {
                     "type": "string",
                     "description": "One-line summary. Recallable through the `description:` filter.",
@@ -232,6 +260,16 @@ TOOLS: List[Dict[str, Any]] = [
                         "encrypted index is keyed on — so recall reads one owner instead of one "
                         "per artifact. Top-level artifacts are each their own root, which is "
                         "correct for a collection itself and expensive for a hundred notes."
+                    ),
+                },
+                "create_key": {
+                    "type": "string",
+                    "pattern": "^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}$",
+                    "description": (
+                        "A UUID you pick for this one create, so a retry after a timeout is safe: "
+                        "a create whose key already made an artifact returns that artifact, "
+                        "unchanged, and makes no second one. Scoped to you. Not with `identity` "
+                        "or `source_artifact_id`."
                     ),
                 },
                 "container_id": {
@@ -348,10 +386,82 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "claim_next",
+        "title": "Claim the next item of a collection's queue",
+        "description": (
+            "Take the top pending item of a collection that you may work (highest `priority`, "
+            "then oldest) and hold it under a lease. Needs update on the collection; an item "
+            "whose `operator` names a Role artifact needs a grant on the collection named for "
+            "that Role. Returns `{artifact, lease}`, or `{\"claimed\": null}` when there is no "
+            "item for you. Of concurrent claimers exactly one takes each item. Renew with "
+            "`renew_lease` every `lease.renew_every_s` seconds; a lease that ends puts the item "
+            "back on the queue."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"collection_id": {"type": "string"}, "runtime": {"type": "string", "description": "Your runtime's name for itself (letters, digits, ._:-); a claim taken under it is renewed, released and settled only under it."}},
+            "required": ["collection_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "renew_lease",
+        "title": "Renew your lease on a claimed item",
+        "description": (
+            "Move your lease on an item you claimed forward. Fails 409 when you no longer hold "
+            "it: the lease lapsed, and the item may now be someone else's."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"artifact_id": {"type": "string"}, "runtime": {"type": "string", "description": "Your runtime's name for itself (letters, digits, ._:-); a claim taken under it is renewed, released and settled only under it."}},
+            "required": ["artifact_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "release_claim",
+        "title": "Give a claimed item back to its queue",
+        "description": (
+            "Return an item you hold to `pending`, so the next claim may take it. Fails 409 when "
+            "you do not hold it."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"artifact_id": {"type": "string"}, "runtime": {"type": "string", "description": "Your runtime's name for itself (letters, digits, ._:-); a claim taken under it is renewed, released and settled only under it."}},
+            "required": ["artifact_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "settle_claim",
+        "title": "Finish a claimed item: done, or failed back to its queue",
+        "description": (
+            "Finish an item you hold, inside its lease. `done` marks it done and keeps `result` on "
+            "it; `failed` returns it to `pending`, claimable again after `retry_after_s` seconds, "
+            "and keeps `result` as its `last_error`. Fails 409 when you do not hold it or its "
+            "lease ran out. A handler may run again for the same item (delivery is at least "
+            "once), so make its effects idempotent per item id."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "artifact_id": {"type": "string"},
+                "outcome": {"type": "string", "enum": ["done", "failed"]},
+                "result": {},
+                "retry_after_s": {"type": "number", "minimum": 0},
+                "runtime": {"type": "string", "description": "Your runtime's name for itself (letters, digits, ._:-); a claim taken under it is renewed, released and settled only under it."},
+            },
+            "required": ["artifact_id", "outcome"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "delete_artifact",
         "title": "Delete an artifact",
         "description": (
-            "Delete an artifact or collection by id. There is no undo.\n"
+            "Delete an artifact or collection by id. There is no undo: its content, every "
+            "earlier version, its links and its search entries are erased (content another "
+            "artifact shares is kept). The answer counts what was destroyed and kept.\n"
             "If this is a collection with members, they are DETACHED by default — evicted from "
             "it, not destroyed — so nothing under it is lost unless you say so. Set `cascade: "
             "true` to actually delete them too: a member reachable only through this collection "
@@ -464,8 +574,17 @@ TOOLS: List[Dict[str, Any]] = [
                         "`updated_at` only. Filters conjoin. A known field carrying an operator "
                         "it cannot take is refused by name, as is `state:` (send the `state` "
                         "argument) and `content:` (encrypted at rest — search for the words "
-                        "instead). A query of nothing but filters is refused too: a filter "
-                        "narrows a search, it does not constitute one."
+                        "instead). A query of nothing but filters lists what they name, newest "
+                        "first, with no score. `owner_id:me` keeps what the caller made, leaving "
+                        "out what the platform seeded and others shared."
+                    ),
+                },
+                "with_links": {
+                    "type": "boolean", "default": False,
+                    "description": (
+                        "Give each hit `links`: the typed links its artifact holds, each "
+                        "`{relationship, id}` (such as `attended_by`, `from`, `tracks`). An end "
+                        "you may not read is left out."
                     ),
                 },
                 "candidates": {
@@ -497,9 +616,13 @@ TOOLS: List[Dict[str, Any]] = [
                     ),
                 },
                 "sort": {
-                    "type": "string", "enum": ["relevance", "recency"], "default": "relevance",
+                    "type": "string", "enum": ["relevance", "recency", "fused"],
+                    "default": "relevance",
                     "description": (
                         "What order to ask for. `recency` is most-recently-updated first. "
+                        "`fused` ranks by both the query's terms and its `vector` (reciprocal "
+                        "rank fusion) and needs both; a hit near the vector can come back without "
+                        "the terms, and each hit says its `rank_lexical` and `rank_vector`. "
                         "`relevance` asks for the best this recall can produce and cannot "
                         "promise one — `ordering` on the response reports what happened."
                     ),
@@ -536,10 +659,83 @@ TOOLS: List[Dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "list_grants",
+        "title": "List the grants on a resource",
+        "description": (
+            "Every grant on an artifact or collection: user, group, invite and key grants, active "
+            "or revoked, each with its grantee and its actions. Needs admin on the resource (its "
+            "creator holds it)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"resource_id": {"type": "string"}},
+            "required": ["resource_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "issue_grant",
+        "title": "Grant access to a resource",
+        "description": (
+            "Grant a person, a provider group or an invite access to an artifact or collection. "
+            "A user or group grant needs admin on the resource and is narrowed to what you hold; "
+            "an invite needs share or admin and answers with its claim link. Name the actions "
+            "with `role` (see GET /grants/roles) or the `can_*` flags. The grantee reaches the "
+            "resource from the next check on."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "resource_id": {"type": "string"},
+                "grantee_type": {"type": "string", "enum": ["user", "group", "invite"],
+                                 "default": "user"},
+                "grantee_id": {"type": "string",
+                               "description": "The user id, or the provider group's name. "
+                                              "Omitted for an invite."},
+                "group_authority": {"type": "string",
+                                    "description": "A group's issuer tenant; yours when omitted."},
+                "role": {"type": "string"},
+                "can_create": {"type": "boolean"}, "can_read": {"type": "boolean"},
+                "can_update": {"type": "boolean"}, "can_delete": {"type": "boolean"},
+                "can_invoke": {"type": "boolean"}, "can_add": {"type": "boolean"},
+                "can_share": {"type": "boolean"}, "can_admin": {"type": "boolean"},
+                "target_entity": {"type": "string",
+                                  "description": "An invite's target, such as an email address."},
+                "target_entity_type": {"type": "string"},
+                "max_claims": {"type": "integer", "minimum": 1},
+                "expires_at": {"type": "string", "description": "ISO 8601; never when omitted."},
+                "name": {"type": "string"},
+                "notes": {"type": "string"},
+                "message": {"type": "string", "description": "An invite mail's note, at most "
+                                                            "500 characters."},
+            },
+            "required": ["resource_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "revoke_grant",
+        "title": "Revoke a grant",
+        "description": (
+            "Revoke a grant, grant key or bundle member by id. Needs admin on its resource, or "
+            "only that you made it for a pending invite. The grantee loses the access from the "
+            "next check on."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"grant_id": {"type": "string"}},
+            "required": ["grant_id"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 _TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
 
+
+#: The tools that answer with grants, not artifacts: their calls are observed with no hits.
+_GRANT_TOOLS = frozenset({"list_grants", "issue_grant", "revoke_grant"})
 
 #: The tools that answer from the person's whole reach rather than by id.
 _WHOLE_REACH_TOOLS = frozenset({"list_artifacts", "recall"})
@@ -567,6 +763,7 @@ async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
         return await artifacts.list_visible(
             content_type=args.get("content_type"),
             action=args.get("action", "read"),
+            sort=args.get("sort"),
             limit=int(args.get("limit", 100)),
             offset=int(args.get("offset", 0)),
             auth=auth,
@@ -585,7 +782,8 @@ async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
             content_type=args.get("content_type"), workspace_id=None,
             state="archived" if args.get("state") == "archived" else "live",
             limit=int(args.get("limit", 100)), offset=int(args.get("offset", 0)),
-            with_links=args.get("with_links") is True, auth=auth, store_db=store_db,
+            cursor=args.get("cursor") if isinstance(args.get("cursor"), str) else None,
+            links=None, with_links=args.get("with_links") is True, auth=auth, store_db=store_db,
         )
     if name == "list_links":
         return await artifacts.list_links(
@@ -635,11 +833,50 @@ async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
             response=response, auth=auth, store_db=store_db, if_match=if_match,
         )
         return _with_version(body, response)
+    if name == "claim_next":
+        # MCP carries no status, so "nothing to take" (204 over HTTP) is said in the result.
+        response = Response()
+        body = await artifacts.claim_next(
+            artifact_id=args["collection_id"], response=response, auth=auth, store_db=store_db,
+            runtime=args.get("runtime"),
+        )
+        if isinstance(body, Response):
+            return {"claimed": None}
+        return _with_version(body, response)
+    if name == "renew_lease":
+        return await artifacts.renew_lease(
+            artifact_id=args["artifact_id"], auth=auth, store_db=store_db,
+            runtime=args.get("runtime"),
+        )
+    if name == "release_claim":
+        response = Response()
+        body = await artifacts.release_claim(
+            artifact_id=args["artifact_id"], response=response, auth=auth, store_db=store_db,
+            runtime=args.get("runtime"),
+        )
+        return _with_version(body, response)
+    if name == "settle_claim":
+        response = Response()
+        body = await artifacts.settle_claim(
+            artifact_id=args["artifact_id"],
+            body=artifacts.QueueSettle(outcome=args["outcome"], result=args.get("result"),
+                                       retry_after_s=args.get("retry_after_s")),
+            response=response, auth=auth, store_db=store_db, runtime=args.get("runtime"),
+        )
+        return _with_version(body, response)
     if name == "delete_artifact":
         return await artifacts.delete_artifact(
             artifact_id=args["artifact_id"], cascade=bool(args.get("cascade", False)),
             auth=auth, store_db=store_db,
         )
+    if name == "list_grants":
+        return await grants.list_grants_endpoint(
+            resource_id=args["resource_id"], auth=auth, store_db=store_db)
+    if name == "issue_grant":
+        return await grants.create_grant_endpoint(
+            body=grants.CreateGrantRequest(**args), auth=auth, store_db=store_db)
+    if name == "revoke_grant":
+        return await grants.revoke_grant(grant_id=args["grant_id"], auth=auth, store_db=store_db)
     if name == "recall":
         # Same request model FastAPI builds from the POST body, so `query_text` vs `query`,
         # the `from` alias and the unknown-fields-are-ignored rule all resolve identically —
@@ -742,12 +979,21 @@ async def _dispatch(msg: Dict[str, Any], *, auth: AuthContext, store_db: Databas
             # ("fix the request") and 503 ("this node is not configured for that") ask the caller
             # for different things.
             logger.info("mcp tool %s refused: %s %s", name, e.status_code, e.detail)
-            text = f"{e.status_code}: {e.detail}"
+            detail = e.detail
+            extra: Dict[str, Any] = {}
+            if isinstance(detail, dict):
+                # A 412 carries the artifact as it now is; the model gets it as structured
+                # content beside the message, not flattened into the text.
+                if "current" in detail:
+                    extra["structuredContent"] = {"current": detail["current"]}
+                detail = detail.get("message", "")
+            text = f"{e.status_code}: {detail}"
             current = (e.headers or {}).get("ETag")
             if e.status_code == 412 and current:
                 text += f" Current version: {current}"
             return _result(req_id, {
                 "content": [{"type": "text", "text": text}],
+                **extra,
                 "isError": True,
             })
         except Exception as e:                      # noqa: BLE001 - surfaced as a TOOL error, below
@@ -768,7 +1014,7 @@ def _answer(name: str, args: Dict[str, Any], data: Any, *, auth: AuthContext,
 
     It runs in a worker thread (`offload_sync`), on the bulk lane: encoding a page of up to 1000
     rows twice and writing the observation held the event loop, and every other request on the
-    process, for the whole of it (B-987). Items are encoded one at a time so the thread gives way
+    process, for the whole of it. Items are encoded one at a time so the thread gives way
     to interactive calls between them."""
     data = _jsonable(data)
     # The observation is recorded here, the one place every tool meets.
@@ -807,11 +1053,14 @@ def _schema_violation(name: str, args: Dict[str, Any]) -> Optional[str]:
     the key it got wrong, beside the keys that exist, is the difference between one corrected
     call and a retry loop.
 
-    Deliberately NOT a JSON Schema implementation. It reads the two assertions the schemas
-    actually make — `required` and `additionalProperties: false` — because those are the two an
-    agent gets wrong. Types are left to the request models one frame down, which already refuse
-    them with a message written for a human and reused verbatim; duplicating that here would be
-    a second validator to drift from the first.
+    Deliberately NOT a JSON Schema implementation. It reads the assertions the schemas actually
+    make: `required`, `additionalProperties: false`, and the bounds a property declares
+    (`minimum`, `maximum`, `enum`, `pattern`, `minLength`, `maxLength`, `minItems`, `maxItems`,
+    see `_bound_violation`). The bounds are read here, once for every tool, because a list tool
+    passes its page straight to the handler with no request model to refuse it, and a schema that
+    declares a bound no one reads tells the agent a limit the node does not keep. Types are
+    otherwise left to the request models one frame down, which already refuse them with a
+    message written for a human and reused verbatim.
     """
     schema = (_TOOLS_BY_NAME.get(name) or {}).get("inputSchema") or {}
     declared = schema.get("properties") or {}
@@ -825,6 +1074,58 @@ def _schema_violation(name: str, args: Dict[str, Any]) -> Optional[str]:
                 "unknown argument(s) %s for %s; it accepts %s"
                 % (", ".join(unknown), name, ", ".join(sorted(declared)) or "no arguments")
             )
+    for key in sorted(args):
+        prop = declared.get(key)
+        if isinstance(prop, dict):
+            why = _bound_violation(prop, args[key])
+            if why is not None:
+                return "argument %s for %s %s" % (key, name, why)
+    return None
+
+
+_BOUNDS = ("minimum", "maximum", "enum", "pattern", "minLength", "maxLength", "minItems",
+           "maxItems")
+
+
+def _bound_violation(prop: Dict[str, Any], value: Any) -> Optional[str]:
+    """Why *value* breaks a bound *prop* declares, or ``None``.
+
+    Only a property that declares a bound is read. A number is taken as the handler takes it
+    (`int("5")` is 5), so a value the handler would accept is judged by the value it would use.
+    A `null` is the argument left out, which the handler reads as its default.
+    """
+    if value is None or not any(b in prop for b in _BOUNDS):
+        return None
+    kind = prop.get("type")
+    if kind in ("integer", "number"):
+        if isinstance(value, bool):
+            return "must be a number"
+        try:
+            number = float(value) if kind == "number" else int(value)
+        except (TypeError, ValueError):
+            return "must be %s" % ("a number" if kind == "number" else "an integer")
+        if kind == "integer" and isinstance(value, float) and not value.is_integer():
+            return "must be an integer"
+        if "minimum" in prop and number < prop["minimum"]:
+            return "must be at least %s; got %s" % (prop["minimum"], value)
+        if "maximum" in prop and number > prop["maximum"]:
+            return "must be at most %s; got %s" % (prop["maximum"], value)
+    if "enum" in prop and value not in prop["enum"]:
+        return "must be one of %s; got %r" % (", ".join(map(str, prop["enum"])), value)
+    if isinstance(value, str):
+        if "pattern" in prop and re.search(prop["pattern"], value) is None:
+            return "must match %s; got %r" % (prop["pattern"], value)
+        if "minLength" in prop and len(value) < prop["minLength"]:
+            return "must be at least %s characters" % prop["minLength"]
+        if "maxLength" in prop and len(value) > prop["maxLength"]:
+            return "must be at most %s characters" % prop["maxLength"]
+    elif "pattern" in prop and kind == "string":
+        return "must be a string"
+    if isinstance(value, list):
+        if "minItems" in prop and len(value) < prop["minItems"]:
+            return "must hold at least %s items" % prop["minItems"]
+        if "maxItems" in prop and len(value) > prop["maxItems"]:
+            return "must hold at most %s items" % prop["maxItems"]
     return None
 
 
@@ -865,7 +1166,7 @@ def _observe(name: str, args: Dict[str, Any], data: Any, *, auth: AuthContext,
         principal_id=getattr(auth, "user_id", None) or getattr(auth, "principal_id", None),
         tool=name,
         query_text=args.get(query_arg) if query_arg else None,
-        hits=_results_of(data),
+        hits=() if name in _GRANT_TOOLS else _results_of(data),
         # Which machine looked. `principal_id` above is whose authority it looked with; for an
         # `mcp_client` those are different, and this column is the whole of what makes "which
         # agent" answerable.
@@ -908,7 +1209,7 @@ def _as_text(data: Any) -> str:
 
 async def _respond(body: Any, headers: Dict[str, str]) -> Response:
     """The JSON-RPC answer as a response, rendered in a worker thread: a page of up to 1000 rows
-    is a large body, and rendering it on the event loop holds every other request (B-987)."""
+    is a large body, and rendering it on the event loop holds every other request."""
     return await offload_sync(JSONResponse, body, headers=headers)
 
 

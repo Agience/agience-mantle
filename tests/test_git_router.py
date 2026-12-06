@@ -22,6 +22,8 @@ from fastapi.testclient import TestClient
 from mantle.main import app
 from mantle.routers import git_router as mod
 
+from ._routes import paths
+
 client = TestClient(app)
 
 GIT = shutil.which("git")
@@ -134,9 +136,8 @@ def test_push_is_refused_by_name_not_by_absence(served):
 
 def test_the_router_offers_no_write_surface():
     """Asserted against the app's own route table, so adding one is a deliberate, visible change."""
-    writes = {(m, r.path) for r in app.routes
-              for m in (getattr(r, "methods", None) or ())
-              if str(getattr(r, "path", "")).startswith("/git")
+    writes = {(m, p) for m, p in paths(app)
+              if p.startswith("/git")
               and m in {"PUT", "PATCH", "DELETE"}}
     assert not writes, "the /git surface has acquired write routes: %s" % sorted(writes)
 

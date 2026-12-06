@@ -190,3 +190,23 @@ def test_sealing_a_row_names_it_so_a_writer_with_no_key_seals_to_its_drop(monkey
     B.seal_content_fields(doc)
     assert named == ["t-1"]
 
+
+
+async def test_a_reach_runs_through_a_link_only_for_the_actions_the_link_carries(db):
+    """A link conducts a timer's reach as it conducts a grant: an item held in the reach only by a
+    link is reached for what the link carries, and nothing else."""
+    from mantle.db import lattice_api as la
+    _, runs, _, other, _ = await _space(db)
+    auth = _timer_auth(USER, (runs,))
+    assert not _allowed(db, auth, other, "read")                      # not under runs yet
+    la.add_artifact_to_collection(db, runs, other, origin=False, propagate=["read"])
+    assert _allowed(db, auth, other, "read")
+    assert not _allowed(db, auth, other, "update")                    # the link does not carry it
+
+
+async def test_a_link_that_does_not_carry_read_reaches_nothing_for_read(db):
+    from mantle.db import lattice_api as la
+    _, runs, _, other, _ = await _space(db)
+    la.add_artifact_to_collection(db, runs, other, origin=False, propagate=["update"])
+    auth = _timer_auth(USER, (runs,))
+    assert not _allowed(db, auth, other, "read") and _allowed(db, auth, other, "update")

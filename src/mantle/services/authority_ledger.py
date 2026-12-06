@@ -56,7 +56,8 @@ def mode() -> str:
     if setting == "off":
         return "off"
     from mantle import config
-    return "record" if (getattr(config, "ORIGIN_URI", "") or "").strip() else "off"
+    # An authority counts only when one was declared: `ORIGIN_URI`'s default names none.
+    return "record" if config.authority_named() else "off"
 
 
 def _takes_batch(custodian) -> bool:
@@ -128,14 +129,26 @@ class Submitter:
         from mantle.search.mantle.threshold_custody import acting_credential
 
         try:
-            credential = acting_credential(_system_id(), self.custodian)
+            # A grant key's change goes to Origin on the key itself, which Origin checks against
+            # the key entry it holds and co-signs by what the key carries. A key Origin did not
+            # mint it answers 401: Origin cannot be asked about it, as with no credential.
+            key = _key_credential()
+            credential = key or acting_credential(_system_id(), self.custodian)
             extra = {"batch": batch} if batch and _takes_batch(self.custodian) else {}
-            answer = self.custodian.submit_entry(entry, credential=credential, proof=proof,
-                                                 compensates=compensates, **extra)
+            try:
+                answer = self.custodian.submit_entry(entry, credential=credential, proof=proof,
+                                                     compensates=compensates, **extra)
+            except AuthorityRefused as exc:
+                if key and exc.status == 401:
+                    # A key Origin did not mint (one Mantle minted): not a refusal of the change,
+                    # but no credential Origin can verify, as below.
+                    raise _UnverifiedKey(f"Origin does not recognise this grant key: "
+                                         f"{exc.detail}") from exc
+                raise
         except AuthorityRefused as exc:
             # Origin answered, and refused: the change is not written, in any mode. 2026-11-15,
             # production in record mode had written grants, roots and edges Origin refused (403,
-            # 409) since 11-09, with no entry in the ledger (BUG-079).
+            # 409) since 11-09, with no entry in the ledger.
             raise reach_journal.ReachChangeRefused(
                 f"Origin did not co-sign this {entry.get('kind')} change: {exc.detail}"
             ) from exc
@@ -161,6 +174,20 @@ class Submitter:
                 reach_journal.compensate([(entry, receipt)])
             raise
         return receipt
+
+
+class _UnverifiedKey(Exception):
+    """The acting grant key is one Origin did not mint, so it has nothing to verify it by."""
+
+
+def _key_credential() -> Optional[str]:
+    """The acting grant key's own token, when a grant key acts on a request; else None."""
+    from mantle.services.acting_principal import current_acting_principal
+
+    acting = current_acting_principal()
+    if acting is None or acting.principal_type != "grant_key" or acting.key_credential is None:
+        return None
+    return acting.key_credential.token
 
 
 def install_for_cli() -> str:
@@ -246,15 +273,22 @@ def entry_hash(e: dict) -> str:
     return hashlib.sha256(_canonical(env).encode("utf-8")).hexdigest()
 
 
+#: The authority manifest's anchor for a named authority service's ledger key.
+SERVICE_ANCHOR = "authority"
+
+
 def _origin_keys() -> dict:
-    """kid -> public key, from the authority manifest's Origin anchor alone (never from the feed's
-    own key list, which Origin's answer could state for itself)."""
+    """kid -> public key, from the authority manifest's anchor for the ledger's co-signer alone:
+    the named authority service's (`SERVICE_ANCHOR`), else Origin's. Never from the feed's own key
+    list, which the co-signer's answer could state for itself."""
     from jose import jwk as _jwk
 
+    from mantle import config
     from mantle.services.oidc import _read_authority_manifest
     anchors = ((_read_authority_manifest() or {}).get("trust_anchors") or {})
+    party = SERVICE_ANCHOR if config.authority_service_uri() else "origin"
     keys = {}
-    for k in ((anchors.get("origin") or {}).get("jwks") or {}).get("keys") or []:
+    for k in ((anchors.get(party) or {}).get("jwks") or {}).get("keys") or []:
         if isinstance(k, dict) and k.get("kid"):
             try:
                 keys[str(k["kid"])] = _jwk.construct(k, "RS256")
@@ -278,7 +312,7 @@ def verify_entry(e: dict, prev_hash: Optional[str], keys: Optional[dict] = None)
     key = (keys if keys is not None else _origin_keys()).get(str(e.get("kid") or ""))
     if key is None:
         raise FeedEntryRefused(f"entry {e.get('seq')}: signed by a key the authority manifest "
-                               f"does not anchor for Origin")
+                               f"does not anchor for the ledger's co-signer")
     sig = str(e.get("signature") or "")
     try:
         raw = base64.urlsafe_b64decode(sig + "=" * (-len(sig) % 4))
@@ -298,7 +332,7 @@ def _grant_from_body(b: dict, actor: str):
               grantee_id=b["grantee_id"], granted_by=str(actor or ""),
               effect=b.get("effect") or "allow", state=b.get("state") or "active",
               id=b["grant_id"], expires_at=b.get("expires_at"),
-              max_claims=b.get("max_claims"), **flags)
+              max_claims=b.get("max_claims"), name=b.get("name"), **flags)
     if t.get("kind"):
         g.target_entity_type = t["kind"]
         g.target_digest = t.get("digest")
@@ -313,9 +347,12 @@ def _apply_session(db, e: dict) -> int:
     kind = b.get("kind")
     if kind == "grant":
         g = _grant_from_body(b, e.get("actor"))
-        if la.get_grant_by_id(db, g.id) is None:
+        prior = la.get_grant_by_id(db, g.id)
+        if prior is None:
             la.create_grant(db, g)
         else:
+            if g.name is None:           # a member named before the ledger keeps its name
+                g.name = prior.name
             la.update_grant(db, g)
         return 1
     if kind == "key":
@@ -406,7 +443,7 @@ def _apply_one(db, e: dict) -> int:
             return 1
         elif b.get("kind") == "edge.add":
             # The operator conducts an existing link whose adder holds Share on what it links
-            # (John, 2026-11-15): its mask is restated; its place and kind stay.
+            # : its mask is restated; its place and kind stay.
             from mantle.db import lattice_api as la
             return 1 if la.set_edge_propagate(db, b["src"], b["dst"], b.get("propagate")) else 0
     return 0
@@ -764,29 +801,54 @@ def start_feed(db_factory, interval_s: float = FEED_INTERVAL_S,
     Origin (an accepted invite) is applied within one feed interval however long a digest takes."""
     stop = threading.Event()
 
-    def feed():
-        while not stop.wait(interval_s):
+    def loop(work, every, what):
+        outage = _Outage(what)
+        while not stop.wait(every):
             try:
-                apply_remote(db_factory())
-            except Exception:  # noqa: BLE001 — retried on the next tick
-                logger.warning("authority ledger feed not applied", exc_info=True)
+                work(db_factory())
+            except Exception as exc:  # noqa: BLE001 — tried again on the next tick
+                outage.failed(exc)
+            else:
+                outage.answered()
 
-    def verify():
-        while not stop.wait(verify_interval_s):
-            try:
-                verify_with_origin(db_factory())
-            except Exception:  # noqa: BLE001 — asked again on the next interval
-                logger.warning("authority ledger: reach not verified with Origin", exc_info=True)
-
-    for target, name in ((feed, "authority-ledger-feed"), (verify, "authority-ledger-verify")):
-        threading.Thread(target=target, name=name, daemon=True).start()
+    for work, every, what, name in (
+            (apply_remote, interval_s, "authority ledger feed", "authority-ledger-feed"),
+            (verify_with_origin, verify_interval_s, "authority ledger check of reach",
+             "authority-ledger-verify")):
+        threading.Thread(target=loop, args=(work, every, what), name=name, daemon=True).start()
     return stop
+
+
+class _Outage:
+    """How a background loop that calls Origin reports a failure. Origin not answering is one
+    warning line when it starts and one line when Origin answers again, with no traceback, however
+    long it lasts. Any other failure is logged with its traceback each time."""
+
+    def __init__(self, what: str):
+        self.what = what
+        self.down = False
+
+    def failed(self, exc: BaseException) -> None:
+        from mantle.clients.origin_key_share_client import OriginUnreachable
+
+        if not isinstance(exc, OriginUnreachable):
+            logger.warning("%s failed", self.what, exc_info=True)
+            return
+        if not self.down:
+            logger.warning("%s: %s; tried again each interval, and logged again when it answers",
+                           self.what, exc)
+        self.down = True
+
+    def answered(self) -> None:
+        if self.down:
+            logger.info("%s: Origin answers again", self.what)
+        self.down = False
 
 
 # -- Origin's verdict on every action, under threshold custody (M3) --------------------------------
 
 #: An allow from Origin is reused at most this long, per requester, resource and action
-#: (architecture §51's verdict memo, as for a key release). Five minutes (John, 2026-11-24): a
+#: (architecture §51's verdict memo, as for a key release). Five minutes: a
 #: revoked grant may keep working that long, for one Origin call per five minutes, not per 30 s.
 #: A refusal is never remembered.
 VERDICT_TTL_S = 300.0

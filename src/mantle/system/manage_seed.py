@@ -49,7 +49,6 @@ import argparse
 import logging
 
 from mantle.db.store import Database
-from mantle import config
 from mantle.config import AGIENCE_PLATFORM_USER_ID
 import os
 from pathlib import Path

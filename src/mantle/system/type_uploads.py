@@ -104,8 +104,11 @@ def main() -> int:
     peer_signing.init()
     from mantle.services.dependencies import get_store_db
 
+    from mantle.system.pace import Pace
+
     db = next(get_store_db())
-    counts = type_stored_uploads(db, dry_run=args.dry_run)
+    with Pace.from_env("type_uploads").writes(db):
+        counts = type_stored_uploads(db, dry_run=args.dry_run)
     logger.info("%s: %s", "would type" if args.dry_run else "typed", counts)
     return 0
 

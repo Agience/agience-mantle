@@ -22,8 +22,8 @@ class _Artifact:
 class TestMembershipIsTheTagSet:
 
     def test_both_names_for_membership_are_read(self):
-        """`curate._memberships` maintains `collection_id` AND `collections`; reading one loses
-        artifacts written by the path that files the other."""
+        """`collection_id` and `collections` both name membership; reading one loses artifacts
+        written under the other."""
         assert _group_terms(_Artifact(["collection:a/b"], "")) == ["a", "b"]
         assert _group_terms(_Artifact([], "collection:a/b")) == ["a", "b"]
 

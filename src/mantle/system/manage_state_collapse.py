@@ -265,24 +265,34 @@ def apply(db, groups: List[Dict[str, Any]], *, batch: int = DEFAULT_BATCH,
             continue
         if not g["winner"]:
             continue
-        written = None
-        with db.conn.write():
-            members = [v for v in (db.artifacts.versions_of(g["root_id"]) or [])
-                       if str(v.get("collection_id") or "") == g["collection_id"]
-                       and state_of(v) != "archived"]
-            if not members or members[-1].get("id") != g["winner"]:
-                changed += 1
-                continue
-            winner = members[-1]
-            for loser in members[:-1]:
-                if loser.get("id") in g["losers"]:
-                    db.artifacts.put_artifact(
-                        _changed(loser, state="archived"))
-                    archived += 1
-            # A newest row another node authored is not written here; step 2 relabels it in
-            # place.
-            if g["winner_is_local"]:
-                written = db.artifacts.put_artifact(_changed(winner, state=STATE_LIVE))
+        def settle(g=g):
+            """The group's writes, in one transaction: `(settled, rows archived, row written)`."""
+            n, written = 0, None
+            with db.conn.write():
+                members = [v for v in (db.artifacts.versions_of(g["root_id"]) or [])
+                           if str(v.get("collection_id") or "") == g["collection_id"]
+                           and state_of(v) != "archived"]
+                if not members or members[-1].get("id") != g["winner"]:
+                    return False, 0, None
+                winner = members[-1]
+                for loser in members[:-1]:
+                    if loser.get("id") in g["losers"]:
+                        db.artifacts.put_artifact(
+                            _changed(loser, state="archived"))
+                        n += 1
+                # A newest row another node authored is not written here; step 2 relabels it in
+                # place.
+                if g["winner_is_local"]:
+                    written = db.artifacts.put_artifact(_changed(winner, state=STATE_LIVE))
+            return True, n, written
+
+        # Co-signed as one store call (`cosigned_write`): a row it archives can be a grant, whose
+        # state is reach.
+        settled, n, written = lattice_api.cosigned_write(db, settle)
+        if not settled:
+            changed += 1
+            continue
+        archived += n
         # Announced for the version that is now current. The rows archived above are older
         # versions of the same root, which is what a subscriber keys on.
         if written is not None:

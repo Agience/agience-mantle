@@ -60,6 +60,11 @@ class S3CellStore:
         parts.extend([principal_id, collection_id, f"{cluster_id}.cell"])
         return "/".join(parts)
 
+    def _record_key(self, principal_id: str, collection_id: str, record_id: str) -> str:
+        # Beside the cells, never among them: `{prefix}-records/{owner}/{collection}/{id}.rec`.
+        head = f"{self._prefix}-records" if self._prefix else "records"
+        return "/".join([head, principal_id, collection_id, f"{record_id}.rec"])
+
     def _owner_prefix(self, principal_id: str) -> str:
         parts = [self._prefix] if self._prefix else []
         parts.append(principal_id)
@@ -117,6 +122,41 @@ class S3CellStore:
                 return
             logger.warning("S3CellStore delete failed for %s: %s", key, exc)
             raise
+
+    def get_record(self, principal_id: str, collection_id: str, record_id: str) -> Optional[bytes]:
+        key = self._record_key(principal_id, collection_id, record_id)
+        try:
+            resp = self._s3.get_object(Bucket=self._bucket, Key=key)
+        except Exception as exc:
+            if _is_not_found(exc):
+                return None
+            raise
+        body = resp.get("Body")
+        if body is None:
+            return None
+        try:
+            return body.read()
+        finally:
+            try:
+                body.close()
+            except Exception:
+                pass
+
+    def put_record(self, principal_id: str, collection_id: str, record_id: str,
+                   blob: bytes) -> None:
+        if not isinstance(blob, (bytes, bytearray)):
+            raise TypeError("S3CellStore.put_record expects bytes")
+        self._s3.put_object(Bucket=self._bucket,
+                            Key=self._record_key(principal_id, collection_id, record_id),
+                            Body=bytes(blob), ContentType="application/octet-stream")
+
+    def delete_record(self, principal_id: str, collection_id: str, record_id: str) -> None:
+        try:
+            self._s3.delete_object(Bucket=self._bucket,
+                                   Key=self._record_key(principal_id, collection_id, record_id))
+        except Exception as exc:
+            if not _is_not_found(exc):
+                raise
 
     def _pages(self, prefix: str) -> list:
         paginator = getattr(self._s3, "get_paginator", None)

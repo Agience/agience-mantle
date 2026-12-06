@@ -45,13 +45,22 @@ caller is authorized to see):
 {
   "container_id": "workspace-or-collection-id",
   "artifact_id":  "artifact-id",
+  "artifact_ids": ["artifact-id", "another-id"],
   "content_type": "application/vnd.agience.operator+json",
-  "event_names":  ["artifact.invoke.*", "artifact.created"]
+  "event_names":  ["artifact.invoke.*", "artifact.created"],
+  "where":        "context.role:dev context.state:open"
 }
 ```
 
 A `container_id` filter also matches events on artifacts *inside* that container — see
 `event_bus.containers_of`. Watching a container is watching its contents.
+
+A `where` makes the subscription a set (`events.sets`): the artifacts that filter selects, in the
+recall filter syntax (`context.<key>:value` reads any context key). Its change events arrive as
+`set.entered`, `set.changed` and `set.left`, judged on the artifact as the store holds it, and no
+other event is sent. The set starts as what the filter selects among what the caller may read; a
+durable subscription keeps it with its cursor, so a resume hears what it missed. A `where` that
+names no filter is refused with an `error`.
 
 ### Default subscription
 
@@ -139,13 +148,12 @@ import os
 import time
 from functools import partial
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 
-from mantle.events import event_bus
+from mantle.events import event_bus, sets
 from mantle.db.doc_boundary import CREATED as _CREATED
 from mantle.entities.grant import grant_is_deny
 from mantle.services.acting_principal import acting_from_auth, set_acting_principal
@@ -157,7 +165,6 @@ from mantle.services.dependencies import (
     _check_grant_permission,
     check_access,
     enforce_token_bounds,
-    get_auth,
     resolve_auth,
 )
 
@@ -243,7 +250,7 @@ _REPLAY_MAX_EVENTS = int(os.getenv("MANTLE_EVENTS_REPLAY_MAX") or 5000)
 
 class _Subscription:
     __slots__ = ("client_id", "filter", "queue", "task", "live", "durable_id", "cursor",
-                 "reported_drops")
+                 "reported_drops", "in_step", "synced_drops", "view")
 
     def __init__(
         self,
@@ -253,6 +260,7 @@ class _Subscription:
         *,
         durable_id: Optional[str] = None,
         cursor: Optional[event_bus.Cursor] = None,
+        view: Optional[sets.SetView] = None,
     ):
         self.client_id = client_id
         self.filter = event_filter
@@ -266,6 +274,30 @@ class _Subscription:
         #: what replay already delivered; the acked position lives on the artifact, not here.
         self.cursor = cursor or event_bus.Cursor()
         self.reported_drops = 0
+        #: Whether the live queue is known to hold every event after `cursor`: true once replay
+        #: has read the log to its end, false after a truncated replay or a drop from the queue.
+        #: Only while it is true does a live delivery move `cursor`, so the cursor (and an ack) is
+        #: never past an event this socket has not delivered.
+        self.in_step = not (durable_id or self.cursor.marks)
+        #: `live.dropped` when the subscription was last in step.
+        self.synced_drops = 0
+        #: The set a `where` filter selects (`events.sets`), or None: an event is then sent as
+        #: what it means for the set (entered, changed, left), or not at all.
+        self.view = view
+
+    async def shaped(self, event: event_bus.Event, store_db: Any) -> Optional[event_bus.Event]:
+        """The event to send for `event`, which the subscriber may read: itself, or for a set
+        subscription the set event it makes (None when it makes none), judged on a thread of the
+        loop's own, in this socket's context, since it reads the artifact and opens it."""
+        if self.view is None:
+            return event
+        from mantle.db.backend import get_raw_artifact
+        try:
+            return await asyncio.to_thread(self.view.judge, event,
+                                           partial(get_raw_artifact, store_db))
+        except Exception:
+            logger.debug("events WS: a set could not judge %s", event.name, exc_info=True)
+            return None
 
     @property
     def delivery(self) -> str:
@@ -274,20 +306,7 @@ class _Subscription:
 
 
 def _parse_filter(raw: Any) -> event_bus.EventFilter:
-    if not isinstance(raw, dict):
-        return event_bus.EventFilter()
-
-    event_names_raw = raw.get("event_names")
-    event_names: Optional[List[str]] = None
-    if isinstance(event_names_raw, list):
-        event_names = [str(n) for n in event_names_raw if isinstance(n, str)]
-
-    return event_bus.EventFilter(
-        container_id=raw.get("container_id") or None,
-        artifact_id=raw.get("artifact_id") or None,
-        content_type=raw.get("content_type") or None,
-        event_names=event_names,
-    )
+    return event_bus.EventFilter.from_dict(raw)
 
 
 def _artifact_known(store_db: Any, resource_id: str) -> bool:
@@ -368,10 +387,14 @@ def _read_denied(auth: AuthContext, resource_id: str, store_db: Any) -> bool:
     if not store_db or not getattr(auth, "user_id", None):
         return False
     try:
-        from mantle.db.backend import get_active_grants_for_principal_resource
-        return any(grant_is_deny(g) and getattr(g, "can_read", False)
-                   for g in get_active_grants_for_principal_resource(
-                       store_db, grantee_id=auth.user_id, resource_id=resource_id))
+        # Diamond's deny side decides, from the caller's read-deny seeds: the same rule
+        # `check_access` applies, so a deny seeded on this id or reaching it is the deny (B-5310).
+        from mantle.search.mantle.diamond import Visible
+        from mantle.search.mantle.lightcone import LightConeResolver
+        _allow, deny = LightConeResolver(store_db).seeds(str(auth.user_id), "user", "read")
+        if not deny:
+            return False
+        return bool(Visible(store_db, (), deny, "read").denied({str(resource_id)}))
     except Exception:
         logger.debug("event-path deny probe failed for %s", resource_id, exc_info=True)
         return False
@@ -687,6 +710,13 @@ async def _pump_subscription(
                 return
             if not await _report_drops():
                 return
+            if sub.live.dropped != sub.synced_drops:
+                sub.in_step = False
+            if not sub.in_step and sub.delivery == event_bus.DELIVERY_DURABLE:
+                # The queue lost events, or replay stopped short: read the gap back from the log
+                # rather than skip it. This event is in the log too, so replay may serve it.
+                sub.synced_drops = sub.live.dropped
+                await _replay(sub, ws, session, send_lock)
             if _already_served(sub, event):
                 continue
             if not _event_visible_to(session.auth, event, access):
@@ -700,13 +730,15 @@ async def _pump_subscription(
                     continue
                 if ws.client_state != WebSocketState.CONNECTED:
                     return
-            async with send_lock:
-                try:
-                    await ws.send_json(_event_message(sub, event))
-                except Exception as exc:
-                    logger.debug("events WS send failed (sub=%s): %s", sub.client_id, exc)
-                    return
-            if event.origin and isinstance(event.seq, int):
+            out = await sub.shaped(event, session.store_db)
+            if out is not None:
+                async with send_lock:
+                    try:
+                        await ws.send_json(_event_message(sub, out))
+                    except Exception as exc:
+                        logger.debug("events WS send failed (sub=%s): %s", sub.client_id, exc)
+                        return
+            if sub.in_step and event.origin and isinstance(event.seq, int):
                 sub.cursor = sub.cursor.advanced(event.origin, event.seq)
     except asyncio.CancelledError:
         return
@@ -720,10 +752,16 @@ async def _replay(
 ) -> int:
     """Serve what the durable cursor is owed, oldest first. Returns the count sent.
 
-    Bounded per call: at most `_REPLAY_MAX_EVENTS` events, read `_REPLAY_BATCH` at a time. Past
+    Bounded per call: at most `_REPLAY_MAX_EVENTS` log rows, read `_REPLAY_BATCH` at a time; the
+    cursor moves over every row read, so rows the subscription's filter drops are passed, not
+    stopped at. Past
     the ceiling the client is sent a `replay_truncated` notice carrying the cursor replay reached,
     so it can resume from there — a consumer that has been away a very long time drains across
     several connections rather than pinning this one until the log runs out.
+
+    A pass that reads the log to its end puts the subscription in step (`_Subscription.in_step`):
+    live delivery then moves the cursor. A truncated pass leaves it out of step, so the cursor stays
+    where replay stopped and a later ack cannot store a position past the events it skipped.
 
     **The same ACL runs here as on the live path**, from the same `_container_access`: a replayed
     event is not privileged by having been stored, and the log row is not evidence of anything but
@@ -739,29 +777,37 @@ async def _replay(
         return 0
     _verdicts, access = _container_access(session)
     sent = 0
-    served = 0
-    while served < _REPLAY_MAX_EVENTS:
+    scanned = 0
+    while scanned < _REPLAY_MAX_EVENTS:
         try:
             batch = log.read_since(sub.cursor, event_filter=sub.filter,
-                                   limit=min(_REPLAY_BATCH, _REPLAY_MAX_EVENTS - served))
+                                   limit=min(_REPLAY_BATCH, _REPLAY_MAX_EVENTS - scanned))
         except Exception:
             logger.debug("durable replay read failed (sub=%s)", sub.client_id, exc_info=True)
             return sent
-        if not batch:
+        # Caught up only when the read looked at no rows: a page whose rows the filter all drops
+        # returns no events, and replay goes on past it.
+        rows = getattr(batch, "rows", len(batch))
+        if not rows:
+            sub.in_step = True
             return sent
+        scanned += rows
         for event in batch:
             if ws.client_state != WebSocketState.CONNECTED:
                 return sent
-            served += 1
-            if _event_visible_to(session.auth, event, access):
+            visible = _event_visible_to(session.auth, event, access)
+            out = await sub.shaped(event, session.store_db) if visible else None
+            if out is not None:
                 async with send_lock:
                     try:
-                        await ws.send_json(_event_message(sub, event, replay=True))
+                        await ws.send_json(_event_message(sub, out, replay=True))
                     except Exception:
                         return sent
                 sent += 1
             if event.origin and isinstance(event.seq, int):
                 sub.cursor = sub.cursor.advanced(event.origin, event.seq)
+        # Every row the read looked at is behind the subscriber now, the dropped ones too.
+        sub.cursor = sub.cursor.joined(getattr(batch, "scanned", sub.cursor))
 
     async with send_lock:
         try:
@@ -823,28 +869,63 @@ def _persist_cursor(store_db: Any, sub: "_Subscription", cursor: Any,
     position. The check is re-run against the stored artifact rather than trusted from subscribe
     time, since a grant can be revoked while a socket is open.
 
-    Falls back to the socket's own served position when the client acks without naming one, since
-    "everything you have sent me" is the common case and making the client echo a cursor it has
-    just received would add a way to get it wrong.
+    A cursor the client names is stored as named, never raised to the socket's served position:
+    the client acks what it has handled, which may be less than what it was sent, and storing more
+    would lose the rest at a crash. Out of step (`_Subscription.in_step`), each named origin is
+    also held to the served position, since a live event's cursor past a gap would otherwise store
+    the gap as delivered. An origin the client leaves out keeps its stored position, since
+    `advance_cursor` merges onto the stored cursor. With no cursor named, the ack takes the
+    served position, since "everything you have sent me" is the common case and making the client
+    echo a cursor it has just received would add a way to get it wrong.
 
-    A failed persist returns the merged in-memory cursor rather than raising: the socket keeps
-    working and continues from the right place, and the cost of the failure is redelivery after a
-    reconnect — which at-least-once already permits.
+    A failed persist returns the acked cursor rather than raising: the socket keeps working, and the
+    cost of the failure is redelivery after a reconnect, which at-least-once already permits.
     """
-    merged = sub.cursor if cursor is None else event_bus.Cursor.parse(cursor)
-    for origin, seq in sub.cursor.marks:
-        merged = merged.advanced(origin, seq)
+    if cursor is None:
+        merged = sub.cursor
+    else:
+        merged = event_bus.Cursor.parse(cursor)
+        if not sub.in_step:
+            served = sub.cursor.to_dict()
+            merged = event_bus.Cursor.of(
+                {o: min(seq, served.get(o, 0)) for o, seq in merged.to_dict().items()})
     try:
         from mantle.entities.subscription import advance_cursor, load_subscription
         stored = load_subscription(store_db, sub.durable_id)
         if stored is None or not _may_touch_subscription(auth, stored, "update"):
             return merged
-        written = advance_cursor(store_db, sub.durable_id, merged)
+        members = sorted(sub.view.members) if sub.view is not None else None
+        written = advance_cursor(store_db, sub.durable_id, merged, members=members)
         if written is not None:
             return written.cursor
     except Exception:
         logger.debug("durable cursor persist failed (%s)", sub.durable_id, exc_info=True)
     return merged
+
+
+async def _seed(session: "_Session", store_db: Any, predicate: Any,
+                event_filter: event_bus.EventFilter) -> set:
+    """The ids a new set subscription starts with: what its `where` selects now among what the
+    caller may read (`sets.seed`, the light cone), narrowed by the filter's container, type and ids.
+    A seed that cannot be read starts the set empty, so each member's next change enters it."""
+    auth = session.auth
+    principal = str(getattr(auth, "principal_id", None) or getattr(auth, "user_id", None) or "")
+    kind = str(getattr(auth, "principal_type", None) or "user")
+
+    def wanted(doc: dict) -> bool:
+        if event_filter.content_type and doc.get("content_type") != event_filter.content_type:
+            return False
+        if event_filter.artifact_ids and str(doc.get("id")) not in event_filter.artifact_ids:
+            return False
+        return predicate(doc)
+
+    try:
+        return await thread_lanes.events_call(partial(
+            sets.seed, store_db, principal, wanted,
+            container_id=event_filter.container_id, principal_type=kind))
+    except Exception:
+        logger.info("events WS: a set's seed could not be read; it starts empty", exc_info=True)
+        return set()
 
 
 #: The route the handshake is judged as: a WebSocket scope has no method.
@@ -896,7 +977,7 @@ async def _authenticate_ws(ws: WebSocket) -> Optional["_Session"]:
     # and each event it is then sent is decided by `check_access` against its reach. A key flagged
     # `requires_nonce` must present its `X-Agience-Challenge` on the handshake.
     try:
-        enforce_token_bounds(auth, _HANDSHAKE, nonce_source=ws)
+        enforce_token_bounds(auth, _HANDSHAKE, nonce_source=ws, store_db=store_db)
     except HTTPException as exc:
         logger.info("events WS refused: %s", exc.detail)
         await ws.close(code=4403, reason="Forbidden")
@@ -996,12 +1077,30 @@ async def events_ws(websocket: WebSocket) -> None:
                     event_filter = stored.filter
                     cursor = stored.cursor
 
+                view = None
+                if event_filter.where:
+                    try:
+                        predicate = sets.compile_where(event_filter.where)
+                    except sets.WhereError as exc:
+                        async with send_lock:
+                            await websocket.send_json({"error": f"where: {exc}"})
+                        continue
+                    members = stored.members if durable_id else None
+                    seeded = members is None
+                    if seeded:
+                        members = await _seed(session, store_db, predicate, event_filter)
+                    view = sets.SetView(predicate, members)
+
                 live = await event_bus.subscribe_live(
                     event_filter,
                     overflow=str(message.get("overflow") or event_bus.Overflow.DROP_OLDEST),
                 )
                 sub = _Subscription(client_id, event_filter, live,
-                                    durable_id=durable_id, cursor=cursor)
+                                    durable_id=durable_id, cursor=cursor, view=view)
+                if durable_id and view is not None and seeded:
+                    # The seed is the set at the stored cursor: kept with it now, so a resume
+                    # before the first ack judges what it missed against the same set.
+                    sub.cursor = _persist_cursor(store_db, sub, None, session.auth)
 
                 # Live first, then replay. The reverse order loses every event published between
                 # the last log row read and the moment the subscriber attaches; this order

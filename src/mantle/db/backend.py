@@ -7,7 +7,6 @@ change-event chokepoint lives in `db.doc_boundary`.
 from __future__ import annotations
 
 from mantle.db import lattice_api as _impl
-from mantle.db.constants import state_of
 
 _HANDLE = None                            # lattice mode: one store handle per process
 
@@ -65,7 +64,7 @@ def content_handle():
     # `KEYS_DIR` is the node's SERVICE identity — `mantle.private.pem`, `origin.private.pem`, the
     # nonce secret. The CONTENT CIPHER is a different thing: it belongs with the store it encrypts,
     # because a store moved without its key is unreadable, which is the silent-partition failure
-    # `_secret/README.md` describes. So the default has always been `<store>/keys`.
+    # the key layout guards against. So the default has always been `<store>/keys`.
     #
     # Setting `KEYS_DIR` for the service keys silently redirected the content lookup too. Measured
     # on 71/home 2026-08-24: `content.key` sat in `C:/agience-data/shard/keys/` beside the lattice,
@@ -76,9 +75,10 @@ def content_handle():
     #
     # Resolved by looking, not by preferring: whichever directory actually holds `content.key`.
     # `KEYS_DIR` is tried first, so a deployment that does keep the cipher there is unchanged.
+    from mantle.key_provider import key_ref
     content_keys = None
     for cand in (keys_dir, root / "keys"):
-        if (cand / "content.key").exists():
+        if key_ref(cand, "content.key").exists():
             content_keys = cand
             break
     if content_keys is None:
@@ -112,24 +112,17 @@ def get_raw_artifacts(db, artifact_ids):
 
 
 def find_newest_by_root(db, root_id: str):
-    """Newest non-archived version row for a root (proper-time order)."""
-    rows = [v for v in (db.artifacts.versions_of(root_id) or [])
-            if state_of(v) != "archived"]
-    return rows[-1] if rows else None          # proper-time order: last = newest
+    """Newest non-archived version row for a root (proper-time order), the one doc parsed."""
+    return find_newest_by_roots(db, [root_id]).get(str(root_id))
 
 
 def find_newest_by_roots(db, root_ids):
     """`{root_id: newest non-archived version row}` — the plural of `find_newest_by_root`.
 
-    Every named lineage in one chunked read (`ArtifactStore.versions_of_many`) rather than one
-    read per root. A root with no versions, and a root whose every version is archived, are both
+    One row per root of one chunked read (`ArtifactStore.newest_of_many`), however long each
+    lineage. A root with no versions, and a root whose every version is archived, are both
     absent from the mapping — the same answer `find_newest_by_root` gives as `None`."""
-    out = {}
-    for root_id, rows in (db.artifacts.versions_of_many(root_ids) or {}).items():
-        live = [v for v in rows if state_of(v) != "archived"]
-        if live:
-            out[root_id] = live[-1]            # proper-time order: last = newest
-    return out
+    return db.artifacts.newest_of_many(root_ids, live=True)
 
 
 def check_store_health() -> dict:

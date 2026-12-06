@@ -514,3 +514,51 @@ def test_seed_from_artifacts_uses_preregistered_id_over_uuid5(seeds_root, tmp_pa
         loader.seed_from_artifacts(db, seeds_root)
     created_art = mock_create_art.call_args.args[1]
     assert created_art.id == pinned  # registered id, not uuid5-derived
+
+
+def _conflicting(times: int):
+    """A store call that meets a concurrent change `times` times, then succeeds."""
+    from mantle.db.seq import ReachChangeConflict
+    calls = []
+
+    def call(*args, **kwargs):
+        calls.append(args)
+        if len(calls) <= times:
+            raise ReachChangeConflict("the store changed while Origin was asked; run it again")
+    return call, calls
+
+
+def test_a_seed_write_that_meets_a_concurrent_change_runs_again(seeds_root, tmp_path, monkeypatch):
+    """`seq.write` withdraws a co-signed change when the store changed meanwhile and asks for it to
+    be run again: the seed does, so the authority artifact and its creation edge are made."""
+    monkeypatch.setenv("KEYS_DIR", str(tmp_path / "keys"))
+    create, created = _conflicting(1)
+    add, added = _conflicting(1)
+    with (
+        patch("mantle.services.seed_provisioning.loader.db_get_collection_by_id", return_value=None),
+        patch("mantle.services.seed_provisioning.loader.db_create_collection"),
+        patch("mantle.services.seed_provisioning.loader.db_get_artifact", return_value=None),
+        patch("mantle.services.seed_provisioning.loader.db_create_artifact", side_effect=create),
+        patch("mantle.services.seed_provisioning.loader.db_get_edge", return_value=None),
+        patch("mantle.services.seed_provisioning.loader.db_add_artifact_to_collection", side_effect=add),
+    ):
+        report = loader.seed_from_artifacts(MagicMock(), seeds_root)
+    assert report.errors == []
+    assert report.artifacts_added == 2 and report.edges_added == 1
+    assert len(created) == 2 and len(added) == 2
+
+
+def test_a_seed_write_that_keeps_meeting_changes_is_reported(seeds_root, tmp_path, monkeypatch):
+    monkeypatch.setenv("KEYS_DIR", str(tmp_path / "keys"))
+    create, created = _conflicting(loader.CONFLICT_ATTEMPTS)
+    with (
+        patch("mantle.services.seed_provisioning.loader.db_get_collection_by_id", return_value=None),
+        patch("mantle.services.seed_provisioning.loader.db_create_collection"),
+        patch("mantle.services.seed_provisioning.loader.db_get_artifact", return_value=None),
+        patch("mantle.services.seed_provisioning.loader.db_create_artifact", side_effect=create),
+        patch("mantle.services.seed_provisioning.loader.db_get_edge", return_value=None),
+        patch("mantle.services.seed_provisioning.loader.db_add_artifact_to_collection"),
+    ):
+        report = loader.seed_from_artifacts(MagicMock(), seeds_root)
+    assert len(created) == loader.CONFLICT_ATTEMPTS
+    assert len(report.errors) == 1 and "run it again" in report.errors[0]

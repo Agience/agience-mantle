@@ -5,6 +5,13 @@ startup and released by the OS when the process ends, however it ends. A pass th
 beside a live server (step 21's rotation of charged roots' keys, where a server holding the old
 key in its cache could write under it after the rotation commits) asks `held_elsewhere`: it takes
 the lock without waiting and lets it go at once, and a lock it cannot take is another process's.
+
+A server that cannot take the lock does not start, on every plane: a second server on one store
+writes beside the first, and a key reset under it leaves it writing under the old key.
+`MANTLE_SERVER_LOCK=shared` is the one override. `mantle-serve` takes the lock in its own process
+before uvicorn starts and names itself in `MANTLE_SERVER_LOCK_PARENT`, so its workers and its
+reloaded child start under the lock their parent holds. `MANTLE_SERVER_LOCK_PATH` places the lock
+somewhere other than beside the lattice.
 """
 from __future__ import annotations
 
@@ -17,8 +24,20 @@ logger = logging.getLogger(__name__)
 #: The one handle this process holds, so a second `hold` in the same process is a no-op.
 _HELD: dict = {}
 
+#: Where the lock is, when not beside the lattice.
+PATH_SETTING = "MANTLE_SERVER_LOCK_PATH"
+
+#: `shared` lets a server start without the lock, logged. Anything else, or unset, refuses.
+OVERRIDE_SETTING = "MANTLE_SERVER_LOCK"
+
+#: The pid of the process that holds the lock for its children (`mantle-serve`'s own process).
+PARENT_SETTING = "MANTLE_SERVER_LOCK_PARENT"
+
 
 def default_path() -> str:
+    placed = (os.getenv(PATH_SETTING) or "").strip()
+    if placed:
+        return os.path.abspath(os.path.expanduser(placed))
     from mantle.db import lattice_api
 
     lattice = os.path.abspath(os.path.expanduser(
@@ -77,19 +96,24 @@ def hold(path: Optional[str] = None):
 
 
 def take_for_server(path: Optional[str] = None):
-    """The server's start (review 33): hold the lock for the life of the process. On the
-    production plane (`AGIENCE_PLANE=production`) a lock that cannot be taken refuses the start
-    (`RuntimeError`): a second server on the same store would let step 21 rotate beside a live
-    one. Elsewhere it is logged, and None returned. The lock is an OS file lock, reliable only on
-    a local filesystem, so the store lives on one."""
+    """The server's start (review 33): hold the lock for the life of the process. A lock that
+    cannot be taken refuses the start (`RuntimeError`), on every plane, unless this process's
+    parent holds it for it (`MANTLE_SERVER_LOCK_PARENT`) or `MANTLE_SERVER_LOCK=shared` says to
+    start anyway, which is logged. The lock is an OS file lock, reliable only on a local
+    filesystem, so the store lives on one."""
     try:
         return hold(path)
-    except Exception as exc:  # noqa: BLE001 — refused on production, logged elsewhere
-        plane = (os.getenv("AGIENCE_PLANE") or "").strip().lower()
-        if plane == "production":
-            raise RuntimeError(f"Mantle does not start without its server lock: {exc}") from exc
-        logger.error("the server lock was not taken (%s); this plane starts anyway", exc)
-        return None
+    except Exception as exc:  # noqa: BLE001 — refused unless the parent holds it or overridden
+        if (os.getenv(PARENT_SETTING) or "").strip() == str(os.getppid()):
+            logger.info("the server lock is held by this server's own parent process")
+            return None
+        if (os.getenv(OVERRIDE_SETTING) or "").strip().lower() == "shared":
+            logger.error("the server lock was not taken (%s); %s=shared starts anyway",
+                         exc, OVERRIDE_SETTING)
+            return None
+        raise RuntimeError(f"Mantle does not start without its server lock: {exc}. Stop the "
+                           f"other server, or set {OVERRIDE_SETTING}=shared to start "
+                           f"beside it.") from exc
 
 
 def release(fh) -> None:

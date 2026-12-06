@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agience-mantle"
-version = "0.3.3"
+version = "0.3.4"
 description = "Agience Mantle — the standalone data store: SQLite + encrypted content-addressed filesystem, artifacts/collections with immutable version lineage, CRUDEASIO access grants, and a Merkle-synced mesh. Runs with zero external database processes."
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -57,7 +57,7 @@ Issues = "https://github.com/Agience/agience-mantle/issues"
 # a node whose working set is local answers with the backing unreachable, by design.
 s3 = ["boto3>=1.34"]
 
-# The NAS/SMB carrier for the mesh plane.
+# The SMB carrier for the mesh plane.
 smb = ["smbprotocol>=1.12"]
 
 # ── SIGNALING BACK-PLANES ───────────────────────────────────────────────────────────────────────
@@ -96,27 +96,21 @@ mqtt = ["paho-mqtt>=2.0"]
 # surface still imports, indexes and narrows with it gone.
 lexical = []
 
-# The vector arm. `numpy` is the arm's own weight, and the only weight it has: the arm loads an
-# AnchorSet from JSON, routes against it, and reads nothing else off disk. YAML belongs to seed
-# provisioning and the addon manifests, which are `[service]`, and is declared there.
+# The vector arm. The arm loads an AnchorSet from JSON, routes against it, and reads nothing else
+# off disk. YAML belongs to seed provisioning and the addon manifests, which are `[service]`, and
+# is declared there.
 #
-# `agience-prism` is the shared floor for the rounding law. `search/beacon/instrument.py` needs
-# the same floating-point rounding bound that decides beacon's routing floor and its conservation
-# verdict; holding that logic in one place, rather than duplicating it per consumer, is what keeps
-# beacon's numbers and a sibling engine's numbers identical. A derivation that exists in two places
-# can drift out of agreement with itself without either copy changing visibly.
+# Where a result set stops, and which windows of a body are dense, are Entroptics reads:
+# `entroptics-context` (`cut.select`, `lock.top_break`) on the `entroptics` instrument. Both are
+# Apache-2.0, like Mantle, and Mantle holds no copy of either.
 #
-# The law lives in `prism.rounding`, on prism's dependency-free base. Measured: the whole new-module
-# closure of `import prism.rounding` is `prism · prism.canonical · prism.environment · prism.errors ·
-# prism.rounding`, five stdlib-only contract modules — no numpy, no cryptography, no extra of
-# prism's own. `tests/test_beacon_instrument.py` permits exactly those five at the import system and
-# refuses the rest of prism, with `prism.conservation` in the control set, so the edge is bounded by
-# a measurement rather than by this comment.
+# `agience-prism` is the shared floor for the rounding law (`prism.rounding`, used by the anchor
+# crosswalk and the proximity probe), on prism's dependency-free base.
 #
-# The semantic arm names prism here rather than relying on a dev workspace's editable install to
-# satisfy it. The base install is unaffected: `db/test_embeddable_surface.py` holds by AST scan that
-# the store subtree has no sibling-package imports.
-semantic = ["numpy>=1.24", "agience-prism>=0.1.9"]
+# The semantic arm names its dependencies here rather than relying on a dev workspace's editable
+# install to satisfy them. The base install is unaffected: `db/test_embeddable_surface.py` holds by
+# AST scan that the store subtree has no sibling-package imports.
+semantic = ["numpy>=2.0", "agience-prism>=0.1.9", "entroptics>=0.2.13", "entroptics-context>=0.4.0"]
 
 # Both arms together. `[lexical]` alone is the lighter option for a consumer that needs encrypted
 # term search without the vector arm's weight.
@@ -155,6 +149,10 @@ service = [
     # (`search/mantle/threshold_custody.py`); pyrage binds the reference Rust implementation.
     "pyrage>=1.2",
     "fastapi>=0.110",
+    # Not imported here, but fastapi's request telemetry passes `get_logger` its version and
+    # provider positionally, and opentelemetry-api 1.46 takes them by keyword only: every request
+    # through a fastapi that carries that telemetry raises TypeError against 1.46.
+    "opentelemetry-api<1.46",
     "uvicorn[standard]>=0.30",
     "starlette>=0.37",
     "pydantic>=2.7",
@@ -233,8 +231,21 @@ mantle-token = "mantle.scripts.dev_mint_token:main"
 # `mantle-wal-checkpoint` reclaims the write-ahead log without a restart. `main.py` truncates
 # on clean shutdown and `wal_autocheckpoint=2000` bounds growth, but neither reaches a node
 # that has been up for weeks and cannot be bounced — which is the state that produced a
-# 30.4 GiB WAL on node 71. It needs the readers quiet and exits non-zero when they were not.
+# 30.4 GiB WAL on a deployed node. It needs the readers quiet and exits non-zero when they were not.
 mantle-wal-checkpoint = "mantle.scripts.wal_checkpoint:main"
+# `mantle-service` runs a local shard as a per-user launchd agent on macOS, started at login and
+# started again after a crash.
+mantle-service = "mantle.scripts.service:main"
+# `mantle-mcp` serves the MCP tools over stdio, as the local operator, for a desktop MCP client that
+# starts its server as a command. It opens no network port.
+mantle-mcp = "mantle.scripts.mcp_stdio:main"
+# `mantle-doctor` checks, read-only, that a local shard is safe for real data: owner-only keys and
+# directories, a server listening on loopback only, a content key that opens the store, the schema
+# step this release knows, and free disk. One line per check; non-zero on any fail.
+mantle-doctor = "mantle.scripts.doctor:main"
+# `mantle-anchors` loads and shows a shard's AnchorSet, which switches semantic search on: a shard
+# installed from the wheel has no other supported way to seed one.
+mantle-anchors = "mantle.scripts.anchors:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

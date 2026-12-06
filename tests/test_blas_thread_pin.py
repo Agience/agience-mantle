@@ -48,8 +48,7 @@ PIN = "OPENBLAS_NUM_THREADS"
 # line, so these are a representative probe of the path, not a roster to keep in sync by hand.
 BLAS_MODULES = [
     "mantle.shard.cache",              # numpy.dot
-    "mantle.search.beacon.engine",     # numpy.linalg.svd
-    "mantle.search.beacon.instrument",  # numpy.linalg.svd / eigvalsh / qr / pinv
+    "mantle.search.beacon.density",    # the Entroptics lock, numpy.linalg on import of entroptics
     "mantle.search.anchors.anchorset",  # numpy.linalg.norm
 ]
 
@@ -121,7 +120,7 @@ def test_pin_is_set_by_importing_the_package() -> None:
 def test_pin_covers_each_measured_blas_module(mod: str) -> None:
     """Importing a measured LAPACK caller directly must also be covered.
 
-    Python initialises parent packages before submodules, so `import mantle.search.beacon.engine`
+    Python initialises parent packages before submodules, so `import mantle.search.beacon.density`
     runs `mantle/__init__.py` first. Fails if the pin moves out of the package root into some
     module these do not go through."""
     v = _run(f"import {mod}\nprint(json.dumps({{'val': os.environ.get({PIN!r})}}))", None)

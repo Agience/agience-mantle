@@ -19,13 +19,16 @@ only job is to drift out of agreement with the verifier that faces it.
 from __future__ import annotations
 
 import json
-import os
+import logging
 import time
 import uuid
-from pathlib import Path
 from typing import Any, Dict, Optional
 
 from jose import jwt as _jwt
+
+from mantle import config
+
+logger = logging.getLogger(__name__)
 
 _NAME = "mantle"
 
@@ -36,14 +39,12 @@ _TTL = 300
 _priv_pem: Optional[str] = None
 
 
-def _keys_dir() -> Path:
-    return Path(os.getenv("KEYS_DIR") or "/data/keys")
-
-
 def init() -> None:
     """Load Mantle's private key at startup (fail-fast if absent)."""
     global _priv_pem
-    _priv_pem = (_keys_dir() / f"{_NAME}.private.pem").read_text()
+    from mantle.key_provider import key_ref
+
+    _priv_pem = key_ref(config.keys_dir(), f"{_NAME}.private.pem").read_text()
 
 
 def _pem() -> str:
@@ -54,11 +55,24 @@ def _pem() -> str:
 
 # -- instance / host identity (read from the shared instance.uuid) -----------
 
-def get_instance_namespace() -> Optional[uuid.UUID]:
-    try:
-        return uuid.UUID((_keys_dir() / "instance.uuid").read_text(encoding="utf-8").strip())
-    except (ValueError, OSError):
-        return None
+def get_instance_namespace() -> uuid.UUID:
+    """The per-deployment UUID4 that host, system-principal and seed ids are derived from (UUID5).
+
+    Stored at `config.keys_dir()/instance.uuid`, minted there on first call, and replaced if the
+    file is not a UUID. The seed loader uses this function too, so the system principal it seeds
+    is the one `get_system_principal_id` names.
+    """
+    path = config.keys_dir() / "instance.uuid"
+    if path.is_file():
+        try:
+            return uuid.UUID(path.read_text(encoding="utf-8").strip())
+        except (ValueError, OSError):
+            logger.warning("instance.uuid at %s was unreadable — rotating", path)
+    new_ns = uuid.uuid4()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(new_ns), encoding="utf-8")
+    logger.info("Minted new instance namespace %s at %s", new_ns, path)
+    return new_ns
 
 
 def get_host_id() -> str:
@@ -109,7 +123,7 @@ def _kid() -> str:
     tp = thumbprint(rsa_public_jwk(_private_key().public_key()))
     kid = tp
     try:
-        manifest = json.loads((_keys_dir() / "authority.manifest.json").read_text())
+        manifest = json.loads((config.keys_dir() / "authority.manifest.json").read_text())
         keys = manifest["trust_anchors"][_NAME]["jwks"]["keys"]
         kid = next((k["kid"] for k in keys if k.get("kid") and thumbprint(k) == tp), tp)
     except (OSError, ValueError, KeyError, TypeError):

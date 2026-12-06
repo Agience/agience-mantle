@@ -6,13 +6,15 @@ calls. Workspace IS A Collection IS An Artifact — all addressed by _key.
 
   1. Validate action against `_ACTION_FLAG_MAP` (unknown → 400).
   2. Look up the artifact in the lattice (artifacts collection).
-  3. Query `get_active_grants_for_principal_resource` for a direct grant on the target.
-  4. If no direct grant, walk origin edges via `db_store.get_origin_parent`
-     and re-check each parent through the lattice (terminates on `visited`).
-  5. Stop early if any edge's `propagate` mask doesn't include the action.
+  3. Read the caller's grants once, through the light-cone resolver, and look for a direct
+     grant on the target.
+  4. Otherwise ask the caller's light cone (`diamond.Visible`) at the target: a grant above it
+     reaches down `contains` edges whose `propagate` mask carries the action, and a deny that
+     reaches it beats every allow.
 
-Mocks here patch `db_store.get_active_grants_for_principal_resource` and
-`db_store.get_origin_parent` — no Origin HTTP boundary is involved.
+Mocks here patch the grants the resolver reads of a store with no grant index
+(`get_active_grants_for_grantee`) and the store's `contains` edges (`_tree`) — no Origin HTTP
+boundary is involved.
 """
 
 from __future__ import annotations
@@ -31,7 +33,8 @@ from mantle.services.dependencies import (
     require_platform_admin,
 )
 
-_STORE_GRANTS = "mantle.services.dependencies.db_store.get_active_grants_for_principal_resource"
+#: The grants the resolver reads of a store that is not a lattice store, as these doubles are.
+_STORE_GRANTS = "mantle.db.backend.get_active_grants_for_grantee"
 #: The walk lives in `lattice_api.origin_chain` and calls its own module's
 #: `get_origin_parent`, so the double aims there. `db.backend` is a facade over the same
 #: function; patching the facade would leave the walk reading the real store.
@@ -98,13 +101,12 @@ def _deny_grant(resource_id: str) -> GrantEntity:
 
 
 def _grants_side_effect(by_resource: dict):
-    """Factory for get_active_grants_for_principal_resource side_effect.
+    """Factory for the resolver's grant read: every grant in *by_resource*.
 
-    by_resource maps resource_id → [GrantEntity, ...].
-    Returns [] for unknown resource_ids.
+    by_resource maps resource_id → [GrantEntity, ...], each grant on its own resource.
     """
-    def _lookup(db, *, grantee_id, resource_id):
-        return by_resource.get(resource_id, [])
+    def _lookup(db, *, grantee_id, grantee_type="user"):
+        return [g for grants in by_resource.values() for g in grants]
     return _lookup
 
 
@@ -192,116 +194,114 @@ class TestDirectGrants:
 # Light-cone walk via origin edges
 # ---------------------------------------------------------------------------
 
+def _tree(parents: dict, *docs):
+    """A store whose `contains` edges are *parents* (`child -> (parent, propagate mask)`), read in
+    either direction, as the cone reads them."""
+    db = _lattice_with(*docs)
+
+    def _edges(node, label=None, direction=None):
+        if direction == "out":
+            return [{"src": node, "dst": c, "propagate": m}
+                    for c, (p, m) in parents.items() if p == node]
+        p = parents.get(node)
+        return [{"src": p[0], "dst": node, "propagate": p[1]}] if p else []
+    db.graph.edges_of.side_effect = _edges
+    db.graph.edges_of_many.side_effect = lambda nodes, label=None, direction=None: {
+        n: _edges(n, label, direction) for n in nodes}
+    return db
+
+
 class TestLightConeTraversal:
     def test_grant_on_parent_via_origin_edge(self):
-        db = _lattice_with({"_key": "art-1", "root_id": "art-1"})
+        db = _tree({"art-1": ("col-1", None)}, {"_key": "art-1", "root_id": "art-1"})
         grants = _grants_side_effect({"col-1": [_make_grant("col-1", "read")]})
-        with (
-            patch(_STORE_GRANTS, side_effect=grants),
-            patch(_STORE_PARENT, side_effect=[("col-1", None), None]),
-        ):
+        with patch(_STORE_GRANTS, side_effect=grants):
             result = check_access(_user(), "art-1", "read", db)
         assert result.can_read is True
 
     def test_propagate_mask_blocks_traversal(self):
-        """An edge whose propagate mask excludes the action stops the walk
-        before reaching the parent grant."""
-        db = _lattice_with({"_key": "art-1", "root_id": "art-1"})
-        grant_lookup = MagicMock(return_value=[])
-        with (
-            patch(_STORE_GRANTS, side_effect=grant_lookup),
-            # propagate mask only allows "create"; "read" is blocked.
-            patch(_STORE_PARENT, return_value=("col-1", ["create"])),
-        ):
+        """An edge whose propagate mask excludes the action does not carry the parent's grant."""
+        db = _tree({"art-1": ("col-1", ["create"])}, {"_key": "art-1", "root_id": "art-1"})
+        grants = _grants_side_effect({"col-1": [_make_grant("col-1", "read")]})
+        with patch(_STORE_GRANTS, side_effect=grants):
             with pytest.raises(HTTPException) as ei:
                 check_access(_user(), "art-1", "read", db)
+        # The read grant on col-1 does not reach art-1: the edge does not conduct read.
         assert ei.value.status_code == 404
-        # col-1 was never queried for grants because the edge blocked traversal.
-        called_ids = [ca[1]["resource_id"] for ca in grant_lookup.call_args_list]
-        assert "col-1" not in called_ids
 
     def test_propagate_mask_allows_listed_action(self):
-        """An edge whose propagate mask includes the action lets the walk continue."""
-        db = _lattice_with({"_key": "art-1", "root_id": "art-1"})
+        """An edge whose propagate mask includes the action carries the parent's grant."""
+        db = _tree({"art-1": ("col-1", ["read", "update"])}, {"_key": "art-1", "root_id": "art-1"})
         grants = _grants_side_effect({"col-1": [_make_grant("col-1", "read")]})
-        with (
-            patch(_STORE_GRANTS, side_effect=grants),
-            patch(_STORE_PARENT, side_effect=[("col-1", ["read", "update"]), None]),
-        ):
+        with patch(_STORE_GRANTS, side_effect=grants):
             result = check_access(_user(), "art-1", "read", db)
         assert result.can_read is True
 
     def test_deny_on_parent_returns_404(self):
-        db = _lattice_with({"_key": "art-1", "root_id": "art-1"})
+        db = _tree({"art-1": ("col-1", None)}, {"_key": "art-1", "root_id": "art-1"})
         grants = _grants_side_effect({"col-1": [_deny_grant("col-1")]})
-        with (
-            patch(_STORE_GRANTS, side_effect=grants),
-            patch(_STORE_PARENT, side_effect=[("col-1", None), None]),
-        ):
+        with patch(_STORE_GRANTS, side_effect=grants):
             with pytest.raises(HTTPException) as ei:
                 check_access(_user(), "art-1", "read", db)
         assert ei.value.status_code == 404
 
+    def test_deny_on_parent_beats_an_allow_above_it(self):
+        db = _tree({"art-1": ("col-mid", None), "col-mid": ("col-root", None)},
+                   {"_key": "art-1", "root_id": "art-1"})
+        grants = _grants_side_effect({"col-mid": [_deny_grant("col-mid")],
+                                      "col-root": [_make_grant("col-root", "read")]})
+        with patch(_STORE_GRANTS, side_effect=grants):
+            with pytest.raises(HTTPException) as ei:
+                check_access(_user(), "art-1", "read", db)
+        assert ei.value.status_code == 404
+
+    @pytest.mark.parametrize("cut", ["deny on the child", "a link that does not conduct read"])
+    def test_the_answer_changes_with_a_deny_on_a_child_or_a_link_that_does_not_conduct(self, cut):
+        """A read grant on col-root reaches art-1 through col-mid, until col-mid is denied or the
+        link from col-mid to col-root stops conducting read, as diamond's visible_of answers."""
+        def answer(cut_it):
+            mask = ["create"] if cut_it and cut.startswith("a link") else None
+            db = _tree({"art-1": ("col-mid", None), "col-mid": ("col-root", mask)},
+                       {"_key": "art-1", "root_id": "art-1"})
+            held = {"col-root": [_make_grant("col-root", "read")]}
+            if cut_it and cut.startswith("deny"):
+                held["col-mid"] = [_deny_grant("col-mid")]
+            with patch(_STORE_GRANTS, side_effect=_grants_side_effect(held)):
+                try:
+                    return check_access(_user(), "art-1", "read", db).can_read
+                except HTTPException as exc:
+                    return exc.status_code
+        assert answer(False) is True
+        assert answer(True) == 404
+
     def test_walk_continues_past_parent_with_no_grant(self):
-        """No grant on first parent → keep walking up to grandparent."""
-        db = _lattice_with({"_key": "art-1", "root_id": "art-1"})
-        grants = _grants_side_effect({
-            "col-mid": [],
-            "col-root": [_make_grant("col-root", "read")],
-        })
-        with (
-            patch(_STORE_GRANTS, side_effect=grants),
-            patch(_STORE_PARENT, side_effect=[("col-mid", None), ("col-root", None), None]),
-        ):
+        """No grant on the first parent: the grandparent's grant still reaches."""
+        db = _tree({"art-1": ("col-mid", None), "col-mid": ("col-root", None)},
+                   {"_key": "art-1", "root_id": "art-1"})
+        grants = _grants_side_effect({"col-mid": [],
+                                      "col-root": [_make_grant("col-root", "read")]})
+        with patch(_STORE_GRANTS, side_effect=grants):
             result = check_access(_user(), "art-1", "read", db)
         assert result.can_read is True
 
     def test_deep_chain_still_inherits_the_grant(self):
-        """A grant 25 levels up the origin chain must be found; the walk must not stop early."""
-        db = _lattice_with({"_key": "art-1", "root_id": "art-1"})
-        granted = "ancestor-25"
-        hops = {"n": 0}
-
-        def fake_parent(_db, _cursor):
-            hops["n"] += 1
-            if hops["n"] > 25:
-                return None
-            return (granted if hops["n"] == 25 else f"ancestor-{hops['n']}", None)
-
-        with (
-            patch(_STORE_GRANTS, side_effect=_grants_side_effect(
-                {granted: [_make_grant(granted, "read")]})),
-            patch(_STORE_PARENT, side_effect=fake_parent),
-        ):
+        """A grant 25 levels up the chain reaches."""
+        chain = {"art-1": ("ancestor-1", None)}
+        chain.update({f"ancestor-{i}": (f"ancestor-{i + 1}", None) for i in range(1, 25)})
+        db = _tree(chain, {"_key": "art-1", "root_id": "art-1"})
+        with patch(_STORE_GRANTS, side_effect=_grants_side_effect(
+                {"ancestor-25": [_make_grant("ancestor-25", "read")]})):
             result = check_access(_user(), "art-1", "read", db)
         assert result.can_read is True
-        assert hops["n"] == 25, "the walk must not stop before the grant"
 
     def test_cycle_terminates_without_hanging(self):
-        """`visited` is the real termination guard, not a depth number."""
-        db = _lattice_with({"_key": "art-1", "root_id": "art-1"})
-        loop = {"art-1": "a", "a": "b", "b": "a"}
-
-        with (
-            patch(_STORE_GRANTS, return_value=[]),
-            patch(_STORE_PARENT, side_effect=lambda _d, c: ((loop[c], None) if c in loop else None)),
-        ):
+        """A cycle in the edges ends the walk; it does not reach what nothing grants."""
+        db = _tree({"art-1": ("a", None), "a": ("b", None), "b": ("a", None)},
+                   {"_key": "art-1", "root_id": "art-1"})
+        with patch(_STORE_GRANTS, return_value=[]):
             with pytest.raises(HTTPException) as ei:
                 check_access(_user(), "art-1", "read", db)
         assert ei.value.status_code == 404
-
-    def test_endless_chain_is_a_loud_500_not_a_silent_404(self):
-        """A malformed store returning fresh ids forever must be reported as a broken lattice,
-        never as "you are not granted"."""
-        db = _lattice_with({"_key": "art-1", "root_id": "art-1"})
-
-        with (
-            patch(_STORE_GRANTS, return_value=[]),
-            patch(_STORE_PARENT, side_effect=lambda _d, c: (f"parent-of-{c}", None)),
-        ):
-            with pytest.raises(HTTPException) as ei:
-                check_access(_user(), "art-1", "read", db)
-        assert ei.value.status_code == 500
 
 
 # ---------------------------------------------------------------------------

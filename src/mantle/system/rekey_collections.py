@@ -1,6 +1,6 @@
 """Give each existing collection its own random key, and re-encrypt its content under it.
 
-WHY. Every collection's content is keyed under its own collection key (John, 2026-10-31), so a
+WHY. Every collection's content is keyed under its own collection key, so a
 grantee on one collection can open that collection and no sibling, and the master key is released
 only to its principal. Content written before collections had keys is under the principal's master
 key (`MEC1`). This pass, run once as part of switching custody on, re-encrypts it under the key of
@@ -566,8 +566,7 @@ def _opens_under(doc: dict, root: str, key: bytes) -> bool:
 
 
 def rotate_charged_roots(db, kek, roots, *, again=()) -> Dict[str, dict]:
-    """Rotate each charged root's master key, under lattice custody, at step 21 (John,
-    2026-11-08), with Mantle's server stopped. A root is charged at Origin once a part of it was
+    """Rotate each charged root's master key, under lattice custody, at step 21, with Mantle's server stopped. A root is charged at Origin once a part of it was
     removed, for good: its master key opens for its own principal alone. What is still under its
     old key:
 

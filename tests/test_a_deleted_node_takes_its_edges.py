@@ -9,7 +9,7 @@ included.
 A `db/vertex.py:delete_artifact` that removes the vertex row, its tasks, its listkeys and its
 demand entry but no edges hands a delete-then-recreate the old artifact's position in the
 containment graph, which is precisely the graph
-`lattice_api.list_origin_descendants` walks to answer "who holds authority over this subtree". The
+`lattice_api.list_cone_descendants` walks to answer "who holds authority over this subtree". The
 grant ledger was never consulted and never disagreed; the authority simply reappeared.
 
 Deleting the edges is not the only thing that has to be true. A deletion in this store owes four
@@ -77,13 +77,13 @@ def test_deleting_an_artifact_removes_the_edges_on_both_sides(tmp_path):
 def test_a_recreated_id_does_not_inherit_the_deleted_node_s_authority(tmp_path):
     """THE RESURRECTION, end to end and through the authorization walk itself.
 
-    Asserted through `list_origin_descendants` rather than by counting edges, because that is the
+    Asserted through `list_cone_descendants` rather than by counting edges, because that is the
     function whose answer decides key custody: `lightcone.resolve` seeds from it, and the set it
     returns is handed to `OracleService` to derive content keys per (principal, collection). An
     artifact that reappears inside `col-1` does not merely look wrong in a listing — it receives a
     key.
     """
-    from mantle.db.lattice_api import list_origin_descendants
+    from mantle.db.lattice_api import list_cone_descendants
 
     class _DB:
         def __init__(self, lat):
@@ -94,17 +94,17 @@ def test_a_recreated_id_does_not_inherit_the_deleted_node_s_authority(tmp_path):
     L.artifacts.put_artifact(_doc("col-1"))
     L.artifacts.put_artifact(_doc("art-1"))
     _member_edge(L, "col-1", "art-1")
-    assert list_origin_descendants(db, ["col-1"], "read") == {"art-1"}
+    assert list_cone_descendants(db, ["col-1"], "read") == {"art-1"}
 
     L.artifacts.delete_artifact("art-1")
-    assert list_origin_descendants(db, ["col-1"], "read") == set(), (
+    assert list_cone_descendants(db, ["col-1"], "read") == set(), (
         "the containment edge outlived the artifact, so the light cone still reaches an id that "
         "does not exist — and will reach whatever is created there next"
     )
 
     # The same id again, created by someone else, naming no collection.
     L.artifacts.put_artifact(_doc("art-1", name="a different artifact entirely"))
-    assert list_origin_descendants(db, ["col-1"], "read") == set(), (
+    assert list_cone_descendants(db, ["col-1"], "read") == set(), (
         "a same-id create inherited the deleted artifact's membership in col-1: authority "
         "resurrected from a dangling edge, with no grant anywhere saying so"
     )

@@ -160,21 +160,22 @@ def test_every_tool_is_covered_because_there_is_one_emit_site():
     path, so a single `_observe` on it covers every tool that will ever be added — and this test
     fails if someone adds a second success return that bypasses it."""
     body = _SRC.split("if method == \"tools/call\":", 1)[1]
-    # `structuredContent` is the SUCCESS shape specifically. The branch also returns via
-    # `_result(...)` twice for refusals (`isError: True`), and those deliberately record nothing:
-    # a refused call produced no answer to describe, and the refusal is already audited on the
-    # access path.
-    successes = re.findall(r'"structuredContent"', body)
+    # A `"structuredContent":` key in the result literal is the SUCCESS shape. The branch also
+    # returns via `_result(...)` for refusals (`isError: True`), and those deliberately record
+    # nothing: a refused call produced no answer to describe, and the refusal is already audited
+    # on the access path. A 412 refusal attaches the current artifact as
+    # `extra["structuredContent"]`, a subscript rather than a literal key, so it is not counted.
+    successes = re.findall(r'"structuredContent":', body)
     assert len(successes) == 1, (
         f"the tools/call branch has {len(successes)} success returns; an observation emitted on "
         "one of them is not coverage of the others")
-    assert body.index("_observe(") < body.index('"structuredContent"'), \
+    assert body.index("_observe(") < body.index('"structuredContent":'), \
         "_observe must run before the result is returned, or a crash loses the record"
 
 
 def test_the_emit_names_every_declared_tool_by_covering_the_dispatch():
     """The funnel `_observe` sits on is the one every declared tool leaves through."""
-    assert len(mcp_router._TOOLS_BY_NAME) == 9, "tool count changed — re-check the funnel claim"
+    assert len(mcp_router._TOOLS_BY_NAME) == 16, "tool count changed — re-check the funnel claim"
     for tool in mcp_router._TOOLS_BY_NAME:
         assert f'name == "{tool}"' in _SRC or f"name == '{tool}'" in _SRC, \
             f"{tool} is declared but not dispatched in _call_tool"

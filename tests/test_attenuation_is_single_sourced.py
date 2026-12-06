@@ -181,18 +181,15 @@ def _sites(root: pathlib.Path) -> dict:
 
 #: Every surviving site, with what it actually does. A new entry means stating that.
 #:
-#: These six sites carry no RE-POINT entry, because each is re-pointed at `mantle.attenuation`
+#: These sites carry no RE-POINT entry, because each is re-pointed at `mantle.attenuation`
 #: and its detector does not fire:
 #:
-#:   * `lattice_api.list_origin_descendants` and `dependencies.check_access` (both `mask-in`)
+#:   * `lattice_api.list_cone_descendants` and `dependencies.check_access` (both `mask-in`)
 #:     now call `attenuation.propagates(column_value, action)`.
 #:   * `artifacts_router.list_visible` (`bare-flag`) and `grant_service.user_has_any_flag`
 #:     (`bare-flag`) now ask `mask_of(g).allows(action)`.
-#:   * `access.invokable_resources` (`dict-flag`) — the one that failed OPEN — now asks
-#:     `allows`, and subtracts the deny reach.
-#:   * `lattice_api.get_active_collection_ids_for_user` (`dict-flag`) — the read light cone one
-#:     layer below `access.reachable_collections`, and the second site that failed OPEN — now
-#:     asks `allows` and subtracts the deny reach too.
+#:   * `access.may_invoke` and `access.reachable_collections` ask the light cone
+#:     (`LightConeResolver.visible_of`), whose seeds read each grant through `mask_of`.
 #:   * `access.gated_collections` / `access.gated_owner_map` (`dict-flag`) now read the bit
 #:     through `Mask.carries`, which is effect-blind BY DESIGN there: gating asks "is this
 #:     administered", not "is this authorized", and a deny grant must keep a collection

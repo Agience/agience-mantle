@@ -1,4 +1,4 @@
-"""Only isolated production claims threshold custody (John, 2026-11-02).
+"""Only isolated production claims threshold custody.
 
 Custody splits each key between this node, Origin and an offline escrow so that no single host
 holds it. That holds only where the services are isolated from one another: on the home peer or a
@@ -110,7 +110,7 @@ HOME_DOMAIN = "home.agience.ai"
 
 
 def home_test_problems(keys_dir: Optional[str]) -> List[str]:
-    """Why the home node may not hold test custody; empty when it may (John, 2026-11-11).
+    """Why the home node may not hold test custody; empty when it may.
 
     While the home node is the test gate it holds test custody over its own keys, so a run, a
     timer and their approvals are accepted there before promote. It claims no separation (one user
@@ -171,6 +171,7 @@ def require_isolated_production(keys_dir: Optional[str]) -> None:
         raise CustodyRefused(why)
 
 
-def keys_dir() -> Optional[str]:
+def keys_dir() -> str:
+    """This node's keys directory, as every other reader of it has it (`config.keys_dir`)."""
     from mantle import config
-    return str(getattr(config, "KEYS_DIR", "") or os.getenv("KEYS_DIR") or "") or None
+    return str(config.keys_dir())

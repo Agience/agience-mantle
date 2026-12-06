@@ -49,6 +49,9 @@ def _request(headers=None):
 def _secret(monkeypatch):
     from mantle import config
     monkeypatch.setattr(config, "INBOUND_NONCE_SECRET", _SECRET, raising=False)
+    spent: set = set()      # the challenge ledger, in memory: the store is not the subject here
+    monkeypatch.setattr(deps, "_spend_challenge",
+                        lambda db, digest, until: not (digest in spent or spent.add(digest)))
 
 
 def _get_auth(ctx, request, monkeypatch):

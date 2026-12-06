@@ -1,5 +1,4 @@
 # ---------------------------------------------------------------------------
-# Copyright (c) 2026 Ikailo Inc.  Licensed under the Apache License, Version 2.0.
 # ---------------------------------------------------------------------------
 
 """Proximity over collections — narrow on what is true, then rank on what is left.

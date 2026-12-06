@@ -276,7 +276,7 @@ def test_containment_and_context_compose(db):
     cs.set_context(db, "sub", "doc-1", propagate=TOP)           # and a context below that
 
     got = cs.reach(db, ["org"], "read", within=cs.UNCONFINED,
-                   expand_containment=db_store.list_origin_descendants)
+                   expand_containment=db_store.list_cone_descendants)
     assert got.ids == {"project", "doc-1", "sub"}
 
     # Without the expander the walk follows context edges alone, and says so by reaching less.
@@ -420,11 +420,11 @@ def test_containment_expansion_is_confined_too(db):
     api.add_artifact_to_collection(db, "project", "doc-1")
 
     wide = cs.reach(db, ["org"], "read", within=cs.UNCONFINED,
-                    expand_containment=db_store.list_origin_descendants)
+                    expand_containment=db_store.list_cone_descendants)
     assert wide.ids == {"project", "doc-1"}
 
     confined = cs.reach(db, ["org"], "read", within={"org", "project"},
-                        expand_containment=db_store.list_origin_descendants)
+                        expand_containment=db_store.list_cone_descendants)
     assert confined.ids == {"project"}          # `doc-1` is outside the universe
 
 
@@ -541,7 +541,7 @@ def _grants_alone(db, user_id, action):
     ids = [g.resource_id for g in grants if g.resource_id and mask_of(g).allows(action)]
     if not ids:
         return set()
-    return set(ids) | set(db_store.list_origin_descendants(db, ids, action))
+    return set(ids) | set(db_store.list_cone_descendants(db, ids, action))
 
 
 def test_a_context_edge_does_not_widen_what_a_grant_reaches(db):
@@ -585,31 +585,20 @@ def test_a_grant_reaches_its_containment_cone_exactly_as_before(db):
     assert LightConeResolver(db).resolve("alice", "read") == {"org", "doc-1", "doc-1-a"}
 
 
-def test_the_resolver_confines_the_context_walk_to_the_grant_derived_set(db):
-    """Not asserted from the outside only: the universe the resolver HANDS the walk must be
-    exactly what grants authorize. A resolver that passed `UNCONFINED` and then filtered
-    would be relying on the filter alone."""
-    seen = {}
-
-    def fake_reach(_db, seeds, action, **kw):
-        seen["seeds"] = set(seeds)
-        seen["within"] = kw.get("within")
-        # A walk that lies and returns an id outside the universe still must not widen the
-        # answer — the resolver intersects rather than trusts.
-        return cs.ContextReach(frozenset({"smuggled"}), 1)
-
+def test_the_resolver_answers_with_the_grant_derived_set_and_walks_no_context_edge(db):
+    """The cone is exactly what grants authorize: the granted ids and their containment cone.
+    A context edge off it can add nothing, so the resolver does not walk the context lattice,
+    and a walk that would hand back an outside id is never asked."""
     from mantle.db import lattice_api as api
     _seed_grant(db, "alice", "org", can_read=True)
     api.add_artifact_to_collection(db, "org", "doc-1")
     _chain(db, "org", "project")
 
-    with patch.object(cs, "reach", side_effect=fake_reach):
+    with patch.object(cs, "reach", side_effect=AssertionError("the resolver walked the context lattice")):
         reached = LightConeResolver(db).resolve("alice", "read")
 
-    assert seen["within"] == {"org", "doc-1"}
-    assert seen["seeds"] == {"org", "doc-1"}
     assert reached == {"org", "doc-1"}
-    assert "smuggled" not in reached
+    assert "project" not in reached
 
 
 def test_the_resolver_attenuates_through_the_context_lattice(db):
@@ -631,16 +620,21 @@ def test_a_deny_grant_reaches_nothing_through_the_context_lattice_either(db):
     _chain(db, "org", "project", "doc")
     deny = GrantEntity(resource_id="org", grantee_type="user", grantee_id="alice",
                        granted_by="test", effect=GrantEntity.EFFECT_DENY, can_read=True)
-    with patch.object(db_store, "get_active_grants_for_grantee", return_value=[deny]):
+    with patch.object(db_store, "get_active_grants_for_grantee", return_value=[deny]), \
+            patch.object(db_store, "active_reach_grants", return_value=[deny]):
         assert LightConeResolver(db).resolve("alice", "read") == set()
 
     # The positive control: the same lattice, the same seed, an allow effect. It reaches its
     # own resource and stops — the context chain below `org` adds nothing. The grant read is
-    # patched rather than written, so the reach generation does not move: read uncached.
+    # patched rather than written, so the reach generation does not move: read uncached, with
+    # the grants held at that generation dropped.
+    from mantle.search.mantle import lightcone
+    lightcone._grants_held.pop(db.conn, None)
     allow = GrantEntity(resource_id="org", grantee_type="user", grantee_id="alice",
                         granted_by="test", effect=GrantEntity.EFFECT_ALLOW, can_read=True)
-    with patch.object(db_store, "get_active_grants_for_grantee", return_value=[allow]):
-        assert LightConeResolver(db).resolve_uncached("alice", "read") == {"org"}
+    with patch.object(db_store, "get_active_grants_for_grantee", return_value=[allow]), \
+            patch.object(db_store, "active_reach_grants", return_value=[allow]):
+        assert LightConeResolver(db).walk("alice", "read") == {"org"}
 
 
 def test_the_confined_walk_cannot_add_to_the_granted_set(db):
@@ -724,7 +718,7 @@ def test_the_sweep_would_catch_a_widening_walk(tmp_path):
 
     unconfined = cs.reach(d, bound, "read", within=cs.UNCONFINED,
                           authority=Mask.of(("read",)),
-                          expand_containment=db_store.list_origin_descendants)
+                          expand_containment=db_store.list_cone_descendants)
     assert not unconfined.ids <= bound
     assert {"outsider", "outsider-child", "outsider-doc"} <= set(unconfined.ids)
 

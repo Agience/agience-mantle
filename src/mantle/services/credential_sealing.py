@@ -1,4 +1,4 @@
-"""A shared credential is the persona's own resource (John, 2026-11-01).
+"""A shared credential is the persona's own resource.
 
 A credential's secret is sealed, when it is written, to the enrolled key of each persona that uses
 secrets (`USING_PERSONAS`), bound to the credential's id, and kept beside it (`persona_sealed`).

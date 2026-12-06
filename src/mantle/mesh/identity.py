@@ -30,7 +30,9 @@ def require(keys_dir) -> str:
 
     Returns the node id. The key file is checked for presence only; it is not read here."""
     nid = node_id()
-    if not keys_dir or not (Path(keys_dir) / "content.key").is_file():
+    from mantle.key_provider import key_ref
+
+    if not keys_dir or not key_ref(keys_dir, "content.key").is_file():
         raise MeshIdentityError(
             "no content.key in the keys volume: a mesh node needs its content key. "
             "Mount the keys volume (EMBER_STORE_KEYS_DIR); the mesh does not start without it.")

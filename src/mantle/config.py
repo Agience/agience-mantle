@@ -266,6 +266,18 @@ BASE_DIR = (
 )
 KEYS_DIR = Path(os.getenv("KEYS_DIR", str(BASE_DIR / ".data" / "keys")))
 
+
+def keys_dir() -> Path:
+    """This node's keys directory: `KEYS_DIR` from the environment, read at call time, else
+    `KEYS_DIR` above (`BASE_DIR/.data/keys` when unset).
+
+    Every reader of the service keyset (`instance.uuid`, `mantle.private.pem`, the authority
+    manifest, the seed loader's `{{file:...}}` templates) asks here, so the seed loader and peer
+    signing cannot look in different places. The environment is read at call time, so a value
+    set after import (`main.py` loads `.env` after import; tests set one per test) is the one used.
+    """
+    return Path(os.getenv("KEYS_DIR") or KEYS_DIR)
+
 #: The store's default location — the one SQLite file that is the lattice, when
 #: `MANTLE_LATTICE_PATH` is unset. Absolute, and derived from `BASE_DIR` exactly as `KEYS_DIR`
 #: above, the embeddings cache (`.data/mantle/`) and the SSE index (`.data/mantle-sse`,
@@ -367,7 +379,7 @@ OIDC_SCOPE: str = (os.getenv("MANTLE_OIDC_SCOPE") or "openid profile email").str
 # External OIDC IdPs whose tokens mantle verifies directly. JSON array via
 # AGIENCE_TRUSTED_ISSUERS; each entry {"issuer", "audience", "jwks_uri" | "jwks", "namespace"?,
 # "role"?}. Empty = platform-only. This is the seam that makes auth IdP-agnostic — Microsoft Entra,
-# Auth0, Okta. `services/oidc.py` verifies signature + iss + aud against the issuer's JWKS entirely
+# Auth0. `services/oidc.py` verifies signature + iss + aud against the issuer's JWKS entirely
 # locally, and derives a stable user id as uuid5(namespace, (issuer, sub)): an external user's
 # identity is computed, never fetched, so no identity service need be reachable.
 TRUSTED_ISSUERS: list = []
@@ -573,6 +585,29 @@ def authority_is_declared() -> bool:
     if (os.getenv("ORIGIN_URI") or "").strip():
         return True
     return _AUTHORITY_DECLARED_IN_STORE
+
+
+#: The setting that names an authority service (agience-authority) in Origin's place as this
+#: node's co-signer and holder of share 2. Unset by default: no service is named.
+AUTHORITY_SERVICE_SETTING = "MANTLE_AUTHORITY_SERVICE_URI"
+
+
+def authority_service_uri() -> str:
+    """The authority service this node names, or "" when it names none. Read at each call."""
+    return (os.getenv(AUTHORITY_SERVICE_SETTING) or "").strip().rstrip("/")
+
+
+def authority_named() -> bool:
+    """Does this node have an authority to call? An authority service is named
+    (`authority_service_uri`), or `ORIGIN_URI` is set and either an operator declared one
+    (`authority_is_declared`) or its value is not the Phase-1 default, which only a deliberate
+    setting changes. A node on the bare default calls no authority (OUTBOUND.md)."""
+    if authority_service_uri():
+        return True
+    uri = (globals().get("ORIGIN_URI") or "").strip()
+    if not uri:
+        return False
+    return authority_is_declared() or uri != _ORIGIN_URI_PHASE1_DEFAULT
 
 
 def declared_public_uri() -> str:

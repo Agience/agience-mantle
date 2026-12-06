@@ -25,7 +25,8 @@ content-key path.
 
 So `principal_secret(create=False)` is the default, a read never creates, and an absent secret
 yields the legacy id with `blinded=False` reported — never a freshly-minted salt, and never a
-silent one.
+silent one. A secret file of the wrong length (empty or truncated) is refused with an error
+naming it, never read as absent: that would fall back to cleartext ids on this node alone.
 
 ## What this does not fix — the object layout
 
@@ -56,22 +57,24 @@ def principal_secret(keys_dir, *, create: bool = False) -> Optional[bytes]:
     """The per-principal blinding secret, shared across this person's devices.
 
     Provisioning a new device means copying this file, not generating one — same as `content.key`.
+    None when there is no file. A file of the wrong length raises `ValueError` naming it: an
+    empty or truncated secret is a fault to repair, not an absent one.
     """
-    p = Path(keys_dir) / SECRET_FILENAME
+    from mantle.key_provider import key_ref, write_key
+
+    p = key_ref(keys_dir, SECRET_FILENAME)
     if p.is_file():
-        raw = p.read_bytes()
+        raw = p.read_bytes()                    # binary — never strip
         if len(raw) != SECRET_BYTES:
-            return None
+            raise ValueError(
+                "%s is %d bytes; a principal secret is %d. Copy it again from another of this "
+                "person's devices, or remove it deliberately to re-key"
+                % (p, len(raw), SECRET_BYTES))
         return raw
     if not create:
         return None
-    Path(keys_dir).mkdir(parents=True, exist_ok=True)
     secret = os.urandom(SECRET_BYTES)
-    p.write_bytes(secret)
-    try:
-        p.chmod(0o600)
-    except (OSError, NotImplementedError):
-        pass
+    write_key(keys_dir, SECRET_FILENAME, secret)
     return secret
 
 
@@ -110,22 +113,18 @@ def provision_secret(keys_dir, secret_hex: str) -> bytes:
     secret = bytes.fromhex(secret_hex.strip())
     if len(secret) != SECRET_BYTES:
         raise ValueError("a principal secret is %d bytes; got %d" % (SECRET_BYTES, len(secret)))
-    p = Path(keys_dir) / SECRET_FILENAME
-    if p.is_file():
-        existing = p.read_bytes()               # binary — never strip (see principal_secret)
-        if existing and existing != secret:
+    from mantle.key_provider import write_key
+
+    existing = principal_secret(keys_dir)       # raises on a file of the wrong length
+    if existing is not None:
+        if existing != secret:
             raise ValueError(
                 "refusing to overwrite a DIFFERENT principal.secret — that would re-key every cell "
                 "this node routes to. Remove it deliberately if a re-key is intended. "
                 "(existing fp=%s, offered fp=%s)"
                 % (_fingerprint(existing), _fingerprint(secret)))
         return secret
-    Path(keys_dir).mkdir(parents=True, exist_ok=True)
-    p.write_bytes(secret)
-    try:
-        p.chmod(0o600)
-    except (OSError, NotImplementedError):
-        pass
+    write_key(keys_dir, SECRET_FILENAME, secret)
     return secret
 
 
@@ -208,7 +207,7 @@ def remaining_leak() -> dict:
              "leak": "{prefix}/{principal}/{collection}/{cluster}.cell still carries all three "
                      "fields in cleartext in the STORAGE KEY",
              "why_not_fixed": "changing the object layout is a data migration; the fleet is under "
-                              "a freeze (QUIESCED-FOR-MIGRATION.md). John's call.",
+                              "a freeze (QUIESCED-FOR-MIGRATION.md). A product decision.",
              "note": "parse_cell_key is INVERTIBLE by design and cannot be, once keys are blinded — "
                      "a node computes forward from its own secret and never needs to invert."},
             {"where": "mesh directory / manifests",

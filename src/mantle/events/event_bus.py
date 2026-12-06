@@ -332,9 +332,17 @@ class EventFilter:
     #: `Event.subscribers` names one of them. Set by the server for a socket's `@default`
     #: subscription, never decoded from a client.
     subscribers: Tuple[str, ...] = ()
+    #: Only events about these artifacts.
+    artifact_ids: Optional[Tuple[str, ...]] = None
+    #: A set (`events.sets`): the recall filter syntax over the artifact an event describes. It is
+    #: not judged here: an artifact that leaves the set no longer matches it, so whether an event
+    #: enters, changes in or leaves the set is judged against the subscription's own membership.
+    where: Optional[str] = None
 
     def matches(self, event: Event) -> bool:
         if self.subscribers and not set(self.subscribers) & set(event.subscribers):
+            return False
+        if self.artifact_ids and event.artifact_id not in self.artifact_ids:
             return False
         if self.container_id:
             # Container match is the propagation rule in one line: an event matches a container
@@ -362,6 +370,10 @@ class EventFilter:
                 out[key] = value
         if self.event_names:
             out["event_names"] = list(self.event_names)
+        if self.artifact_ids:
+            out["artifact_ids"] = list(self.artifact_ids)
+        if self.where:
+            out["where"] = self.where
         return out
 
     @classmethod
@@ -374,11 +386,16 @@ class EventFilter:
         names_raw = raw.get("event_names")
         names = [str(n) for n in names_raw if isinstance(n, str)] \
             if isinstance(names_raw, (list, tuple)) else None
+        ids_raw = raw.get("artifact_ids")
+        ids = tuple(str(i) for i in ids_raw if isinstance(i, str) and i) if isinstance(ids_raw, (list, tuple)) else ()
+        where = raw.get("where")
         return cls(
             container_id=raw.get("container_id") or None,
             artifact_id=raw.get("artifact_id") or None,
             content_type=raw.get("content_type") or None,
             event_names=names or None,
+            artifact_ids=ids or None,
+            where=(where.strip() or None) if isinstance(where, str) else None,
         )
 
 
@@ -653,6 +670,34 @@ def publish_event_sync(event: Event) -> None:
     asyncio.run_coroutine_threadsafe(_distribute(event), _loop)
 
 
+def publish_event_in(conn: Any, event: Event) -> None:
+    """`publish_event_sync` for an event that announces a write still open on `conn`.
+
+    The event is addressed and logged inside that write, just before it commits, so its log row
+    commits with the write or not at all, and the log's order is the order the writes commit in.
+    It is distributed once the write commits. A no-op if the loop is not yet available, as
+    `publish_event_sync` is.
+    """
+    if _loop is None or _loop.is_closed():
+        return
+
+    def log() -> None:
+        try:
+            _address_and_log(event)
+        except Exception:
+            # A failed emit never breaks the write that made it.
+            logger.warning("event %s could not be addressed and logged", event.name,
+                           exc_info=True)
+            return
+        conn.after_commit(distribute)
+
+    def distribute() -> None:
+        if _loop is not None and not _loop.is_closed():
+            asyncio.run_coroutine_threadsafe(_distribute(event), _loop)
+
+    conn.before_commit(log)
+
+
 def _extract_artifact_fields(data: Dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
     """Best-effort extraction of (artifact_id, content_type) from a service-layer
     payload of shape `{artifact: {...}}` or `{artifact_id: "..."}`."""
@@ -683,11 +728,13 @@ def emit_artifact_event_sync(
     *,
     actor_id: Optional[str] = None,
     subscribers: Tuple[str, ...] = (),
+    conn: Any = None,
 ) -> None:
     """Convenience helper for service-layer and write-path code.
 
     Constructs an `Event` with extracted artifact_id / content_type and publishes it through the
-    thread-safe path. Together with :func:`publish_event` this is the public seam: both are
+    thread-safe path, or, given the `conn` whose open write it announces, in that write
+    (`publish_event_in`). Together with :func:`publish_event` this is the public seam: both are
     supported API, both are covered by `tests/test_event_bus_semantics.py` § "Direct emit is the
     public seam", and neither is a shortcut around anything — they are the same publish.
     """
@@ -701,7 +748,10 @@ def emit_artifact_event_sync(
         actor_id=actor_id,
         subscribers=tuple(subscribers),
     )
-    publish_event_sync(event)
+    if conn is not None:
+        publish_event_in(conn, event)
+    else:
+        publish_event_sync(event)
 
 
 # ---------------------------------------------------------------------------
@@ -877,6 +927,25 @@ class Cursor:
         marks[str(origin)] = max(int(seq), marks.get(str(origin), 0))
         return Cursor.of(marks)
 
+    def joined(self, other: Any) -> "Cursor":
+        """This cursor moved forward over every position *other* names: per origin, the larger."""
+        cursor = self
+        for origin, seq in Cursor.parse(other).marks:
+            cursor = cursor.advanced(origin, seq)
+        return cursor
+
+
+class Batch(list):
+    """The events a read returns, and how far it read: `scanned` is the cursor moved over every row
+    the read looked at, matched or dropped by its filter, and `rows` is how many it looked at. A
+    reader that resumes from `scanned` neither reads a dropped row again nor skips an unread one."""
+
+    def __init__(self, events: Iterable[Event] = (), *, scanned: Optional["Cursor"] = None,
+                 rows: int = 0) -> None:
+        super().__init__(events)
+        self.scanned = scanned if scanned is not None else Cursor()
+        self.rows = rows
+
 
 class EventLog:
     """The append-only change log, ordered by `(origin, seq)` — the durable half of the bus.
@@ -955,14 +1024,18 @@ class EventLog:
     # -- read --------------------------------------------------------------------------
 
     def read_since(self, cursor: Any, *, event_filter: Optional[EventFilter] = None,
-                   limit: int = 500) -> List[Event]:
-        """Events strictly after *cursor*, in `(origin, seq)` order, at most *limit* of them.
+                   limit: int = 500) -> "Batch":
+        """Events strictly after *cursor*, in `(origin, seq)` order, from at most *limit* rows.
 
         Strictly after, so acking a cursor and resuming from it cannot redeliver the acked event —
         the one redelivery at-least-once still permits is the one where the consumer never got to
         ack. Filtering is applied after the read rather than pushed into SQL for the glob cases,
         since `event_names` is fnmatch and SQL has no equivalent; the indexed columns still narrow
         the scan.
+
+        So a page of rows can hold no event the filter keeps. The `Batch` says how far the read
+        went (`scanned`, `rows`): a reader resumes from `scanned`, and is caught up only when a read
+        looks at no rows at all, never merely when it returns no events.
         """
         cur = Cursor.parse(cursor)
         marks = cur.to_dict()
@@ -981,8 +1054,9 @@ class EventLog:
                f"{where} ORDER BY _origin, _seq LIMIT ?")
         rows = self.conn.read().execute(sql, (*params, max(1, int(limit)))).fetchall()
 
-        out: List[Event] = []
+        out = Batch(scanned=cur, rows=len(rows))
         for row in rows:
+            out.scanned = out.scanned.advanced(str(row[0]), int(row[1]))
             event = self._row_to_event(row)
             if event_filter is not None and not event_filter.matches(event):
                 continue

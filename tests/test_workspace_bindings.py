@@ -14,6 +14,28 @@ from mantle.services import workspace_service as ws_svc
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _reaches_from(grants):
+    """`workspace_service._reaches_for` answered from *grants* on the node itself: a deny for the
+    action refuses, else an allow for it reaches."""
+    from mantle.entities.grant import grant_is_deny
+
+    def reaches(db, user_id, node_id, action):
+        flag = "can_" + action
+        if any(grant_is_deny(g) and getattr(g, flag, False) is True for g in grants):
+            return False
+        return any(not grant_is_deny(g) and getattr(g, flag, False) is True for g in grants)
+    return reaches
+
+
+def _reaches_via(seek):
+    """`_reaches_from` over the grants *seek* gives for the node, a stand-in for the old
+    per-resource grant read."""
+    def reaches(db, user_id, node_id, action):
+        return _reaches_from(list(seek(db, grantee_id=user_id, resource_id=node_id)))(
+            db, user_id, node_id, action)
+    return reaches
+
+
 def _col(owner: str = "user-1", cid: str = "col-1") -> CollectionEntity:
     return CollectionEntity(id=cid, name="Bound Col", created_by=owner)
 
@@ -40,8 +62,9 @@ class TestSetBinding:
         ws = _ws()
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", return_value=ws),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", return_value=[MagicMock(can_read=True, can_update=True, can_create=True,
-                                                   can_delete=True, can_add=True, effect="allow")]),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_from([MagicMock(can_read=True, can_update=True, can_create=True,
+                                                   can_delete=True, can_add=True, effect="allow")])),
             patch("mantle.services.workspace_service.store.update_collection", return_value=None),
             patch("mantle.services.workspace_service.event_bus") as mock_bus,
         ):
@@ -61,8 +84,9 @@ class TestSetBinding:
         ws = _ws()
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", return_value=ws),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", return_value=[MagicMock(can_read=True, can_update=True, can_create=True,
-                                                   can_delete=True, can_add=True, effect="allow")]),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_from([MagicMock(can_read=True, can_update=True, can_create=True,
+                                                   can_delete=True, can_add=True, effect="allow")])),
             patch("mantle.services.workspace_service.store.update_collection", return_value=None),
             patch("mantle.services.workspace_service.event_bus"),
         ):
@@ -97,8 +121,9 @@ class TestClearBinding:
         ws = _ws_with_bindings({"memory": {"artifact_id": "col-1"}})
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", return_value=ws),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", return_value=[MagicMock(can_read=True, can_update=True, can_create=True,
-                                                   can_delete=True, can_add=True, effect="allow")]),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_from([MagicMock(can_read=True, can_update=True, can_create=True,
+                                                   can_delete=True, can_add=True, effect="allow")])),
             patch("mantle.services.workspace_service.store.update_collection") as mock_update,
             patch("mantle.services.workspace_service.event_bus") as mock_bus,
         ):
@@ -115,8 +140,9 @@ class TestClearBinding:
         ws = _ws()
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", return_value=ws),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", return_value=[MagicMock(can_read=True, can_update=True, can_create=True,
-                                                   can_delete=True, can_add=True, effect="allow")]),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_from([MagicMock(can_read=True, can_update=True, can_create=True,
+                                                   can_delete=True, can_add=True, effect="allow")])),
             patch("mantle.services.workspace_service.store.update_collection") as mock_update,
             patch("mantle.services.workspace_service.event_bus") as mock_bus,
         ):
@@ -140,8 +166,9 @@ class TestResolveBindingArtifactIdKey:
         col = _col(cid="col-new")
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else col),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", return_value=[MagicMock(can_read=True, can_update=True, can_create=True,
-                                                   can_delete=True, can_add=True, effect="allow")]),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_from([MagicMock(can_read=True, can_update=True, can_create=True,
+                                                   can_delete=True, can_add=True, effect="allow")])),
         ):
             result = ws_svc.resolve_binding(db, "user-1", "ws-1", "memory")
         assert result == "col-new"
@@ -152,8 +179,9 @@ class TestResolveBindingArtifactIdKey:
         ws = _ws_with_bindings({"memory": {"collection_id": "col-legacy"}})
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", return_value=ws),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", return_value=[MagicMock(can_read=True, can_update=True, can_create=True,
-                                                   can_delete=True, can_add=True, effect="allow")]),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_from([MagicMock(can_read=True, can_update=True, can_create=True,
+                                                   can_delete=True, can_add=True, effect="allow")])),
         ):
             result = ws_svc.resolve_binding(db, "user-1", "ws-1", "memory")
         assert result is None
@@ -171,8 +199,9 @@ class TestResolveBindingMulti:
         ws = _ws_with_bindings({"target_collections": {"artifact_ids": ["c1", "c2"]}})
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else _col(cid=cid)),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", return_value=[MagicMock(can_read=True, can_update=True, can_create=True,
-                                                   can_delete=True, can_add=True, effect="allow")]),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_from([MagicMock(can_read=True, can_update=True, can_create=True,
+                                                   can_delete=True, can_add=True, effect="allow")])),
         ):
             result = ws_svc.resolve_binding_multi(db, "user-1", "ws-1", "target_collections")
         assert result == ["c1", "c2"]
@@ -197,7 +226,8 @@ class TestResolveBindingMulti:
 
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=_get_col),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", side_effect=_grants),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_via(_grants)),
         ):
             result = ws_svc.resolve_binding_multi(db, "user-1", "ws-1", "target_collections")
         assert result == ["c2"]
@@ -207,8 +237,9 @@ class TestResolveBindingMulti:
         ws = _ws()
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", return_value=ws),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", return_value=[MagicMock(can_read=True, can_update=True, can_create=True,
-                                                   can_delete=True, can_add=True, effect="allow")]),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_from([MagicMock(can_read=True, can_update=True, can_create=True,
+                                                   can_delete=True, can_add=True, effect="allow")])),
         ):
             result = ws_svc.resolve_binding_multi(db, "user-1", "ws-1", "target_collections")
         assert result == []
@@ -225,8 +256,9 @@ class TestResolveBindingMulti:
 
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=_get_col),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", return_value=[MagicMock(can_read=True, can_update=True, can_create=True,
-                                                   can_delete=True, can_add=True, effect="allow")]),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_from([MagicMock(can_read=True, can_update=True, can_create=True,
+                                                   can_delete=True, can_add=True, effect="allow")])),
         ):
             result = ws_svc.resolve_binding_multi(db, "user-1", "ws-1", "target_collections", step_context=step_ctx)
         assert result == ["step-c1"]

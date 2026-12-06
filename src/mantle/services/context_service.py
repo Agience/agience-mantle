@@ -92,7 +92,7 @@ lookup per hop and no fixpoint.
 Termination and bounds
 ======================
 A context's context is recursive, so the walk needs a root and a cycle guard. Both already
-exist in this store's idiom and both are reused: `seen` (as `list_origin_descendants` and
+exist in this store's idiom and both are reused: `seen` (as `list_cone_descendants` and
 `GraphStore.descendants` use it) makes a cycle terminate rather than hang, and
 :func:`context_root` walks the origin chain the way `lattice_api.get_origin_root` does.
 
@@ -161,7 +161,7 @@ class _Unconfined:
 #: neither choice is made by accident.
 UNCONFINED = _Unconfined()
 
-#: What `expand_containment` must look like. `lattice_api.list_origin_descendants` is the
+#: What `expand_containment` must look like. `lattice_api.list_cone_descendants` is the
 #: implementation; it is a parameter rather than a direct call so that a caller can walk the
 #: context lattice alone, and so tests can watch exactly when containment is consulted.
 ContainmentExpander = Callable[[Any, List[str], str], Iterable[str]]
@@ -170,7 +170,7 @@ ContainmentExpander = Callable[[Any, List[str], str], Iterable[str]]
 class ContextReach(NamedTuple):
     """What a walk reached, and how many hops it took to saturate."""
 
-    #: Nodes reached, seeds EXCLUDED — the same contract as `list_origin_descendants`.
+    #: Nodes reached, seeds EXCLUDED — the same contract as `list_cone_descendants`.
     ids: frozenset
     #: The hop count at saturation: hops that admitted at least one new node. The next hop
     #: admitted none, which is what ended the walk.
@@ -195,7 +195,7 @@ def set_context(db: Any, node_id: str, context_id: str, *,
 
     `is_origin=False` writes a *reference* — the node is in that context for navigation and
     naming, and no authority flows through it. :func:`reach` refuses to walk it, for the same
-    reason `list_origin_descendants` refuses to walk a non-origin containment link: otherwise
+    reason `list_cone_descendants` refuses to walk a non-origin containment link: otherwise
     naming someone else's artifact as sitting in your context would be a way to acquire
     authority over it.
 
@@ -237,7 +237,7 @@ def _edges(db: Any, node_id: str, direction: str) -> List[Dict[str, Any]]:
     predates :data:`CONTEXT_LABEL` still reads correctly instead of raising.
 
     A read that fails yields nothing rather than propagating. That is the contract
-    `list_origin_descendants` already keeps on this path, and it is the fail-closed direction:
+    `list_cone_descendants` already keeps on this path, and it is the fail-closed direction:
     an unreadable edge withholds reach, it never grants it.
     """
     graph = getattr(db, "graph", None)
@@ -359,7 +359,7 @@ def reach(db: Any, seeds: Iterable[str], action: str, *,
     universe is caught by nothing.
 
     Returns a :class:`ContextReach`. Seeds are excluded from `ids`, matching
-    `list_origin_descendants`, so the two results union cleanly — and when *within* is the
+    `list_cone_descendants`, so the two results union cleanly — and when *within* is the
     caller's own authorized set, that union is provably the set it started with.
     """
     if action not in ACTIONS:
@@ -409,7 +409,7 @@ def reach(db: Any, seeds: Iterable[str], action: str, *,
     reached: Set[str] = set()
     depth = 0
 
-    #: What a containment-expanded node's authority is *known* to be. `list_origin_descendants`
+    #: What a containment-expanded node's authority is *known* to be. `list_cone_descendants`
     #: returns ids, having already pruned on the action, so this is exactly what it told us —
     #: no more. It is not a widening: see the module docstring on why the carried mask cannot
     #: change a later prune the edge does not already make.

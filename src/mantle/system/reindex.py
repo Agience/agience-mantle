@@ -42,8 +42,9 @@ NOT_INDEXED_NAMED = 500
 SETTING = "search.reindex.generation"
 
 
-def reindex_as_owners(db) -> dict:
-    """Index every live artifact again, as a principal whose grants reach it. Returns the counts.
+def reindex_as_owners(db, pace=None) -> dict:
+    """Index every live artifact again, as a principal whose grants reach it, one artifact per
+    tick of `pace` (`mantle.system.pace`) when given. Returns the counts.
 
     Grants are keys: an artifact is read, and its index entries written, under keys issued only to a
     principal its grants reach, and the platform's own principal holds no grant to a person's
@@ -145,6 +146,8 @@ def reindex_as_owners(db) -> dict:
         return "skipped" if outcome.wrote_nothing else "indexed"
 
     for raw in db.artifacts.list_artifacts():
+        if pace is not None:
+            pace.tick()
         owners = candidates(raw) if isinstance(raw, dict) else []
         if not owners:
             counts["ownerless"] += 1
@@ -206,9 +209,14 @@ def main() -> int:
     from mantle.services.dependencies import get_store_db
     from mantle.services.platform_settings_service import settings
 
+    from mantle.system.pace import Pace
+
     db = next(get_store_db())
     settings.load_all(db)
-    result = reindex_once(db, settings, check=args.check)
+    pace = Pace.from_env("reindex")
+    with pace.writes(db):
+        result = reindex_once(db, settings, check=args.check,
+                              rebuild=lambda: reindex_as_owners(db, pace=pace))
     named = result.pop("not_indexed", [])
     for entry in named:
         logger.info("  not indexed: %s (%s)", entry["id"], entry["reason"])

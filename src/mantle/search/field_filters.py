@@ -30,7 +30,7 @@ the caller cannot see.
 This module is also the parser's grammar. `word:value` is a filter only when `word` is a field
 named here, and `is_filter_field` is the one place that question is answered — `query_parser`
 asks it rather than carrying a roster of its own. Everything else is an ordinary search term, so
-`https://example.com`, `3:30`, `C:\\Users\\example` and `16:9` search rather than fail. One roster
+`https://example.com`, `3:30`, `C:/example` and `16:9` search rather than fail. One roster
 for both readings is the whole point: a list the parser kept in step by hand would eventually
 call something a field that nothing here can resolve, which is the shape of bug this replaces.
 
@@ -169,17 +169,21 @@ class _Field:
     filters a query carries, and not at all when none does. Every reader takes `(doc, ctx)` —
     including the ones that ignore `ctx` — so there is one reader signature rather than two
     kinds of reader for a caller to keep straight.
+
+    `sealed` marks a field that is content and sealed at rest (title, description, tags): the
+    predicate opens the doc (`_opened`) only when one of these is read.
     """
 
-    __slots__ = ("read", "ordered", "needs_context", "families")
+    __slots__ = ("read", "ordered", "needs_context", "families", "sealed")
 
     def __init__(self, read: Callable[[dict, dict], Any], *,
                  ordered: bool = False, needs_context: bool = False,
-                 families: bool = False) -> None:
+                 families: bool = False, sealed: bool = False) -> None:
         self.read = read
         self.ordered = ordered
-        self.needs_context = needs_context
+        self.needs_context = needs_context or sealed
         self.families = families
+        self.sealed = sealed
 
 
 FILTERABLE_FIELDS: Dict[str, _Field] = {
@@ -188,9 +192,9 @@ FILTERABLE_FIELDS: Dict[str, _Field] = {
     "collection_id": _Field(lambda d, c: d.get("collection_id")),
     "content_type":  _Field(lambda d, c: d.get("content_type"), families=True),
     "owner_id":      _Field(lambda d, c: d.get("created_by")),
-    "title":         _Field(_title, needs_context=True),
-    "description":   _Field(_description, needs_context=True),
-    "tags":          _Field(_tags, needs_context=True),
+    "title":         _Field(_title, sealed=True),
+    "description":   _Field(_description, sealed=True),
+    "tags":          _Field(_tags, sealed=True),
     "created_at":    _Field(lambda d, c: d.get("created_time"), ordered=True),
     "updated_at":    _Field(lambda d, c: d.get("modified_time"), ordered=True),
 }
@@ -224,6 +228,21 @@ REFUSED_FIELDS: Dict[str, str] = {
 }
 
 
+#: The prefix of a field read from one key of the artifact's `context`: `context.role:dev` holds
+#: when `context.role` is `dev`. Any key is filterable this way, with no roster to keep. Context
+#: keys are content and sealed at rest, so the doc is opened for them as for `title`; a reader the
+#: key service will not serve sees the key as absent, and it matches nothing.
+CONTEXT_PREFIX = "context."
+
+
+def _context_field(field: str) -> Optional[_Field]:
+    """The reader of a `context.<key>` field, or None when field is not one."""
+    key = field[len(CONTEXT_PREFIX):] if field.startswith(CONTEXT_PREFIX) else ""
+    if not key or "." in key:
+        return None
+    return _Field(lambda d, c: c.get(key), sealed=True)
+
+
 #: Shared empty mapping for the no-context-filter case, so the common path allocates
 #: nothing. Never mutated — every reader only reads.
 _NO_CONTEXT: Dict[str, Any] = {}
@@ -255,7 +274,7 @@ def is_filter_field(word: str) -> bool:
     Aliases resolve first, so `type` is a field because `content_type` is.
     """
     field = _canonical(word.lower())
-    return field in FILTERABLE_FIELDS or field in REFUSED_FIELDS
+    return field in FILTERABLE_FIELDS or field in REFUSED_FIELDS or _context_field(word) is not None
 
 
 def _as_list(value: Any) -> List[str]:
@@ -310,7 +329,7 @@ def _validate(filt: FieldFilter) -> _Field:
             % (filt.field, REFUSED_FIELDS[field], ", ".join(filterable_field_names()))
         )
 
-    spec = FILTERABLE_FIELDS.get(field)
+    spec = FILTERABLE_FIELDS.get(field) or _context_field(filt.field)
     if spec is None:
         # Unreachable from a query string — `is_filter_field` is what the parser tests, so a
         # word that is not a field never becomes a `FieldFilter` at all. It stands for the
@@ -357,8 +376,27 @@ def _opened(doc: dict) -> dict:
     return opened
 
 
+def _with_members(spec: _Field, filt: FieldFilter,
+                  members: Callable[[str], Iterable[str]]) -> _Field:
+    """The `tags` reader for one filter, also naming each group the filter names that holds the
+    doc's root through a membership edge (`members(group id)`: its member root ids), read once
+    per group here and not per doc. A tag set on create is such an edge, not the origin parent."""
+    if filt.operator is FieldOperator.EXACT:
+        values = [filt.value]
+    else:
+        values = [v.strip() for v in filt.value.split(",") if v.strip()]
+    held = {v: frozenset(str(r) for r in (members(v) or ())) for v in values}
+
+    def read(doc: dict, ctx: dict) -> Any:
+        root = str(doc.get("root_id") or doc.get("id") or doc.get("_key") or "")
+        return _as_list(spec.read(doc, ctx)) + [v for v, roots in held.items() if root in roots]
+
+    return _Field(read, needs_context=spec.needs_context, sealed=spec.sealed)
+
+
 def compile_filters(
     filters: Iterable[FieldFilter],
+    members: Optional[Callable[[str], Iterable[str]]] = None,
 ) -> Optional[Callable[[dict], bool]]:
     """Validate every filter and return one predicate over a raw artifact doc.
 
@@ -381,13 +419,17 @@ def compile_filters(
     the value lists it compares.
     """
     specs = [(_validate(f), f) for f in filters]
+    if members is not None:
+        specs = [(_with_members(spec, f, members) if spec is FILTERABLE_FIELDS["tags"] else spec, f)
+                 for spec, f in specs]
     if not specs:
         return None
     # Decided once, so the per-doc path carries no branch for it.
     wants_context = any(spec.needs_context for spec, _ in specs)
+    wants_open = any(spec.sealed for spec, _ in specs)
 
     def predicate(doc: dict) -> bool:
-        if wants_context:
+        if wants_open:
             doc = _opened(doc)
         ctx = parse_context(doc) if wants_context else _NO_CONTEXT
         for spec, filt in specs:

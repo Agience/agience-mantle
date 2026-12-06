@@ -30,6 +30,12 @@ in memory for the suite; this is the same set, on disk, for a human.
 | `mantle.public.pem` | — | the public half, so the JWK below can be re-derived by hand |
 | `instance.uuid` | `services/peer_signing.get_instance_namespace` | the namespace host and system-principal ids are derived from |
 | `authority.manifest.json` | `services/oidc._read_authority_manifest` | inline JWKS for the trust anchors this node verifies against |
+| `content.key` | `shard/content._content_key`, `db/backend` | the content cipher: every stored blob, cached object and mesh segment |
+
+Every secret file is written 0600, and the keys directory, with each directory this creates on
+the way to it, is 0700 (`mantle.key_files`). The server refuses to start while any secret file is
+readable by others. `KEYS.md` names what each key protects, what a leak exposes and how to rotate
+it.
 
 Only the anchor this node can actually speak for — `mantle` — goes into the manifest. An entry for
 a peer would mean asserting a public key for a service whose private key is elsewhere, which is a
@@ -62,7 +68,6 @@ import hashlib
 import json
 import os
 import secrets
-import stat
 import sys
 import uuid
 from pathlib import Path
@@ -86,6 +91,7 @@ _KEYSET = (
     "mantle.public.pem",
     "instance.uuid",
     "authority.manifest.json",
+    "content.key",
 )
 
 #: This component's name in the ownership marker. Four of the six files above are NOT
@@ -107,6 +113,7 @@ _SHARED_NAMES = (
     "inbound_nonce.secret",
     "instance.uuid",
     "authority.manifest.json",
+    "content.key",
 )
 
 
@@ -241,15 +248,13 @@ def _fernet_key() -> str:
 
 
 def _write(path: Path, text: str, *, private: bool) -> None:
-    """Write one key file, owner-readable where the platform enforces file modes.
-
-    The mode is set before the content is written, so the secret is never briefly world-readable.
-    Windows ignores the group/other bits; that is a property of the platform, not a failure here,
-    and a dev keyset is not the place to emulate POSIX permissions.
-    """
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    mode = stat.S_IRUSR | stat.S_IWUSR if private else 0o644
-    fd = os.open(path, flags, mode)
+    """Write one key file: a secret 0600 from the moment it exists, also over an existing file
+    (`key_files.write_secret`); public material 0644. Windows ignores the group/other bits."""
+    if private:
+        from mantle.key_files import write_secret
+        write_secret(path, text.encode("utf-8"))
+        return
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)
 
@@ -295,6 +300,8 @@ def build_keyset(*, issuer: str, node_uri: str) -> dict:
         # instance — reusing another node's namespace would make the two claim the same host id.
         "instance.uuid": (str(uuid.uuid4()) + "\n", False),
         "authority.manifest.json": (json.dumps(manifest, indent=2) + "\n", False),
+        # The content cipher's primary key, the Fernet key `shard/content._content_key` reads.
+        "content.key": (_fernet_key() + "\n", True),
     }
 
 
@@ -405,7 +412,22 @@ def main(argv: list | None = None) -> int:
             print("    %s%s" % (name, marker))
         return 0
 
-    keys_dir.mkdir(parents=True, exist_ok=True)
+    # A server running on the store keeps writing under the keys it loaded, so a keyset written
+    # beneath it leaves the store under two keys. The lock is the one the server holds, found as
+    # the server finds its store: the shell, then the package's `.env`.
+    import mantle
+    from mantle import config
+    from mantle.services import server_lock
+    config.load_env(Path(mantle.__file__).resolve().parent.parent)
+    if server_lock.held_elsewhere():
+        print("A Mantle server holds %s: stop it, then run this again." % server_lock.default_path(),
+              file=sys.stderr)
+        print("Its keys stay in use while it runs, so a keyset written now would leave the store"
+              " under two keys.", file=sys.stderr)
+        return 1
+
+    from mantle.key_files import private_dir
+    private_dir(keys_dir)
     files = build_keyset(issuer=args.issuer, node_uri=node_uri)
 
     # The set is generated before the first write, so a failure part-way through generation cannot

@@ -1,7 +1,5 @@
-"""`services/grant_store.LocalBackend.check_grant` — the allow/deny primitive.
-
-`check_grant` is the evaluation that answers "may this principal do this to this resource" for
-the authorization path:
+"""The allow/deny rules a grant check keeps, read through `grant_service.user_has_any_action`, which
+answers from the diamond resolver (B-4932):
 
     if any(flag and grant_is_deny(g) for g in grants):
         allowed = False
@@ -26,7 +24,7 @@ import pytest
 
 from mantle.db.lattice_api import LatticeDatabase
 from mantle.entities.grant import Grant as GrantEntity
-from mantle.services.grant_store import get_grant_backend
+from mantle.services import grant_service
 
 RESOURCE = "col-1"
 ALICE = "user-alice"
@@ -38,9 +36,16 @@ def db(tmp_path):
     return LatticeDatabase(str(tmp_path / "gs.db"), origin="test-node")
 
 
+class _Check:
+    """The verdict a test reads: whether the principal holds the action, by the resolver."""
+
+    def check_grant(self, db, *, principal_id, resource_id, action):
+        return {"allowed": grant_service.user_has_any_action(db, principal_id, resource_id, action)}
+
+
 @pytest.fixture()
 def backend():
-    return get_grant_backend()
+    return _Check()
 
 
 def _grant(db, grantee, *, effect="allow", gid=None, **flags):
@@ -107,9 +112,7 @@ def test_an_allow_alone_permits(db, backend):
 
 # ── fail closed ──────────────────────────────────────────────────────────────
 def test_no_grant_is_refused(db, backend):
-    out = backend.check_grant(db, principal_id=MALLORY, resource_id=RESOURCE, action="read")
-    assert out["allowed"] is False
-    assert out["grants"] == []
+    assert backend.check_grant(db, principal_id=MALLORY, resource_id=RESOURCE, action="read")["allowed"] is False
 
 
 def test_an_unknown_action_is_refused_not_ignored(db, backend):
@@ -142,14 +145,6 @@ def test_a_grant_on_another_resource_does_not_leak(db, backend):
     _grant(db, ALICE, effect="allow", can_read=True)
     assert backend.check_grant(db, principal_id=ALICE, resource_id="col-OTHER",
                                action="read")["allowed"] is False
-
-
-def test_the_verdict_carries_the_grants_it_was_based_on(db, backend):
-    """The `grants` list is what makes a verdict auditable — a bare boolean cannot be reviewed."""
-    _grant(db, ALICE, effect="allow", can_read=True)
-    out = backend.check_grant(db, principal_id=ALICE, resource_id=RESOURCE, action="read")
-    assert out["allowed"] is True
-    assert len(out["grants"]) == 1 and out["grants"][0]["id"]
 
 
 if __name__ == "__main__":

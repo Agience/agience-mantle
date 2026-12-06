@@ -22,7 +22,6 @@ would require the import this module avoids.
 """
 from __future__ import annotations
 
-import base64
 from typing import Any, Callable, Iterable, List, Optional, Set
 
 __all__ = ["LatticeLightcone", "LatticeKeyring"]

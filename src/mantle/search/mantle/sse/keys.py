@@ -58,10 +58,29 @@ class SseKeyProvider(Protocol):
 
 
 def _accepts_collection(provider: Any) -> bool:
+    """Does `provider.derive_sse_key` take `collection_id`? Read once per provider class: a search
+    asks it twice per collection it reaches, and reading the signature each time cost a reader of
+    thousands of collections a second."""
+    fn = getattr(provider, "derive_sse_key", None)
+    key = getattr(fn, "__func__", fn)
+    try:
+        held = _ACCEPTS.get(key)
+    except TypeError:                       # an unhashable stand-in: read it each time
+        return _reads_collection(fn)
+    if held is None:
+        held = _ACCEPTS[key] = _reads_collection(fn)
+    return held
+
+
+#: `_accepts_collection`'s answers, by the provider's `derive_sse_key` function.
+_ACCEPTS: "dict" = {}
+
+
+def _reads_collection(fn: Any) -> bool:
     import inspect
 
     try:
-        params = inspect.signature(provider.derive_sse_key).parameters
+        params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
     return "collection_id" in params or any(

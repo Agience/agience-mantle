@@ -15,7 +15,7 @@ The second fix defeated a different gate. Building the whole body in a helper ma
 `return _deleted(...)`, and `test_response_envelopes_match_the_handlers` reads `return {...}`
 LITERALS out of each handler, refusing any documented envelope it cannot read — *"nothing can check
 what it promises"*. That rule is right. So the literal lives at the return site and only the
-sanitising is shared: `_delete_counts` returns two integers and nothing else can cross.
+sanitising is shared: `_delete_counts` returns named integers and nothing else can cross.
 """
 from __future__ import annotations
 
@@ -27,8 +27,17 @@ from mantle.routers.artifacts_router import DeleteArtifactResponse, _delete_coun
 from mantle.services import workspace_service as ws_svc
 
 
+_NOTHING = {"members": 0, "blobs": 0, "versions": 0, "embeddings": 0, "edges": 0,
+            "index_entries": 0}
+
+
 def test_the_counts_are_read_from_the_service_result():
-    assert _delete_counts({"detached": 3, "destroyed": 7, "refused": 2}) == (3, 7, 2)
+    erased = {"destroyed": {"blobs": 3, "versions": 3, "embeddings": 1, "edges": 2,
+                            "index_entries": 9},
+              "kept": {"shared_blobs": 1}}
+    assert _delete_counts({"detached": 3, "destroyed": 7, "refused": 2, "erased": erased}) == (
+        3, {"members": 7, "blobs": 3, "versions": 3, "embeddings": 1, "edges": 2,
+            "index_entries": 9}, 2, {"shared_blobs": 1})
 
 
 @pytest.mark.parametrize("hostile", [
@@ -36,17 +45,19 @@ def test_the_counts_are_read_from_the_service_result():
     None,                                                      # a callee that returns nothing
     "not a dict",
     {"detached": "3", "destroyed": None, "refused": []},       # right keys, wrong types
+    {"erased": {"destroyed": {"blobs": "3", "content": "secret"}, "kept": "x"}},
 ])
-def test_only_two_integers_can_cross_the_boundary(hostile):
+def test_only_named_integers_can_cross_the_boundary(hostile):
     got = _delete_counts(hostile)
-    assert all(isinstance(v, int) for v in got), got
-    assert got == (0, 0, 0)
+    assert got == (0, _NOTHING, 0, {"shared_blobs": 0}), got
 
 
 def test_the_declared_model_carries_the_counts():
     """A field a caller receives and cannot find in the spec is not a contract."""
     assert set(DeleteArtifactResponse.model_fields) >= {"id", "deleted", "detached",
-                                                       "destroyed", "refused"}
+                                                       "destroyed", "refused", "kept", "remains"}
+    destroyed = DeleteArtifactResponse.model_fields["destroyed"].annotation
+    assert set(destroyed.model_fields) == set(_NOTHING)
 
 
 def test_a_cascade_counts_destroyed_and_a_detach_counts_detached():
@@ -63,13 +74,13 @@ def test_a_cascade_counts_destroyed_and_a_detach_counts_detached():
                   return_value=("c-1", 0)),
             patch("mantle.services.workspace_service.store.count_other_containers_for_root",
                   return_value=others),
-            patch("mantle.services.workspace_service.store.delete_artifacts_by_root"),
-            patch("mantle.services.workspace_service.store.remove_all_edges_for_root"),
+            patch.object(ws_svc, "erase_artifact", return_value={}),
             patch("mantle.services.workspace_service.store.remove_artifact_from_collection"),
             patch("mantle.search.ingest.pipeline_unified.delete_artifact_from_index"),
             patch.object(ws_svc, "_emit_event"),
         ):
-            return ws_svc._delete_or_detach_members(db, "c-1", "u-1", rows, cascade=cascade)
+            got = ws_svc._delete_or_detach_members(db, "c-1", "u-1", rows, cascade=cascade)
+            return {k: got[k] for k in ("detached", "destroyed", "refused")}
 
     assert _run(True, 0) == {"detached": 0, "destroyed": 2, "refused": 0}, "sole-contained members are destroyed"
     assert _run(True, 1) == {"detached": 2, "destroyed": 0, "refused": 0}, "members with another home are evicted"

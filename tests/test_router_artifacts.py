@@ -95,7 +95,7 @@ def _artifact_doc(state: str = "live") -> dict:
 
 def _patch_db_collection(db_mock: MagicMock, *, container_doc=None, artifact_doc=None):
     """Wire up the lattice handle — container-as-artifact: all docs live in
-    `db.artifacts` and are fetched via `get_artifact(id)`; root-id resolution
+    `db.artifacts` and are fetched via `get_artifact(id)` or `get_many(ids)`; root-id resolution
     falls back to `versions_of(root_id)`. Side effects are wired explicitly —
     never rely on MagicMock auto-attributes for asserted behavior."""
     docs: dict = {}
@@ -104,6 +104,8 @@ def _patch_db_collection(db_mock: MagicMock, *, container_doc=None, artifact_doc
             docs[d.get("id") or d.get("_key")] = d
 
     db_mock.artifacts.get_artifact.side_effect = lambda key: docs.get(key)
+    db_mock.artifacts.get_many.side_effect = lambda keys: {k: docs[k] for k in keys if k in docs}
+    db_mock.artifacts.newest_of_many.side_effect = lambda roots, **kw: {}
     db_mock.artifacts.versions_of.side_effect = lambda root: [
         d for d in docs.values() if d.get("root_id") == root
     ]
@@ -535,6 +537,10 @@ class TestUpdateArtifact:
 # DELETE /artifacts/{id}
 # ---------------------------------------------------------------------------
 
+_NOTHING_DESTROYED = {"members": 0, "blobs": 0, "versions": 0, "embeddings": 0, "edges": 0,
+                      "index_entries": 0}
+
+
 class TestDeleteArtifact:
     @pytest.mark.asyncio
     async def test_delete_calls_service_and_returns_id(self, client: AsyncClient):
@@ -553,8 +559,10 @@ class TestDeleteArtifact:
         # A delete reports what it did via `detached`/`destroyed`, because `{deleted: true}` alone
         # is the same answer for a note and for a cascade over a 1.85M-member collection. `deleted`
         # is unchanged, so this stays an exact-shape assertion.
-        assert r.json() == {"id": "art-1", "deleted": True, "detached": 0, "destroyed": 0,
-                            "refused": 0}
+        assert r.json() == {"id": "art-1", "deleted": True, "detached": 0,
+                            "destroyed": _NOTHING_DESTROYED, "refused": 0,
+                            "kept": {"shared_blobs": 0},
+                            "remains": ["tombstone", "history", "change_feed"]}
         deleted.assert_called_once()
         assert deleted.call_args.kwargs["cascade"] is False, (
             "cascade must default to False when the query param is omitted"
@@ -630,7 +638,9 @@ class TestDeleteArtifact:
                 # counts. The response is built from named keys, so a callee returning something
                 # else — like a whole document — contributes nothing to it instead of leaking it.
                 assert r.json() == {"id": "top-1", "deleted": True,
-                                    "detached": 0, "destroyed": 0, "refused": 0}
+                                    "detached": 0, "destroyed": _NOTHING_DESTROYED,
+                                    "refused": 0, "kept": {"shared_blobs": 0},
+                                    "remains": ["tombstone", "history", "change_feed"]}
                 dropped.assert_called_once()
                 # The container primitive, not the one that needs a parent collection id.
                 assert dropped.call_args.args[2] == "top-1"
@@ -800,6 +810,8 @@ class TestBatchFetch:
             "a-2": {"id": "a-2", "context": "{}", "state": "live"},
         }
         store.artifacts.get_artifact.side_effect = lambda k: docs.get(k)
+        store.artifacts.get_many.side_effect = lambda keys: {k: docs[k] for k in keys if k in docs}
+        store.artifacts.newest_of_many.side_effect = lambda roots, **kw: {}
         store.artifacts.versions_of.side_effect = lambda root: []
         store.graph.edges_of.side_effect = lambda node, **kw: []
 
@@ -808,7 +820,7 @@ class TestBatchFetch:
         app.dependency_overrides[get_store_db] = lambda: store
 
         # Override the autouse check_access fixture: a-2 is forbidden.
-        def fake_check(auth, aid, action, db):
+        def fake_check(auth, aid, action, db, **_kw):
             if aid == "a-2":
                 raise HTTPException(status_code=403)
             return SimpleNamespace(can_read=True)
@@ -1394,6 +1406,10 @@ class _FakeResolver:
 
     def sorted_last(self, principal_id, action="read", **kwargs):
         return None
+
+    def grants_by_resource(self, principal_id, principal_type):
+        # The listing's `allowed_actions` asks `check_access`, which reads grants here.
+        return {}
 
 
 class TestListVisibleActionFilter:

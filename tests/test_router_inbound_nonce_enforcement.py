@@ -1,9 +1,10 @@
 """Inbound-nonce ENFORCEMENT tests for the write routes.
 
 `test_inbound_nonce.py` unit-tests `verify_nonce`; these tests prove that the
-bot-protected endpoint actually calls `check_inbound_nonce` so a GRANT KEY flagged
-`requires_nonce=True` (the website's inbound card key) cannot create artifacts
-without a valid `X-Agience-Challenge`.
+bot-protected endpoint runs `check_inbound_nonce` (through `get_auth`, as every route does) so a
+GRANT KEY flagged `requires_nonce=True` (the website's inbound card key) cannot create artifacts
+without a valid `X-Agience-Challenge`, nor with one already used. Resolution is stubbed; the
+real `get_auth` runs, and the challenge ledger is an in-memory one.
 
 Endpoints covered:
 - POST /artifacts                       (contact form / subscribe)
@@ -77,10 +78,14 @@ def _inbound_key_ctx() -> AuthContext:
 
 
 @pytest.fixture()
-def inbound_client(app, mock_db):
-    app.dependency_overrides[get_auth] = lambda: _inbound_key_ctx()
+def inbound_client(app, mock_db, monkeypatch):
+    from mantle.services import dependencies as deps
+    spent: set = set()
+    monkeypatch.setattr(deps, "resolve_auth", lambda *a, **k: _inbound_key_ctx())
+    monkeypatch.setattr(deps, "_spend_challenge",
+                        lambda db, digest, until: not (digest in spent or spent.add(digest)))
     app.dependency_overrides[get_store_db] = lambda: mock_db
-    client = TestClient(app)
+    client = TestClient(app, headers={"Authorization": "Bearer %s:agk_x" % _ARTIFACT_ID})
     yield client
     app.dependency_overrides.clear()
 
@@ -135,6 +140,17 @@ class TestCreateArtifactNonce:
         # this key records no issuer, so nobody could own what it created.
         assert resp.status_code == 401, resp.json()
         assert "nonce" not in resp.json()["detail"].lower(), resp.json()
+
+    def test_a_used_challenge_is_refused_the_second_time(self, inbound_client, mock_db):
+        mock_db.artifacts.get_artifact.return_value = None
+        mock_db.artifacts.versions_of.return_value = []
+        token = _build_nonce(_KEY_ID, _ARTIFACT_ID, _SECRET)
+        body = {"container_id": _ARTIFACT_ID, "content": "{}"}
+        first = inbound_client.post("/artifacts", json=body, headers={"X-Agience-Challenge": token})
+        assert first.status_code == 401, first.json()             # past the gate, as above
+        again = inbound_client.post("/artifacts", json=body, headers={"X-Agience-Challenge": token})
+        assert again.status_code == 403
+        assert "already used" in again.json()["detail"]
 
 
 # ---------------------------------------------------------------------------

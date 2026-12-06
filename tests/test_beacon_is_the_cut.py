@@ -1,16 +1,15 @@
-"""The beacon cut is on the recall path — where the vector arm's result set stops.
+"""The Entroptics cut is on the recall path — where the vector arm's result set stops.
 
-``search/beacon/`` had no production importer: the cut was written, tested against its
-oracle, and never asked anything. The live vector arm stopped instead at a z-score over a
-noise floor with ``z = 3.5`` and a floor of five results, which is the tuned-constant
-approach the reduced instrument exists to replace.
+The vector arm reads its own result set with `entroptics_context.cut.select` and stops where
+the set's spectrum stops, with no tuned constant, no count and no floor of results.
+`MANTLE_SEARCH_CUT=beacon` (the default) names it; `none` turns it off.
 
 Grouped by the question each group answers:
 
 - ``TestTheCutIsTaken`` — does the arm actually cut, and is the cut derived from the data?
 - ``TestTheCutIsSelectable`` — can an operator turn it off, and is off honest?
 - ``TestTheCutNeverCostsTheAnswer`` — does a cut that cannot be taken degrade to the uncut set?
-- ``TestTheCutDoesNotDragPrismIn`` — does putting beacon on the path add an install requirement?
+- ``TestTheCutDoesNotDragPrismIn`` — does putting the cut on the path add an install requirement?
 - ``TestWhyNotTheFusedList`` — the reason the cut is here and not after RRF, measured.
 """
 
@@ -162,12 +161,12 @@ class TestTheCutNeverCostsTheAnswer:
     def test_a_cut_that_raises_degrades_to_the_uncut_horizon(self, monkeypatch):
         """A cut is a refinement of an answer that already exists. Failing to take one must
         cost the refinement, never the results."""
-        import mantle.search.beacon.cut as beacon_cut
+        import entroptics_context.cut as context_cut
 
         query, chunks = _topic_corpus()
         engine = _seeded(CUT_BEACON, chunks)
         monkeypatch.setattr(
-            beacon_cut, "select",
+            context_cut, "select",
             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no reading")),
         )
         hits = engine.search(query, [("owner-A", "col-1")], req())
@@ -186,10 +185,10 @@ class TestTheCutNeverCostsTheAnswer:
 
 class TestTheCutDoesNotDragPrismIn:
     def test_the_cut_imports_without_prism(self, monkeypatch):
-        """`beacon/instrument.py` imports `prism.rounding`. The cut is a different module and
-        reaches only `beacon.engine`, so putting it on the recall path adds no install
-        requirement — measured here by removing prism from the import system and importing the
-        path the arm actually takes.
+        """The cut is `entroptics_context.cut`, on the `entroptics` instrument, and neither
+        reaches prism, so putting it on the recall path adds no install requirement beyond the
+        semantic extra's own — measured here by removing prism from the import system and
+        importing the path the arm actually takes.
         """
         import builtins
         import sys
@@ -201,19 +200,20 @@ class TestTheCutDoesNotDragPrismIn:
                 raise ImportError(f"prism is blocked for this test ({name})")
             return real_import(name, *args, **kwargs)
 
-        for mod in [m for m in sys.modules if m.startswith("mantle.search.beacon")]:
+        for mod in [m for m in sys.modules
+                    if m.startswith(("entroptics", "mantle.search.anchors.crosswalk"))]:
             monkeypatch.delitem(sys.modules, mod, raising=False)
         for mod in [m for m in sys.modules if m == "prism" or m.startswith("prism.")]:
             monkeypatch.delitem(sys.modules, mod, raising=False)
         monkeypatch.setattr(builtins, "__import__", _blocked)
 
-        # The control: the module that DOES take the prism edge must still fail, or the
+        # The control: a module that DOES take the prism edge must still fail, or the
         # blocker is not blocking and the assertion below proves nothing.
         with pytest.raises(ImportError):
-            real_import("mantle.search.beacon.instrument")
+            real_import("mantle.search.anchors.crosswalk")
 
         import importlib
-        assert importlib.import_module("mantle.search.beacon.cut").select is not None
+        assert importlib.import_module("entroptics_context.cut").select is not None
 
 
 class TestWhyNotTheFusedList:
@@ -231,7 +231,7 @@ class TestWhyNotTheFusedList:
         therefore always cuts after ONE item, no matter what the underlying scores were:
         the gaps belong to `k`, not to the data.
         """
-        from mantle.search.beacon.cut import gap_split
+        from entroptics_context.lock import gap_split
 
         def _rrf(scores, k=60):
             """One arm's RRF spectrum: rank the scores, then score by `1/(k + rank)`."""

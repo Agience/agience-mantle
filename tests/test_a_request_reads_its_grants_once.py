@@ -25,6 +25,14 @@ def _grant(rid, effect="allow"):
                  granted_by="admin", can_read=True, effect=effect, state="active")
 
 
+def _split(v):
+    """`(allow, deny)` for read from the verifier's grants for this request (`_grants`)."""
+    from mantle.entities.grant import mask_of
+    held = v._grants("u-1", "user")
+    return (frozenset(g.resource_id for g in held if mask_of(g).allows("read")),
+            frozenset(g.resource_id for g in held if mask_of(g).is_deny))
+
+
 def _verifier(grants):
     r = _Resolver(grants)
     return LightConeGrantVerifier(object(), resolver=r, ttl_s=0), r
@@ -34,7 +42,7 @@ def test_one_request_reads_the_grants_once():
     v, r = _verifier([_grant("c-1"), _grant("c-2", "deny")])
     with one_read():
         for _ in range(50):
-            allow, deny = v._split("u-1", "user", "read")
+            allow, deny = _split(v)
             v._grants("u-1", "user")
     assert r.calls == 1
     assert allow == {"c-1"} and deny == {"c-2"}
@@ -42,27 +50,27 @@ def test_one_request_reads_the_grants_once():
 
 def test_without_a_scope_each_ask_reads_afresh():
     v, r = _verifier([_grant("c-1")])
-    v._split("u-1", "user", "read")
-    v._split("u-1", "user", "read")
+    _split(v)
+    _split(v)
     assert r.calls == 2
 
 
 def test_a_revoked_grant_is_gone_on_the_next_request():
     v, r = _verifier([_grant("c-1")])
     with one_read():
-        assert v._split("u-1", "user", "read")[0] == {"c-1"}
+        assert _split(v)[0] == {"c-1"}
     r.grants = []
     with one_read():
-        assert v._split("u-1", "user", "read")[0] == frozenset()
+        assert _split(v)[0] == frozenset()
 
 
 def test_invalidate_drops_what_an_open_scope_holds():
     v, r = _verifier([_grant("c-1")])
     with one_read():
-        v._split("u-1", "user", "read")
+        _split(v)
         r.grants = []
         v.invalidate("u-1")
-        assert v._split("u-1", "user", "read")[0] == frozenset()
+        assert _split(v)[0] == frozenset()
     assert r.calls == 2
 
 

@@ -131,10 +131,10 @@ def pull_regions(directory: RegionDirectory, regions: Sequence[str], into: MeshN
                 manifest, items = get_shard(peer_id, region)
                 if manifest is None or items is None:
                     continue
-                if manifest.version <= into.version_of(region):
+                if manifest.region_id == region and manifest.version <= into.version_of(region):
                     satisfied[region] = peer_id  # already have this good/newer
                     break
-                into.import_shard(manifest, items, authority_pub)  # raises on tamper
+                into.import_shard(manifest, items, authority_pub, region=region)  # raises
                 satisfied[region] = peer_id
                 break
             except (ShardVerifyError, OSError, ValueError):

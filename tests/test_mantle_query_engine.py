@@ -12,7 +12,8 @@ Coverage:
 - Multi-owner authorization (results scoped to caller's contexts)
 - Top-k truncation honored
 - Dedup by (artifact_id, chunk_id) — best score wins across cells
-- Cell cache: hit avoids re-decryption; miss re-fetches; expiry triggers reload
+- Cell cache: hit avoids re-decryption; a changed or erased cell is read again at once; expiry
+  triggers reload; put drops expired entries and holds its bound
 - Cells with mismatched embedding dimensions are skipped silently
 - Cells that fail GCM auth (tampering) skip without crashing the search
 - Validation: empty query / zero-norm query / missing stores
@@ -222,36 +223,56 @@ class TestMultiOwner:
 # ---------------------------------------------------------------------------
 
 class TestCellCache:
-    def test_cache_hit_avoids_decryption(self, stack):
+    def test_cache_hit_avoids_decryption(self, stack, monkeypatch):
         indexer, engine = stack
         indexer.index_artifact("o-1", "col-A", [_chunk("art-1", 0, vec_seed=1)], self_request("o-1", "update"))
+        opened = []
+        derive = engine._oracle.derive_cell_key
+        monkeypatch.setattr(engine._oracle, "derive_cell_key", lambda *a, **k: opened.append(a) or derive(*a, **k))
         first = engine.search(_vec(1), [("o-1", "col-A")], req())
-        # Corrupt the stored blob — cache should serve stale plaintext.
-        cluster = _sole_cluster(engine._cells, "o-1", "col-A")
-        engine._cells.put("o-1", "col-A", b"\x00" * 64, cluster)
         second = engine.search(_vec(1), [("o-1", "col-A")], req())
-        assert {h.artifact_id for h in first} == {h.artifact_id for h in second}
+        assert first == second and len(opened) == 1, "the unchanged cell is opened once"
 
-    def test_evict_cache_forces_reload(self, stack):
-        """Evicting the cache makes the next search re-read the store.
-
-        Corrupt the stored blob, evict, then search: the search must observe the
-        corruption, which it can only do by going back to the store. A corpus
-        whose every readable cell fails GCM auth raises, because "no results"
-        and "the key is wrong" must not look alike.
-        """
+    def test_a_changed_cell_is_never_served_from_the_cache(self, stack):
+        """The cache serves an opened cell only while the stored cell is the one it was opened
+        from: a cell changed under it is read again at once. A corpus whose every readable cell
+        fails GCM auth raises, because "no results" and "the key is wrong" must not look alike."""
         indexer, engine = stack
         indexer.index_artifact("o-1", "col-A", [_chunk("art-1", 0, vec_seed=1)], self_request("o-1", "update"))
         assert engine.search(_vec(1), [("o-1", "col-A")], req()), "precondition: search works"
         cluster = _sole_cluster(engine._cells, "o-1", "col-A")
         engine._cells.put("o-1", "col-A", b"\x00" * 64, cluster)
-
-        # Still cached, so the corruption is not visible yet.
-        assert engine.search(_vec(1), [("o-1", "col-A")], req())
-
-        engine.evict_cache()
         with pytest.raises(SystemicKeyFailure):
             engine.search(_vec(1), [("o-1", "col-A")], req())
+
+    def test_a_write_just_after_a_search_is_found_at_once(self, stack):
+        indexer, engine = stack
+        indexer.index_artifact("o-1", "col-A", [_chunk("art-1", 0, vec_seed=1)], self_request("o-1", "update"))
+        assert {h.artifact_id for h in engine.search(_vec(1), [("o-1", "col-A")], req())} == {"art-1"}
+        indexer.index_artifact("o-1", "col-A", [_chunk("art-2", 0, vec_seed=2)], self_request("o-1", "update"))
+        assert "art-2" in {h.artifact_id for h in engine.search(_vec(2), [("o-1", "col-A")], req())}
+
+    def test_an_erased_artifact_is_gone_from_the_next_search(self, stack):
+        indexer, engine = stack
+        indexer.index_artifact("o-1", "col-A", [_chunk("art-1", 0, vec_seed=1)], self_request("o-1", "update"))
+        indexer.index_artifact("o-1", "col-A", [_chunk("art-2", 0, vec_seed=2)], self_request("o-1", "update"))
+        assert "art-1" in {h.artifact_id for h in engine.search(_vec(1), [("o-1", "col-A")], req())}
+        indexer.remove_artifact("o-1", "col-A", "art-1", self_request("o-1", "update"))
+        hits = engine.search(_vec(1), [("o-1", "col-A")], req())
+        assert "art-1" not in {h.artifact_id for h in hits}
+
+    def test_put_drops_expired_entries_and_holds_its_bound(self):
+        from mantle.search.mantle.engine import _CellCache
+        cache = _CellCache(ttl_seconds=0, max_entries=3)
+        for i in range(50):
+            cache.put("o", "c%d" % i, [{"i": i}])
+        time.sleep(0.01)
+        cache.put("o", "fresh", [{}])
+        assert len(cache) == 1, "only the live entry is held"
+        live = _CellCache(ttl_seconds=60, max_entries=3)
+        for i in range(10):
+            live.put("o", "c%d" % i, [{"i": i}])
+        assert len(live) == 3 and live.get("o", "c9") is not None and live.get("o", "c0") is None
 
     def test_cache_expiry_triggers_reload(self):
         oracle = make_oracle()

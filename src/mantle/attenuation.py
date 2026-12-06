@@ -194,7 +194,7 @@ class Mask:
         decoder for data already on disk, not a new format:
 
         ``NULL`` / ``None``
-            unrestricted. ``list_origin_descendants`` prunes only when
+            unrestricted. ``list_cone_descendants`` prunes only when
             ``mask is not None and action not in mask``, so a null column propagates every
             action → :data:`TOP`.
         a JSON array of full action names, e.g. ``'["read", "invoke"]'``
@@ -415,7 +415,7 @@ def propagates(column_value: Any, action: str) -> bool:
     """Does an ``edge.propagate`` column value let *action* through?
 
     One call replacing the inline `mask is not None and action not in mask` that the origin
-    BFS (`lattice_api.list_origin_descendants`) and the upward walk
+    BFS (`lattice_api.list_cone_descendants`) and the upward walk
     (`services.dependencies.check_access`) each spell out for themselves.
     """
     return Mask.from_propagate(column_value).allows(action)

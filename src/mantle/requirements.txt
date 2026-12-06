@@ -44,8 +44,10 @@ bcrypt==5.0.0
 pyyaml==6.0.3
 
 # ── the vector arm (`[semantic]`) ────────────────────────────────────────────
-# The arm's whole weight. It loads an AnchorSet from JSON and routes against it.
+# It loads an AnchorSet from JSON and routes against it; Entroptics reads where a set stops.
 numpy==2.3.3
+entroptics==0.2.13
+entroptics-context==0.4.0
 
 # ── the durable content tier (`[s3]`) ────────────────────────────────────────
 # `botocore` is boto3's own dependency, pinned in lockstep because mantle imports it directly

@@ -29,10 +29,14 @@ authorized by someone who could already grant it.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import logging
 import secrets
+import threading
+import time
 import uuid
+import weakref
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
@@ -279,17 +283,61 @@ def _as_held_now(db, grant: GrantEntity) -> GrantEntity:
     return grant.masked_by(ceiling)
 
 
+#: `resolve`'s answers: per store connection, root id -> (reach generation, valid until, grants).
+_resolved: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_resolved_lock = threading.Lock()
+
+
 def resolve(db, root: GrantEntity) -> List[GrantEntity]:
-    """Every grant the bearer of *root* effectively holds.
+    """Every grant the bearer of *root* effectively holds, worked out once per reach generation.
+
+    Every grant write and every containment edge moves the store's reach generation
+    (`lightcone.reach_generation`), so an answer read at one generation stands until it moves,
+    or until a grant it was read from expires: the key's own and its members', and the issuers'
+    grants the narrowing reads (`LightConeResolver.held_until`). A store that is not a lattice
+    store keeps no answer. Returns detached copies; nothing here writes."""
+    from mantle.search.mantle.lightcone import reach_generation
+    gen = reach_generation(db)
+    conn = getattr(db, "conn", None)
+    if gen is not None and root.id:
+        with _resolved_lock:
+            held = _resolved.get(conn, {}).get(root.id)
+        if held is not None and held[0] == gen and time.time() < held[1]:
+            return [copy.copy(g) for g in held[2]]
+    # The generation is read before the grants, so a grant written meanwhile is held at the
+    # earlier generation and the next request reads it again.
+    effective, read = _resolve(db, root)
+    if gen is not None and root.id:
+        until = _valid_until(db, read)
+        with _resolved_lock:
+            per = _resolved.get(conn)
+            if per is None:
+                per = _resolved[conn] = {}
+            per[root.id] = (gen, until, [copy.copy(g) for g in effective])
+    return effective
+
+
+def _valid_until(db, read: List[GrantEntity]) -> float:
+    """The first moment one of *read* (the key's grants), or a grant held by one of their
+    issuers, expires."""
+    from mantle.search.mantle.lightcone import LightConeResolver, _earliest_expiry
+    until = _earliest_expiry(read)
+    resolver = LightConeResolver(db)
+    for issuer in {g.granted_by for g in read if g.granted_by}:
+        until = min(until, resolver.held_until(issuer, "user"))
+    return until
+
+
+def _resolve(db, root: GrantEntity) -> Tuple[List[GrantEntity], List[GrantEntity]]:
+    """`resolve`'s work: (the effective grants, every grant read on the way).
 
     The root itself when it names a resource, plus each member of the bundle narrowed
     by the root's bits, recursively for nested bundles. Members are masked at every
     level, so a nested bundle can only ever narrow further; each is also narrowed to what
     its issuer holds now (`_as_held_now`).
-
-    Returns detached copies; nothing here writes.
     """
     effective: List[GrantEntity] = []
+    read: List[GrantEntity] = [root]
     if root.resource_id:
         effective.append(_as_held_now(db, root))
 
@@ -306,6 +354,7 @@ def resolve(db, root: GrantEntity) -> List[GrantEntity]:
                 if member.id in seen:      # cycle guard: a malformed store must not hang auth
                     continue
                 seen.add(member.id)
+                read.append(member)
                 masked = member.masked_by(ceiling)
                 if masked.resource_id:
                     effective.append(_as_held_now(db, masked))
@@ -321,17 +370,7 @@ def resolve(db, root: GrantEntity) -> List[GrantEntity]:
                 _MAX_BUNDLE_DEPTH, root.id,
             )
 
-    return effective
-
-
-def touch(db, root: GrantEntity) -> None:
-    """Record use of a key. Best-effort — never fails a request."""
-    try:
-        from mantle.db import backend as store
-        root.last_used_at = _now_iso()
-        store.update_grant(db, root)
-    except Exception:
-        logger.debug("grant-key touch failed", exc_info=True)
+    return effective, read
 
 
 #: RETURNS NOTHING, 2026-08-26. It returned `bool`, computed as
@@ -408,10 +447,8 @@ def principal_ids_for(db, grant: GrantEntity) -> Optional[set]:
 
     if grant.grantee_type == GrantEntity.GRANTEE_GROUP:
         # A group is not a principal: nobody acts as one, so the memo is keyed on the
-        # MEMBER ids — which this grant does not name and which no lookup here resolves.
-        # Group grants reach nothing today (`lightcone.ledger_grantee_type` maps every
-        # non-key principal to `user`), so this costs nothing now and stays correct on
-        # the day expansion is added rather than becoming a silent miss then.
+        # MEMBER ids, which this grant does not name (they come from each member's token,
+        # `db.group_claims`). Every entry is cleared.
         return None
 
     if grant.grantee_type == GrantEntity.GRANTEE_INVITE:

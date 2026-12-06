@@ -16,7 +16,7 @@ grant key's are a bundle resolved at authentication, so the caller supplies its 
 
 Each containment edge carries a propagate mask. A grant above an edge whose mask does not carry the
 action does not reach through it, and the walk stops there — the same rule
-`list_origin_descendants` applies to prune a subtree on the way down, so the two directions cannot
+`list_cone_descendants` applies to prune a subtree on the way down, so the two directions cannot
 disagree about which edges conduct.
 """
 from __future__ import annotations

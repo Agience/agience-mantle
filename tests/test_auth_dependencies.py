@@ -315,7 +315,8 @@ def _operator_auth(uid="op-1"):
 
 
 def _admin_grant():
-    return SimpleNamespace(state="active", effect="allow", can_admin=True, can_update=True)
+    return SimpleNamespace(state="active", effect="allow", can_admin=True, can_update=True,
+                           resource_id="auth-col")
 
 
 def test_operator_fastpath_open_before_any_authority_grant():
@@ -324,7 +325,7 @@ def test_operator_fastpath_open_before_any_authority_grant():
     with (
         patch("mantle.services.platform_settings_service.settings.get", return_value="op-1"),
         patch("mantle.services.dependencies.get_id", return_value="auth-col"),
-        patch("mantle.db.backend.get_grants_for_collection", return_value=[]),
+        patch("mantle.search.mantle.lightcone.LightConeResolver.holders", return_value=[]),
     ):
         assert require_platform_admin(_operator_auth(), MagicMock()) == "op-1"
 
@@ -336,7 +337,7 @@ def test_operator_fastpath_closes_after_authority_admin_grant():
     with (
         patch("mantle.services.platform_settings_service.settings.get", return_value="op-1"),
         patch("mantle.services.dependencies.get_id", return_value="auth-col"),
-        patch("mantle.db.backend.get_grants_for_collection", return_value=[_admin_grant()]),
+        patch("mantle.search.mantle.lightcone.LightConeResolver.holders", return_value=[("admin-1", "user")]),
         patch("mantle.db.backend.get_active_grants_for_principal_resource", return_value=[]),
     ):
         with pytest.raises(HTTPException) as ei:
@@ -350,8 +351,8 @@ def test_operator_with_own_grant_passes_after_window_closed():
     with (
         patch("mantle.services.platform_settings_service.settings.get", return_value="op-1"),
         patch("mantle.services.dependencies.get_id", return_value="auth-col"),
-        patch("mantle.db.backend.get_grants_for_collection", return_value=[_admin_grant()]),
-        patch("mantle.db.backend.get_active_grants_for_principal_resource", return_value=[_admin_grant()]),
+        patch("mantle.search.mantle.lightcone.LightConeResolver.holders", return_value=[("admin-1", "user")]),
+        patch("mantle.db.backend.get_active_grants_for_grantee", return_value=[_admin_grant()]),
     ):
         assert require_platform_admin(_operator_auth(), MagicMock()) == "op-1"
 

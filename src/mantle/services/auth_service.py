@@ -4,7 +4,8 @@ Origin owns all token issuance, password hashing, and OAuth flows. Mantle
 retains:
 
 - `verify_token` — JWT verification against Origin's public key.
-- `verify_nonce` — stateless HMAC challenge-token validation.
+- `verify_nonce` — HMAC challenge-token validation, with `challenge_spend` naming the entry
+  that makes each challenge single-use (`check_inbound_nonce` spends it).
 - `OAuth2Error` constants — used by gate error paths.
 
 Bearer-key minting and verification are NOT here: a grant key is a grant, so it
@@ -33,6 +34,9 @@ logger = logging.getLogger(__name__)
 JWT_ALGORITHM = "RS256"
 ACCESS_TOKEN_EXPIRE_HOURS = 12
 NONCE_TTL_SECONDS = 1800
+#: How far ahead of this node's clock a challenge's time may be: clocks drift. Past it the
+#: challenge is refused, so a time in the future cannot stretch its window.
+NONCE_SKEW_SECONDS = 60
 
 
 # ---------------------------------------------------------------------------
@@ -47,7 +51,7 @@ def verify_token(token: str, expected_audience: Optional[str] = None) -> Optiona
     - the authority manifest's service anchors (platform-service JWTs:
       `iss ∈ {origin, mantle, crystal}`),
     - the Origin issuer (user tokens + delegations: `iss == AUTHORITY_ISSUER`),
-    - and any configured external OIDC IdP (Entra/Auth0/Okta/...).
+    - and any configured external OIDC IdP (Entra/Auth0/...).
 
     The token's `iss` selects the JWKS; signature/iss/aud/exp are checked. Per-
     principal audience + claim-chain rules live in `services.dependencies`.
@@ -63,6 +67,24 @@ def verify_token(token: str, expected_audience: Optional[str] = None) -> Optiona
     return payload
 
 
+def _parse_nonce(token: str) -> Optional[tuple]:
+    """``(signed, ts, artifact_id, key_id, sig)`` of a challenge token, or None.
+
+    A token is ``b64("{stamp}:{artifact_id}:{key_id}:{sig}")`` with ``sig = hmac_sha256(secret,
+    "{stamp}:{artifact_id}:{key_id}")``. The stamp is the issue time in epoch seconds, followed by
+    ``.{random}`` so two challenges issued in the same second differ; a stamp of the time alone is
+    read too."""
+    try:
+        padding = "=" * (-len(token) % 4)
+        decoded = base64.urlsafe_b64decode(token + padding).decode("utf-8")
+        signed, sig = decoded.rsplit(":", 1)
+        stamp, artifact_id, key_id = signed.split(":", 2)
+        ts = int(stamp.split(".", 1)[0])
+    except Exception:
+        return None
+    return signed, ts, artifact_id, key_id, sig
+
+
 def verify_nonce(
     token: str,
     key_id: str,
@@ -70,27 +92,35 @@ def verify_nonce(
     secret: str,
     ttl_seconds: int = NONCE_TTL_SECONDS,
 ) -> bool:
+    """Whether ``token`` is a challenge signed with ``secret`` for this key and artifact, issued
+    no more than ``ttl_seconds`` ago and no more than `NONCE_SKEW_SECONDS` ahead of now. It says
+    nothing of whether the challenge was used before: that is `challenge_spend`'s entry."""
     if not secret or not token:
         return False
-    try:
-        padding = "=" * (4 - len(token) % 4)
-        decoded = base64.urlsafe_b64decode(token + padding).decode("utf-8")
-        parts = decoded.split(":", 3)
-        if len(parts) != 4:
-            return False
-        ts_str, nonce_artifact_id, nonce_key_id, sig = parts
-        ts = int(ts_str)
-    except Exception:
+    parsed = _parse_nonce(token)
+    if parsed is None:
         return False
+    signed, ts, nonce_artifact_id, nonce_key_id, sig = parsed
     if nonce_artifact_id != artifact_id or nonce_key_id != key_id:
         return False
-    if int(time.time()) - ts > ttl_seconds:
+    now = int(time.time())
+    if now - ts > ttl_seconds or ts - now > NONCE_SKEW_SECONDS:
         return False
-    expected_payload = f"{ts_str}:{artifact_id}:{key_id}"
     expected_sig = hmac.new(
-        secret.encode("utf-8"), expected_payload.encode("utf-8"), hashlib.sha256
+        secret.encode("utf-8"), signed.encode("utf-8"), hashlib.sha256
     ).hexdigest()
     return secrets.compare_digest(sig, expected_sig)
+
+
+def challenge_spend(token: str, ttl_seconds: int = NONCE_TTL_SECONDS) -> Optional[tuple]:
+    """``(digest, until)`` for the spent-challenge ledger: the digest of what the token signs, so
+    a token re-encoded with or without padding is the same challenge, and the time its window
+    closes, after which `verify_nonce` refuses it anyway. None for a token that does not parse."""
+    parsed = _parse_nonce(token)
+    if parsed is None:
+        return None
+    signed, ts = parsed[0], parsed[1]
+    return hashlib.sha256(signed.encode("utf-8")).hexdigest(), ts + ttl_seconds + NONCE_SKEW_SECONDS
 
 
 # ---------------------------------------------------------------------------

@@ -326,8 +326,8 @@ def test_a_peer_cannot_inject_a_body_through_the_back_plane():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("legacy", ["committed", "draft"])
 async def test_a_raw_stored_doc_on_the_feed_carries_live(store, bus, legacy):
-    """Curation (`shard/curate._announce`) emits the stored doc it moved, and a store written
-    that has not been migrated records `committed` or `draft` there. The feed carries `live`."""
+    """A boundary emit carries the stored doc it wrote, and a store written that has not been
+    migrated records `committed` or `draft` there. The feed carries `live`."""
     from mantle.db.doc_boundary import emit_artifact_change
 
     queue = await bus.subscribe_filtered(bus.EventFilter(event_names=["artifact.*"]))
@@ -335,7 +335,7 @@ async def test_a_raw_stored_doc_on_the_feed_carries_live(store, bus, legacy):
                           "state": legacy, "content": SECRET}, "artifact.created")
     (event,) = await _drain(queue, expect=1)
     assert _artifact_of(event)["state"] == "live"
-    _assert_no_body(event, where="curation emit")
+    _assert_no_body(event, where="boundary emit")
 
 
 @pytest.mark.asyncio

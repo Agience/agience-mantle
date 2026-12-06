@@ -453,15 +453,18 @@ def main() -> int:
     install_for_cli()
     from mantle.services.dependencies import get_store_db
 
+    from mantle.system.pace import Pace
+
     db = next(get_store_db())
-    if args.unseal:
-        counts = unseal_stored_titles(db, dry_run=args.dry_run)
-        counts.update(unseal_stored_labels(db, dry_run=args.dry_run))
-        logger.info("%s: %s", "would unseal" if args.dry_run else "unsealed", counts)
-    else:
-        counts = seal_stored_titles(db, dry_run=args.dry_run)
-        counts.update(seal_stored_labels(db, dry_run=args.dry_run))
-        logger.info("%s: %s", "would seal" if args.dry_run else "sealed", counts)
+    with Pace.from_env("seal_titles").writes(db):
+        if args.unseal:
+            counts = unseal_stored_titles(db, dry_run=args.dry_run)
+            counts.update(unseal_stored_labels(db, dry_run=args.dry_run))
+            logger.info("%s: %s", "would unseal" if args.dry_run else "unsealed", counts)
+        else:
+            counts = seal_stored_titles(db, dry_run=args.dry_run)
+            counts.update(seal_stored_labels(db, dry_run=args.dry_run))
+            logger.info("%s: %s", "would seal" if args.dry_run else "sealed", counts)
     return exit_code(counts)
 
 

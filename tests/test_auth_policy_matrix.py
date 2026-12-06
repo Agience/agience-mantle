@@ -4,29 +4,12 @@ from fastapi.routing import APIRoute
 from mantle.main import app
 from mantle.services.dependencies import get_auth
 
-
-def _iter_api_routes(container, _seen=None):
-    """Yield every mounted APIRoute, descending included routers.
-
-    FastAPI >= 0.139 includes routers lazily: ``app.routes`` holds ``_IncludedRouter``
-    marker objects, not the flattened routes, so a plain ``isinstance(r, APIRoute)``
-    scan of ``app.routes`` misses everything mounted via ``include_router``. We descend
-    the markers (their source router's routes already carry full, prefixed paths).
-    """
-    _seen = _seen if _seen is not None else set()
-    for route in getattr(container, "routes", []):
-        if isinstance(route, APIRoute):
-            yield route
-        else:
-            inner = getattr(route, "original_router", None) or getattr(route, "router", None)
-            if inner is not None and id(inner) not in _seen:
-                _seen.add(id(inner))
-                yield from _iter_api_routes(inner, _seen)
+from ._routes import api_routes
 
 
 def _get_route(path: str, method: str) -> APIRoute:
     method = method.upper()
-    for route in _iter_api_routes(app):
+    for route in api_routes(app):
         if route.path == path and method in route.methods:
             return route
     raise AssertionError(f"Route not found for {method} {path}")
@@ -54,6 +37,7 @@ PUBLIC = {
     ("GET", "/"):                                   "service root",
     ("GET", "/status"):                             "liveness; no store access",
     ("GET", "/version"):                            "build identity; no store access",
+    ("GET", "/health"):                             "readiness for a probe; answers ok or busy, no data",
     ("GET", "/.well-known/agience-source"):         "source disclosure document",
     ("GET", "/.well-known/oauth-protected-resource"):
         "RFC 9728 resource metadata — MUST be reachable unauthenticated, it is how a "
@@ -67,7 +51,7 @@ PUBLIC = {
 def _all_operations():
     """Every (method, path) mounted on the app, HEAD/OPTIONS excluded."""
     out = []
-    for route in _iter_api_routes(app):
+    for route in api_routes(app):
         for method in sorted((route.methods or set()) - {"HEAD", "OPTIONS"}):
             out.append((method, route.path))
     return sorted(set(out))

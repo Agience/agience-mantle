@@ -91,7 +91,7 @@ def test_the_light_cone_resolves_a_key_through_its_bundle():
     with (
         patch("mantle.db.backend.get_grant_by_id", return_value=root),
         patch("mantle.db.backend.get_active_grants_for_grantee", side_effect=_members),
-        patch("mantle.db.backend.list_origin_descendants", return_value=set()),
+        patch("mantle.db.backend.list_cone_descendants", return_value=set()),
         patch("mantle.services.grant_service.effective_flags", side_effect=_issuer_holds_all),
     ):
         reached = LightConeResolver(db=MagicMock()).resolve(

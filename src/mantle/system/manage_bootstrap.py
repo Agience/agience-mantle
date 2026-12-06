@@ -74,18 +74,11 @@ def _admin_grant_exists(db, authority_id: str) -> bool:
     two ever disagree, the bootstrap window's state and this tool's idea of it diverge, and one of
     them is lying about whether the store is bootstrapped.
     """
-    from mantle.db import backend as db_store
-    from mantle.entities.grant import grant_is_allow
+    from mantle.search.mantle.lightcone import LightConeResolver
     try:
-        grants = db_store.get_grants_for_collection(db, authority_id)
+        return bool(LightConeResolver(db).holders(authority_id, "admin", "allow"))
     except Exception:
         return False
-    return any(
-        getattr(g, "state", "active") == "active"
-        and grant_is_allow(g)
-        and (getattr(g, "can_admin", False) or getattr(g, "can_update", False))
-        for g in grants
-    )
 
 
 def bootstrap(db, principal: str, *, name: str, dry_run: bool) -> int:

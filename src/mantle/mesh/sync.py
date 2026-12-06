@@ -1578,7 +1578,6 @@ def publish_manifest(store) -> Dict[str, Any]:
     (`id = this node`, `ct = observer`) points at it via `content_ref`. A changed state → a new sha →
     a new content_ref → the peer-artifact versions itself, and propagates through the mesh. Other
     embers then hold the CAS address of this peer."""
-    import json
     import hashlib
     from . import merkle
     v = _vertices(store)

@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from mantle.db.store import Database
 from fastapi import HTTPException, status
 
-from mantle.entities.grant import Grant as GrantEntity, grant_is_allow, grant_is_deny
+from mantle.entities.grant import Grant as GrantEntity
 from mantle.entities.artifact import Artifact as ArtifactEntity
 from mantle.entities.collection import (
     Collection as CollectionEntity,
@@ -32,7 +32,10 @@ import mantle.db.backend as store
 from mantle.db.backend import after_key, mid_key
 from mantle.db.constants import state_of
 from mantle.services import mint_context as _mc
+from mantle.services import storage_room as _room
 import mantle.events.event_bus as event_bus
+from mantle.services import artifact_erasure as _erasure
+from mantle.services.artifact_erasure import erase_artifact
 
 logger = logging.getLogger(__name__)
 
@@ -177,9 +180,10 @@ def create_container(
         # which is what `doc_boundary.decrypt_artifact_content` derives from on the way back out
         # (`content_key_principal or created_by`); keying to the container instead makes the write
         # succeed and the READ fail, which is how this was found.
-        _key, content, cas_ref = _store_content_in_s3(
-            container_id, content, context or "", owner_id=user_id,
-            collection_id=container_id, creator_id=user_id)
+        with _seal_for(container_id):
+            _key, content, cas_ref = _store_content_in_s3(
+                container_id, content, context or "", owner_id=user_id,
+                collection_id=container_id, creator_id=user_id)
         context = _record_content_address(context or "", _key, cas_ref)
 
     # A self-rooted id comes into being at the authority by its root, made by its creator now,
@@ -308,27 +312,25 @@ def get_workspace(
 ) -> CollectionEntity:
     """Load a workspace, authorizing the caller for *required* (a CRUDEASIO verb).
 
-    Deny grants are honoured: an explicit deny on the required verb wins over any allow.
+    Answered by the diamond resolver's one rule: a grant on the workspace or above it on an edge
+    that carries the verb, and no deny reaching it.
 
     Always a 404 (never 403) on refusal — not leaking existence is deliberate.
     """
     entity = store.get_collection_by_id(db, workspace_id)
     if not entity:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Workspace not found")
-
-    flag = f"can_{required}"
-    grants = store.get_active_grants_for_principal_resource(
-        db, grantee_id=user_id, resource_id=workspace_id
-    )
-
-    # An explicit deny on this verb wins over any allow.
-    for g in grants:
-        if grant_is_deny(g) and getattr(g, flag, False):
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Workspace not found")
-
-    if not any(grant_is_allow(g) and getattr(g, flag, False) for g in grants):
+    if not _reaches_for(db, user_id, workspace_id, required):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Workspace not found")
     return entity
+
+
+def _reaches_for(db: Database, user_id: Optional[str], node_id: str, action: str) -> bool:
+    """Does `user_id` reach `node_id` for `action` in the diamond resolver's cone?"""
+    if not user_id:
+        return False
+    from mantle.search.mantle.lightcone import LightConeResolver
+    return str(node_id) in LightConeResolver(db).visible_of(str(user_id), [str(node_id)], action)
 
 
 def get_workspace_unsafe(db: Database, workspace_id: str) -> Optional[CollectionEntity]:
@@ -444,9 +446,10 @@ def update_workspace(
     if content is not None and content != ws.content:
         # Addressed on the way in, exactly as a create does — a top-level artifact updated with
         # new content must not become the one row that carries its own bytes.
-        _key, content, cas_ref = _store_content_in_s3(
-            ws.id, content, ws.context or "", owner_id=ws.created_by or user_id,
-            collection_id=ws.collection_id or ws.id)
+        with _seal_for(getattr(ws, "root_id", None) or ws.id):
+            _key, content, cas_ref = _store_content_in_s3(
+                ws.id, content, ws.context or "", owner_id=ws.created_by or user_id,
+                collection_id=ws.collection_id or ws.id)
         ws.content = content
         ws.content_ref = cas_ref
         ws.context = _mc.readdressed(
@@ -505,10 +508,23 @@ def _may_destroy_member(db: Database, container_id: str, root_id: str, auth: Any
     return _may_delete_artifact(db, auth, root_id)
 
 
+def _drop_index_under(art_id: str, root_id: str, container_id: str) -> None:
+    """Take a member evicted by a cascade out of this container's search index."""
+    try:
+        from mantle.search.ingest.pipeline_unified import delete_artifact_from_index
+        delete_artifact_from_index(art_id, root_id, collection_id=container_id)
+    except Exception:
+        # `warning`, not `debug`. A dropped index job is the kind nobody goes looking for, and
+        # `debug` is below the default level, so the record exists and is not seen.
+        logger.warning("index DELETE failed for %s — it left this container but its index"
+                       " entry here did not, so searches here keep returning it", art_id,
+                       exc_info=True)
+
+
 def _delete_or_detach_members(
     db: Database, container_id: str, user_id: str, rows: list, *, cascade: bool,
     auth: Any = None,
-) -> Dict[str, int]:
+) -> Dict[str, Any]:
     """The shared body of "what happens to a container's members when the container goes."
 
     ``cascade=False`` (the default everywhere this is called) DETACHES: each member is evicted
@@ -520,9 +536,11 @@ def _delete_or_detach_members(
 
     ``cascade=True`` is the old unconditional behaviour, preserved verbatim: a member still
     linked into another container is evicted from this one only (the destroy would reach past
-    what the caller has rights over); a member with nowhere else to be reached from is destroyed
-    outright — its search index and object-storage content dropped along with the row. This is
-    the only branch that can lose data, and only because the caller asked for exactly that.
+    what the caller has rights over); a member with nowhere else to be reached from is erased
+    outright by :func:`artifact_erasure.erase_artifact` — every version, the blobs no other row
+    names, its edges and its index entries. This is the only branch that can lose data, and only
+    because the caller asked for exactly that. What the erases removed is returned under
+    ``erased`` (``destroyed``/``kept``, the shape `artifact_erasure.empty_counts` names).
 
     One event per root either way, because a watcher of this container sees the same thing in
     both cases: the artifact is no longer in it. Which of "evicted" and "destroyed" happened is
@@ -538,6 +556,11 @@ def _delete_or_detach_members(
     #: into writing code around a contract nothing honours. Three instances, all in this file,
     #: all from that one change.
     detached = destroyed = refused = 0
+    erased = _erasure.empty_counts()
+    # Members evicted from this container are unlinked together after the loop, in one write and
+    # one reach step (`remove_artifacts_from_collection`); each is announced after that write.
+    evict: List[str] = []
+    announce: List[str] = []
     for row in rows:
         art_id = row.get("id")
         root_id = row.get("root_id") or art_id
@@ -545,24 +568,13 @@ def _delete_or_detach_members(
             continue
 
         if cascade:
-            try:
-                from mantle.search.ingest.pipeline_unified import delete_artifact_from_index
-                delete_artifact_from_index(art_id, root_id, collection_id=container_id)
-            except Exception:
-                # `warning`, not `debug`. A dropped index job is the kind nobody goes looking for, and
-                # `debug` is below the default level, so the record exists and is not seen. Logged and
-                # seen are different properties. The `mark_materialized` sibling
-                # was promoted for this reason; these four were missed by that pass.
-                logger.warning("index DELETE failed for %s — the artifact is gone but its index"
-                               " entry is not, so searches keep returning it", art_id,
-                               exc_info=True)
-
             shared_elsewhere = store.count_other_containers_for_root(
                 db, root_id, container_id
             ) > 0
             if shared_elsewhere:
                 # Evict from THIS container only; the artifact survives elsewhere.
-                store.remove_artifact_from_collection(db, container_id, root_id)
+                _drop_index_under(art_id, root_id, container_id)
+                evict.append(root_id)
                 detached += 1
             elif not _may_destroy_member(db, container_id, root_id, auth):
                 #: The caller asked to destroy and may not, so the member is evicted instead — what
@@ -574,26 +586,38 @@ def _delete_or_detach_members(
                     "cascade on %s refused to destroy %s: the caller has no delete right on it "
                     "and this container is not its origin parent (audit D4)",
                     container_id, root_id)
-                store.remove_artifact_from_collection(db, container_id, root_id)
+                _drop_index_under(art_id, root_id, container_id)
+                evict.append(root_id)
                 refused += 1
             else:
-                store.delete_artifacts_by_root(db, root_id)
-                store.remove_all_edges_for_root(db, root_id)
+                # Erased, not only unlinked: every version, its blobs, its edges and its index
+                # entries (`services/artifact_erasure`). The store file is settled once, by the
+                # caller, after the whole batch.
+                _erasure.add_counts(erased, erase_artifact(db, root_id, collection_id=container_id,
+                                                           settle=False))
                 destroyed += 1
+                _emit_event(container_id, "artifact.deleted", {"artifact_id": root_id},
+                            actor_id=user_id)
+                continue
         else:
-            store.remove_artifact_from_collection(db, container_id, root_id)
+            evict.append(root_id)
             detached += 1
+        announce.append(root_id)
 
+    if evict:
+        store.remove_artifacts_from_collection(db, container_id, evict)
+    for root_id in announce:
         _emit_event(container_id, "artifact.deleted", {"artifact_id": root_id},
                     actor_id=user_id)
 
-    return {"detached": detached, "destroyed": destroyed, "refused": refused}
+    erased["destroyed"]["members"] = destroyed
+    return {"detached": detached, "destroyed": destroyed, "refused": refused, "erased": erased}
 
 
 def delete_workspace(
     db: Database, user_id: str, workspace_id: str, *, cascade: bool = False,
     auth: Any = None,
-) -> Dict[str, int]:
+) -> Dict[str, Any]:
     """Delete a workspace. Its members are DETACHED, not destroyed, unless ``cascade=True``.
 
     ``cascade=False`` (the default): each member is evicted from this workspace — its edge
@@ -617,7 +641,10 @@ def delete_workspace(
     counts = _delete_or_detach_members(db, workspace_id, user_id, rows, cascade=cascade,
                                        auth=auth)
 
-    store.delete_collection(db, workspace_id)
+    # The container itself, erased as any artifact is: its versions, blobs, edges and index entries.
+    _erasure.add_counts(counts.setdefault("erased", _erasure.empty_counts()),
+                        erase_artifact(db, workspace_id, settle=False))
+    _erasure.settle_store(db)
     # The container itself. A subscriber watching it learns the subscription's subject is gone,
     # rather than going quiet and looking merely idle.
     _emit_event(workspace_id, "artifact.deleted", {"artifact_id": workspace_id},
@@ -725,10 +752,7 @@ def _user_can_read_collection(
     col = store.get_collection_by_id(db, collection_id)
     if not col:
         return False
-    grants = store.get_active_grants_for_principal_resource(
-        db, grantee_id=user_id, resource_id=collection_id,
-    )
-    return any(getattr(g, "can_read", False) for g in grants)
+    return _reaches_for(db, user_id, collection_id, "read")
 
 
 def _user_can_add_to_collection(db: Database, user_id: str, collection_id: str) -> bool:
@@ -1106,6 +1130,22 @@ def _record_content_address(context_str: str, content_key: str,
     return _mc.with_client_keys(ctx, _mc.client_view(ctx))
 
 
+def _seal_for(root_id: str):
+    """Name the artifact a body is sealed for. A writer given no collection key (a narrowed
+    delegation) seals to the collection's drop key, which is bound to that artifact."""
+    from mantle.services import content_crypto as _cc
+
+    return _cc.content_key_artifact(root_id)
+
+
+def _sealed_to_drop() -> bool:
+    """Does a write by the acting principal go to the drop key? A narrowed delegation is given no
+    content key (`content_crypto._refuse_ember`), so what it writes is a drop until a reader opens it."""
+    from mantle.services.acting_principal import current_acting_principal
+
+    return bool(getattr(current_acting_principal(), "narrowed", None))
+
+
 def _store_content_in_s3(
     artifact_id: str,
     content: str,
@@ -1168,6 +1208,16 @@ def _mint_member_context(db, artifact_id, workspace_id, content_type, content, c
     return _mc.normalised({**own, **made})
 
 
+def _link_mask(db: Database, user_id: str, artifact_id: str) -> list:
+    """`dependencies.link_mask` for *user_id*; a check that refuses conducts nothing."""
+    from mantle.services.dependencies import AuthContext, link_mask
+    try:
+        return link_mask(AuthContext(principal_id=user_id, principal_type="user",
+                                     user_id=user_id), artifact_id, db)
+    except HTTPException:
+        return []
+
+
 def _link_to_target_collections(
     db: Database,
     user_id: str,
@@ -1195,8 +1245,10 @@ def _link_to_target_collections(
                     user_id, target_id,
                 )
                 continue
-            # Secondary containment: the artifact's creation edge is in its own container.
-            store.add_artifact_to_collection(db, target_id, artifact.root_id, origin=False)
+            # Secondary containment: the artifact's creation edge is in its own container. The
+            # link conducts no more than its writer holds (`link_mask`).
+            store.add_artifact_to_collection(db, target_id, artifact.root_id, origin=False,
+                                             propagate=_link_mask(db, user_id, artifact.id))
             # Addressed to the target collection, not the workspace: a subscriber watching the
             # collection the artifact just entered is the one that needs to hear about it.
             event_bus.emit_artifact_event_sync(
@@ -1288,12 +1340,16 @@ def _decoded_path(path: str) -> Optional[str]:
 
 def _reach(db: Database, user_id: str, container_id: str) -> dict:
     """`{action: bool}` for every owner action and Read: what `user_id` reaches on
-    `container_id` by the light-cone walk, read once for a create."""
+    `container_id` in the diamond resolver's cone, read once for a create, with the user's grants
+    read once for every action (`one_read`)."""
     from mantle.attenuation import ACTIONS
-    from mantle.search.mantle.oracle import LightConeGrantVerifier
+    from mantle.search.mantle.lightcone import LightConeResolver
+    from mantle.search.mantle.oracle import one_read
 
-    return LightConeGrantVerifier(db, ttl_s=0).reaches_each(
-        str(user_id), "user", str(container_id), ("read", *(a for a in ACTIONS if a != "read")))
+    resolver, node = LightConeResolver(db), str(container_id)
+    with one_read():
+        return {a: node in resolver.visible_of(str(user_id), [node], a)
+                for a in ("read", *(a for a in ACTIONS if a != "read"))}
 
 
 def _reads(db: Database, user_id: str, container_id: str, reach: Optional[dict] = None) -> bool:
@@ -1346,7 +1402,7 @@ def create_workspace_artifact(
     ``auth``, the caller's (the routes pass it), is authorized on the container through the light
     cone (`dependencies.check_access`): a grant on the workspace that holds a collection reaches
     into it, as every read and update does. Without one, an in-process writer, the container's own
-    grant is asked (`get_workspace`). BUG-015, 2026-11-10: a Collaborator on a shared workspace
+    grant is asked (`get_workspace`). A Collaborator on a shared workspace
     was refused (404 "Workspace not found") creating in the collections it holds.
 
     ``minted`` is the router's mint (`mint_context.Minted`); when given it is the stored context,
@@ -1370,6 +1426,7 @@ def create_workspace_artifact(
     version in place (pharos `design/architecture.md` §23, "The Commit boundary dissolves into
     mass").
     """
+    _room.require_room(db)
     # Create, or Add (fire-and-forget intake: an inbox sender), each standing alone.
     if auth is not None:
         from mantle.services.dependencies import check_access
@@ -1459,7 +1516,11 @@ def create_workspace_artifact(
         credential_endpoints=endpoints,
     )
     with _cc.content_key_artifact(root):
-        store.create_artifact(db, artifact)
+        try:
+            store.create_artifact(db, artifact)
+        except BaseException:
+            _room.undo_blob(db, cas_ref)
+            raise
 
     # Insert the stable collection_artifacts edge pointing at root_id.
     if order_key is None:
@@ -1477,8 +1538,8 @@ def create_workspace_artifact(
     # propagates the collection's grants to OTHER members for sharing; see `origin`.)
     #
     # The full owner grant goes to a creator who already holds the owner's rights on the container
-    # (John, 2026-11-01). Any other creator (an inbox's create-only sender, a `contributor`) gets
-    # update and nothing more: whoever creates an artifact may change it (BUG-118). What they can
+    # Any other creator (an inbox's create-only sender, a `contributor`) gets
+    # update and nothing more: whoever creates an artifact may change it. What they can
     # read still comes from the container, so a create-only sender opens nothing.
     owner = _holds_owners_rights(db, user_id, workspace_id, _reach_now)
     rights = (dict(can_create=True, can_read=True, can_update=True, can_delete=True,
@@ -1805,6 +1866,7 @@ def update_artifact(
     When the row written is a newer version than the one named, ``verb`` is checked on that row
     as well.
     """
+    _room.require_room(db)
     if get_workspace_unsafe(db, workspace_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Workspace not found")
 
@@ -1891,14 +1953,18 @@ def update_artifact(
         if content_type != target.content_type:
             target.content_type = content_type
             dirty = True
+    stored_ref = None
     if content is not None and content != target.content:
         # Store new content in S3; update target.context with content_key.
         if content:
-            content_key, stored_content, cas_ref = _store_content_in_s3(
-                target.id, content, target.context, owner_id=target.created_by,
-                collection_id=target.content_key_scope or target.collection_id)
+            with _seal_for(target.root_id or target.id):
+                content_key, stored_content, cas_ref = _store_content_in_s3(
+                    target.id, content, target.context, owner_id=target.created_by,
+                    collection_id=target.content_key_scope or target.collection_id)
+            stored_ref = cas_ref if cas_ref != target.content_ref else None
             target.content_ref = cas_ref or target.content_ref
             target.context = _record_content_address(target.context, content_key, cas_ref)
+            target.content_dropped = _sealed_to_drop() or None
             target.content = stored_content
         else:
             target.content = content
@@ -1920,9 +1986,13 @@ def update_artifact(
     #: No guard: `store.update_artifact` has one `return entity` and no error path, so a branch
     #: testing its result is unreachable and the `500` behind it can never be produced.
     #:
-    #: A failed persist still reaches the caller: `put_artifact` raises and nothing here catches
-    #: it.
-    store.update_artifact(db, target)
+    #: A failed persist still reaches the caller: `put_artifact` raises, after the blob this call
+    #: stored is removed.
+    try:
+        store.update_artifact(db, target)
+    except BaseException:
+        _room.undo_blob(db, stored_ref)
+        raise
     if resealed_now and target.persona_sealed:
         # Its new seals go to Origin on the updater's own credential. Origin keeps them from a
         # subject who may update the credential now (review 24), so an updater Origin would refuse
@@ -1999,6 +2069,7 @@ def upsert_identity_member(
     edges, grants and both search arms are keyed on (`search/ingest/pipeline_unified` indexes by
     `root_id`). Deriving the version id would make every rewrite a new thing.
     """
+    _room.require_room(db)
     get_workspace(db, user_id, workspace_id, required="create")
 
     target = store.get_latest_live_artifact(db, root_id, workspace_id)
@@ -2035,13 +2106,17 @@ def upsert_identity_member(
         # The context's `content_type` key follows the field, before the bytes below are stored
         # and typed by it (`mint_context.with_content_type`).
         target.context = _mc.with_content_type(target.context, content_type)
+    stored_ref = None
     if content is not None and content != target.content:
         if content:
-            content_key, stored_content, cas_ref = _store_content_in_s3(
-                target.id, content, target.context, owner_id=target.created_by,
-                collection_id=target.content_key_scope or target.collection_id)
+            with _seal_for(target.root_id or target.id):
+                content_key, stored_content, cas_ref = _store_content_in_s3(
+                    target.id, content, target.context, owner_id=target.created_by,
+                    collection_id=target.content_key_scope or target.collection_id)
+            stored_ref = cas_ref if cas_ref != target.content_ref else None
             target.content_ref = cas_ref or target.content_ref
             target.context = _record_content_address(target.context, content_key, cas_ref)
+            target.content_dropped = _sealed_to_drop() or None
             target.content = stored_content
         else:
             target.content = content
@@ -2055,7 +2130,11 @@ def upsert_identity_member(
     target.modified_by = user_id
     target.modified_time = _now_iso()
     #: No guard, same as above.
-    store.update_artifact(db, target)
+    try:
+        store.update_artifact(db, target)
+    except BaseException:
+        _room.undo_blob(db, stored_ref)
+        raise
     _index_identity_member(target, user_id, vector, replace=True)
     _emit_event(workspace_id, "artifact.updated", {"artifact": target.to_dict()}, actor_id=user_id)
     if report is not None:
@@ -2089,9 +2168,10 @@ def _index_identity_member(artifact: ArtifactEntity, user_id: str, vector, *,
 def delete_artifact(
     db: Database, user_id: str, workspace_id: str, artifact_id: str, *, cascade: bool = False,
     auth: Any = None,
-) -> Dict[str, int]:
-    """Delete one artifact version plus the copies of it that live outside the vertex —
-    the object-storage content and the search index.
+) -> Dict[str, Any]:
+    """Erase one artifact: every version of it, the content blobs they hold (unless another row
+    still names one), its edges and its search-index entries (`services/artifact_erasure`).
+    Returns the member counts and, under ``erased``, what the erase destroyed and kept.
 
     ``workspace_id`` is the containing collection and is REQUIRED, not optional. Both the
     S3 arm and the index arm are keyed on it, so a blank one deletes the row and leaves the
@@ -2118,40 +2198,17 @@ def delete_artifact(
     _require(db, user_id, auth, artifact.id, "delete")
 
     children = store.list_collection_artifacts(db, artifact_id, include_archived=True)
-    counts = {"detached": 0, "destroyed": 0, "refused": 0}
+    counts: Dict[str, Any] = {"detached": 0, "destroyed": 0, "refused": 0,
+                              "erased": _erasure.empty_counts()}
     if children:
         counts = _delete_or_detach_members(db, artifact_id, user_id, children, cascade=cascade,
                                            auth=auth)
 
-    # S3 cleanup — read the content_key straight from context.
-    try:
-        ctx = _safe_parse_context(artifact.context)
-        # Validated, not trusted: an unchecked key here deletes ANOTHER tenant's object from both
-        # the edge and durable buckets, and needs no read access to that artifact whatsoever.
-        content_key = _safe_content_key(ctx, artifact_id)
-        if content_key:
-            from mantle.services.content_service import delete_object
-            delete_object(content_key)
-    except Exception:
-        logger.debug("S3 cleanup failed", exc_info=True)
-
-    # If this was the only live version for the root, drop all edges too.
-    other_versions = [
-        v for v in store.list_version_history(db, artifact.root_id) if v.id != artifact_id
-    ]
-
-    store.delete_artifact(db, artifact_id)
-
-    if not other_versions:
-        store.remove_all_edges_for_root(db, artifact.root_id)
-
-    try:
-        from mantle.search.ingest.pipeline_unified import delete_artifact_from_index
-        # collection_id is REQUIRED for the removal to happen at all — without it both arms
-        # no-op and the deleted artifact's chunks (with their plaintext text) stay searchable.
-        delete_artifact_from_index(artifact_id, artifact.root_id, collection_id=workspace_id)
-    except Exception:
-        logger.debug("search delete failed", exc_info=True)
+    # The artifact itself: every version, the blobs they hold, their edges and their index entries
+    # (`services/artifact_erasure`). A blob another artifact still names is kept and counted.
+    _erasure.add_counts(counts.setdefault("erased", _erasure.empty_counts()),
+                        erase_artifact(db, artifact_id, collection_id=workspace_id, settle=False))
+    _erasure.settle_store(db)
 
     _emit_event(workspace_id, "artifact.deleted", {"artifact_id": artifact_id}, actor_id=user_id)
     return counts
@@ -2283,7 +2340,7 @@ def remove_artifact_from_container(
             status.HTTP_409_CONFLICT,
             "This was made here. Remove it everywhere, or keep it here and also show it there.")
     if not held_elsewhere:
-        # 2026-10-14, John: Remove only unlinks. An artifact held nowhere else used to be destroyed.
+        # Remove only unlinks. An artifact held nowhere else used to be destroyed.
         current = (store.get_current_in_collection(db, container_id, root_id)
                    or store.get_latest_live_artifact(db, root_id))
         if current is None:
@@ -2336,7 +2393,9 @@ def add_artifact_to_workspace(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Artifact not readable")
 
     order_key = after_key(store.get_last_order_key(workspace_db, workspace_id))
-    store.add_artifact_to_collection(workspace_db, workspace_id, artifact_root_id, order_key)
+    store.add_artifact_to_collection(workspace_db, workspace_id, artifact_root_id, order_key,
+                                     origin=False,
+                                     propagate=_link_mask(workspace_db, user_id, live.id))
     return live
 
 
@@ -2432,6 +2491,7 @@ def initiate_upload_and_create_artifact(
 
     Requires ``create`` on the workspace; raises ``HTTPException(404)`` otherwise.
     """
+    _room.require_room(db)
     from mantle.services.content_service import get_content_storage_mode
     from mantle.services.ingest_runner_service import describe_content_processing
 
@@ -2499,6 +2559,11 @@ def initiate_upload_and_create_artifact(
 _UPLOAD_STATUSES = ("uploading", "failed", "complete")
 
 
+def artifact_uploaded(ctx: Dict[str, Any]) -> bool:
+    """Whether a context records a finished upload: its bytes are recorded and no upload is open."""
+    return "upload" not in ctx and bool(ctx.get("content_sha256") or ctx.get("content_cas_ref"))
+
+
 def update_upload_status(
     db: Database,
     user_id: str,
@@ -2557,6 +2622,12 @@ def update_upload_status(
 
     artifact = get_workspace_artifact(db, user_id, workspace_id, upload_id)
     ctx = _safe_parse_context(artifact.context)
+
+    # A finished upload stays finished. The content PUT completes the upload itself, and the
+    # client's progress reports are sent without waiting, so a report, a `complete` or a `failed`
+    # can arrive after it: none of them reopens the upload, and each answers with the artifact.
+    if artifact_uploaded(ctx):
+        return artifact
 
     if context_patch:
         for k, v in context_patch.items():

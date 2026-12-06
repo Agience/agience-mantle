@@ -1,4 +1,5 @@
 """`PUT /type-definitions/{server}` — Crystal publishes a server's type definitions.
+`GET /type-definitions` lists each type with its label and audience, for the app.
 
 Crystal holds the type registry; Mantle reads one part of it. A type's `offer` says which fields
 give its artifacts their title, description and tags, and the indexer reads it from here
@@ -8,7 +9,7 @@ this route is a service's.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -42,6 +43,20 @@ class TypesPublishResponse(BaseModel):
     archived: int
     refused: Dict[str, List[str]] = Field(default_factory=dict)
     offer_changed: List[str] = Field(default_factory=list)
+
+
+class TypeOffer(BaseModel):
+    """One loaded type: its content type, its label, and who its artifacts are for."""
+    content_type: str
+    label: Optional[str] = None
+    audience: Optional[str] = Field(
+        None, description="`person` for a type a person makes and reads, `platform` for one the "
+                          "platform keeps for itself, from the nearest type in its lineage that "
+                          "says; null when none does.")
+
+
+class TypeOffersResponse(BaseModel):
+    types: List[TypeOffer]
 
 
 def _publish(store_db: Database, server: str, definitions: List[dict]) -> dict:
@@ -90,3 +105,20 @@ async def publish_type_definitions(
     if result["offer_changed"]:
         background.add_task(_reindex, result["offer_changed"])
     return TypesPublishResponse(server=server, **result)
+
+
+@router.get(
+    "/type-definitions",
+    responses={c: {"description": ERROR_DESCRIPTIONS[c]} for c in (401,)},
+    response_model=TypeOffersResponse,
+    summary="List the types and who each is for",
+    description=(
+        "Every type this node has a definition for, with its label and its `audience`. The "
+        "create list and the Type filter read `audience: person` from here, as recall does, so "
+        "none keeps a list of its own."
+    ),
+)
+async def list_type_definitions(auth: AuthContext = Depends(get_auth)) -> TypeOffersResponse:
+    if not (auth.user_id or auth.principal_type):
+        raise HTTPException(status_code=401, detail="Missing authorization")
+    return TypeOffersResponse(types=[TypeOffer(**o) for o in type_offers.offers()])

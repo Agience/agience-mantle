@@ -149,7 +149,7 @@ def _master_key_store(kek, db_factory):
     from .threshold_custody import build_threshold_store, custody_kind
 
     if custody_kind() == "threshold":
-        # Only isolated production claims custody (John, 2026-11-02).
+        # Only isolated production claims custody.
         from mantle.services import custody_plane
         custody_plane.require_isolated_production(custody_plane.keys_dir())
         return build_threshold_store(kek, db_factory)
@@ -282,6 +282,11 @@ class _LazyDb:
 
     def __getattr__(self, name):
         return getattr(self._factory(), name)
+
+    def resolve_store(self):
+        """The store this stands for, so a reader that asks what kind of store it holds (the light
+        cone's grant reach index, its per-request memo) sees the store, not this wrapper."""
+        return self._factory()
 
 
 # ---------------------------------------------------------------------------

@@ -30,13 +30,11 @@ else:
 
 from mantle.entities.artifact import Artifact as ArtifactEntity
 from mantle.entities.collection import Collection as CollectionEntity
-from mantle.entities.grant import Grant as GrantEntity
 
 from mantle.db.backend import (
     # Collections
     create_collection as db_create_collection,
     get_collection_by_id as db_get_collection_by_id,
-    get_collections_by_owner_id as db_get_collections_by_owner_id,
     update_collection as db_update_collection,
     delete_collection as db_delete_collection,
     get_collection_ids_for_root as db_get_collection_ids_for_root,
@@ -48,14 +46,9 @@ from mantle.db.backend import (
     get_latest_live_artifact as db_get_latest_live_artifact,
     get_current_in_collection as db_get_current_in_collection,
     get_current_in_collection_many as db_get_current_in_collection_many,
-    get_current_in_any_collection_many as db_get_current_in_any_collection_many,
     list_collection_artifacts as db_list_collection_artifacts,
     archive_artifact as db_archive_artifact,
     remove_artifact_from_collection as _db_remove_edge,
-
-
-    # Grants - unified authorization records
-    get_active_collection_ids_for_user as db_get_active_collection_ids_for_user,
 )
 
 
@@ -276,51 +269,6 @@ def ensure_collection_key(db: Database, collection: CollectionEntity, creator_id
                      collection.id, exc)
 
 
-def get_collections_for_user(
-    db: Database,
-    user_id: Optional[str],
-    grant_key: Optional[GrantEntity] = None,
-) -> List[CollectionEntity]:
-    """
-    Get collections accessible to user/grant key.
-    Includes: owned collections + grant-accessible collections + grant_key collection.
-    """
-    from mantle.db.backend import get_containers_for_user as db_get_containers_for_user
-    owned = db_get_containers_for_user(db, user_id) if user_id else []
-    seen_ids: Set[str] = {c.id for c in owned}
-
-    # Grant-accessible collections (e.g. Agience platform collections shared read-only)
-    if user_id:
-        try:
-            grant_col_ids = db_get_active_collection_ids_for_user(db, user_id)
-            for col_id in grant_col_ids:
-                if col_id not in seen_ids:
-                    col = db_get_collection_by_id(db, col_id)
-                    if col:
-                        owned.append(col)
-                        seen_ids.add(col_id)
-        except Exception:
-            logger.exception("get_collections_for_user: failed resolving user grants")
-
-    # Grant key grant
-    if grant_key:
-        if (
-            grant_key.grantee_type == GrantEntity.GRANTEE_GRANT_KEY
-            and grant_key.can_read
-        ):
-            read_requires_identity = (
-                grant_key.read_requires_identity
-                if grant_key.read_requires_identity is not None
-                else grant_key.requires_identity
-            )
-            if not (read_requires_identity and not user_id):
-                shared = db_get_collection_by_id(db, grant_key.resource_id)
-                if shared and shared.id not in seen_ids:
-                    owned.append(shared)
-    
-    return owned
-
-
 def get_collection_for_user(
     db: Database,
     user_id: Optional[str],
@@ -337,6 +285,15 @@ def get_collection_for_user(
     return collection
 
 
+def _reaches(db: Database, user_id: Optional[str], collection_id: str, action: str) -> bool:
+    """Does `user_id` reach `collection_id` for `action`, by the diamond resolver's one rule (a
+    grant on it or above it on an edge that carries the action, and no deny reaching it)?"""
+    if not user_id:
+        return False
+    from mantle.search.mantle.lightcone import LightConeResolver
+    return collection_id in LightConeResolver(db).visible_of(str(user_id), [collection_id], action)
+
+
 def update_user_collection(
     db: Database,
     user_id: Optional[str],
@@ -347,8 +304,8 @@ def update_user_collection(
     """Rename and/or re-describe a collection, returning the updated entity.
 
     ``None`` and empty values leave the corresponding field unchanged, so this cannot be used to
-    blank a name or description. Requires an active grant carrying ``can_update`` on the
-    collection; a caller without one — including an anonymous ``user_id=None`` — gets
+    blank a name or description. Requires that the caller reach the collection for update
+    (`_reaches`); a caller who does not — including an anonymous ``user_id=None`` — gets
     ``HTTPException(404)``, the same answer as a collection that does not exist, so refusal does
     not disclose existence. Raises ``HTTPException(500)`` if the store rejects the write.
     """
@@ -356,11 +313,7 @@ def update_user_collection(
     if not collection:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
 
-    from mantle.db.backend import get_active_grants_for_principal_resource
-    grants = get_active_grants_for_principal_resource(
-        db, grantee_id=user_id, resource_id=collection_id,
-    ) if user_id else []
-    if not any(getattr(g, "can_update", False) for g in grants):
+    if not _reaches(db, user_id, collection_id, "update"):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
 
     if name:
@@ -385,11 +338,7 @@ def delete_user_collection(db: Database, user_id: Optional[str], collection_id: 
     if not collection:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
 
-    from mantle.db.backend import get_active_grants_for_principal_resource
-    grants = get_active_grants_for_principal_resource(
-        db, grantee_id=user_id, resource_id=collection_id,
-    ) if user_id else []
-    if not any(getattr(g, "can_delete", False) for g in grants):
+    if not _reaches(db, user_id, collection_id, "delete"):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
 
     # 1) Fetch all artifacts currently linked to this collection
@@ -602,46 +551,6 @@ def get_collection_artifacts_by_root_ids(
     current = db_get_current_in_collection_many(db, collection_id, roots)
     artifacts = [a for a in (current.get(root_id) for root_id in roots)
                  if a is not None and not getattr(a, "is_archived", False)]
-    _attach_committed_collection_ids(db, artifacts)
-    return artifacts
-
-
-def get_collection_artifacts_batch_global(
-    db: Database,
-    user_id: Optional[str],
-    artifact_root_ids: List[str],
-) -> List[ArtifactEntity]:
-    """Batch fetch multiple artifacts across all accessible collections by root IDs.
-
-    A genuine batch on both axes: one chunked store read covers every distinct root
-    (``ArtifactStore.versions_of_many``), and which collection a root is visible through is
-    decided in memory against the caller's accessible set. The lineage is the same lineage
-    whichever collection is being asked about, so re-reading it per candidate collection buys
-    nothing, and re-reading it per root made the cost O(roots x collections) round trips for an
-    answer that depends on one read.
-
-    Candidate collections are ordered owned-first, then grant-reachable, so a root visible
-    through more than one resolves the same way on every call. A `set` alone leaves that tie to
-    hash order, which is per-process. Results follow the order the roots were named in."""
-    owned_collections = db_get_collections_by_owner_id(db, user_id) if user_id else []
-    collection_ids: List[str] = list(dict.fromkeys(c.id for c in owned_collections))
-    if user_id:
-        try:
-            granted = db_get_active_collection_ids_for_user(db, user_id)
-        except Exception:
-            logger.exception("get_collection_artifacts_batch_global: failed resolving user grants")
-            granted = []
-        seen_collections = set(collection_ids)
-        for cid in granted:
-            if cid not in seen_collections:
-                seen_collections.add(cid)
-                collection_ids.append(cid)
-
-    roots = list(dict.fromkeys(artifact_root_ids or []))
-    current = db_get_current_in_any_collection_many(db, roots, collection_ids)
-    artifacts = [a for a in (current.get(root_id) for root_id in roots)
-                 if a is not None and not getattr(a, "is_archived", False)]
-
     _attach_committed_collection_ids(db, artifacts)
     return artifacts
 

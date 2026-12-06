@@ -23,7 +23,6 @@ import contextlib
 
 import json
 import logging
-import os
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -48,9 +47,29 @@ from mantle.entities.collection import Collection as CollectionEntity, COLLECTIO
 from mantle import config
 from mantle.config import AGIENCE_PLATFORM_USER_ID
 from mantle.services import mint_context as _mc
+# The one instance namespace, kept where peer signing reads it; the seed modules import it from here.
+from mantle.services.peer_signing import get_instance_namespace
 from mantle.services.platform_topology import get_id_optional, register_id
 
 logger = logging.getLogger(__name__)
+
+#: How many times a seed write that met a concurrent change to the store is run (`seq.write`
+#: withdraws what Origin co-signed and asks to run it again).
+CONFLICT_ATTEMPTS = 3
+
+
+def _rerun(fn, *args, **kwargs):
+    """`fn` run again while the store changed under it; the last conflict is raised."""
+    from mantle.db.seq import ReachChangeConflict
+    for attempt in range(CONFLICT_ATTEMPTS):
+        try:
+            return fn(*args, **kwargs)
+        except ReachChangeConflict:
+            if attempt == CONFLICT_ATTEMPTS - 1:
+                raise
+            logger.info("seed write met a concurrent change; running it again (%s)",
+                        getattr(fn, "__name__", fn))
+
 
 
 @dataclass
@@ -108,33 +127,6 @@ class SeedReport:
 # ---------------------------------------------------------------------------
 # Instance namespace
 # ---------------------------------------------------------------------------
-
-
-def _keys_dir() -> Path:
-    """Read KEYS_DIR env at call time so tests can monkeypatch it."""
-    val = os.getenv("KEYS_DIR")
-    if val:
-        return Path(val)
-    from mantle import config
-    return config.KEYS_DIR
-
-
-def get_instance_namespace() -> uuid.UUID:
-    """Return the per-deployment UUID4 used as the namespace for UUID5 derivation.
-
-    Stored at ``$KEYS_DIR/instance.uuid`` and minted on first call. Idempotent.
-    """
-    path = _keys_dir() / "instance.uuid"
-    if path.is_file():
-        try:
-            return uuid.UUID(path.read_text(encoding="utf-8").strip())
-        except (ValueError, OSError):
-            logger.warning("instance.uuid at %s was unreadable — rotating", path)
-    new_ns = uuid.uuid4()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(str(new_ns), encoding="utf-8")
-    logger.info("Minted new instance namespace %s at %s", new_ns, path)
-    return new_ns
 
 
 def derive_uuid(instance_namespace: uuid.UUID, namespace: str, slug: str) -> str:
@@ -204,7 +196,7 @@ def _resolve_directive(
     if directive == "file":
         # arg is "PATH" or "PATH:KEY"
         path_part, _, key_part = arg.partition(":")
-        path = _keys_dir() / path_part
+        path = config.keys_dir() / path_part
         if not path.is_file():
             return None
         try:
@@ -412,7 +404,7 @@ def _apply_artifact_card(
             created_by=AGIENCE_PLATFORM_USER_ID,
             created_time=now,
         )
-        db_create_artifact(store_db, entity)
+        _rerun(db_create_artifact, store_db, entity)
         report.artifacts_added += 1
         logger.info("Seeded artifact %s/%s (id=%s)", namespace, slug, artifact_uuid)
     except Exception as exc:
@@ -462,7 +454,8 @@ def _apply_edges(
             report.edges_skipped += 1
             continue
         try:
-            db_add_artifact_to_collection(
+            _rerun(
+                db_add_artifact_to_collection,
                 store_db, container, child, order_key,
                 origin=origin, propagate=propagate, relationship=relationship,
             )
@@ -534,7 +527,7 @@ def _create_platform_collection(store_db: Database, collection) -> None:
         from mantle.services.content_crypto import collection_key_minted_by
         with collection_key_minted_by(str(actor.principal_id) if actor is not None else "",
                                       collection.id):
-            db_create_collection(store_db, collection)
+            _rerun(db_create_collection, store_db, collection)
         if actor is not None and rj.installed():
             db_upsert_user_collection_grant(
                 store_db, user_id=str(actor.principal_id), collection_id=collection.id,
@@ -667,7 +660,12 @@ def seed_from_artifacts(
     # on the next boot, and the per-user run resolves platform refs via them).
     _persist_seed_ids(store_db, new_ids)
 
-    # Second pass: resolve templates + references in artifact bodies, then apply.
+    # Second pass: resolve templates + references in artifact bodies, then apply: every
+    # collection before any artifact, whatever their files' order. An artifact's content is
+    # encrypted under its collection's key, which the seeding principal holds by the creation
+    # grant its collection's write gives it; written first, the collection has neither, and the
+    # key is refused (GrantDenied).
+    artifact_cards.sort(key=lambda a: not _is_collection_content_type(a.body.get("content_type") or ""))
     for artifact in artifact_cards:
         ns = artifact.body["namespace"]
         slug = artifact.body["slug"]

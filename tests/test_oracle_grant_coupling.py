@@ -335,50 +335,31 @@ class TestEndToEnd:
 # The real verifier delegates to the light cone (it does not reimplement it)
 # ---------------------------------------------------------------------------
 
-class _Grant:
-    """A grant as `mask_of` reads one: a resource, an effect, and the action flags."""
-
-    def __init__(self, resource_id, effect="allow", **flags):
-        self.resource_id = resource_id
-        self.effect = effect
-        for action in ("create", "read", "update", "delete", "evict", "invoke", "add",
-                       "share", "admin"):
-            setattr(self, "can_" + action, flags.get("can_" + action, False))
-
-
 class _Resolver:
-    """The seam the verifier reads reach through: which grants a requester holds.
+    """The seam the verifier reads reach through: `visible_of`, the members of the asked targets
+    in the requester's cone for an action. A double names each requester's cone per action; how a
+    grant above a collection reaches it, and how a deny beats an allow, are the resolver's own
+    properties, pinned in its tests and in the seeded-world tests below."""
 
-    The verifier asks "may this requester reach THIS collection" by walking up from the collection
-    and testing each resource on the way against the requester's grants. So a double describes
-    reach by naming grants, where it once named resolved `(principal, collection)` pairs — the
-    property each test pins is unchanged, and the mechanism it is expressed through is the one that
-    now decides.
-    """
-
-    def __init__(self, by_requester):
-        self._by = by_requester
+    def __init__(self, cones):
+        self._cones = cones          # {requester: {action: {node, ...}}}
         self.calls = []
 
+    def visible_of(self, requester_id, targets, action="read", *, principal_type="user"):
+        self.calls.append((requester_id, principal_type))
+        cone = self._cones.get(requester_id, {}).get(action, set())
+        return {t for t in targets if t in cone}
+
     def _grants_for(self, requester_id, requester_type):
-        self.calls.append((requester_id, requester_type))
-        return list(self._by.get(requester_id, ()))
-
-
-def _chain_is(monkeypatch, *resources):
-    """`light_cone` yields these, in this order — the collection and whatever sits above it."""
-    import mantle.db.backend as backend
-
-    monkeypatch.setattr(backend, "light_cone",
-                        lambda db, aid, action, **kw: iter(resources))
+        """A check with no collection reads the requester's grants for the roots they reach."""
+        return []
 
 
 class TestLightConeGrantVerifier:
-    def test_authorizes_only_what_the_requester_reaches(self, monkeypatch):
-        """Alice holds a grant that reaches the collection; Mallory holds none. The verifier's
-        answer follows the requester's reach and nothing else."""
-        _chain_is(monkeypatch, COLLECTION)
-        resolver = _Resolver({ALICE: [_Grant(COLLECTION, can_read=True)]})
+    def test_authorizes_only_what_the_requester_reaches(self):
+        """Alice's cone holds the collection; Mallory's holds nothing. The verifier's answer
+        follows the requester's cone and nothing else."""
+        resolver = _Resolver({ALICE: {"read": {COLLECTION}}})
         v = LightConeGrantVerifier(object(), resolver=resolver)
 
         assert v.authorized(requester_id=ALICE, requester_type="user",
@@ -388,32 +369,21 @@ class TestLightConeGrantVerifier:
                                 principal_id=PRINCIPAL, collection_id=COLLECTION,
                                 action="read")
 
-    def test_a_grant_above_the_collection_reaches_it(self, monkeypatch):
-        """The walk is what makes a container's grant reach what it contains. Alice's grant names
-        the PARENT, and the collection is authorized because the chain passes through it."""
-        _chain_is(monkeypatch, COLLECTION, "parent-collection")
-        resolver = _Resolver({ALICE: [_Grant("parent-collection", can_read=True)]})
+    def test_a_key_check_asks_the_resolver_only_for_its_collection(self):
+        """The check names the collection it opens, so the resolver's cost follows the targets."""
+        resolver = _Resolver({ALICE: {"read": {COLLECTION, "elsewhere"}}})
+        asked = []
+        real = resolver.visible_of
+        resolver.visible_of = lambda who, targets, action="read", **kw: (
+            asked.append(sorted(targets)) or real(who, targets, action, **kw))
         v = LightConeGrantVerifier(object(), resolver=resolver)
 
         assert v.authorized(requester_id=ALICE, requester_type="user",
-                            principal_id=PRINCIPAL, collection_id=COLLECTION,
-                            action="read")
+                            principal_id=PRINCIPAL, collection_id=COLLECTION, action="read")
+        assert asked == [[COLLECTION]]
 
-    def test_a_deny_nearer_the_collection_beats_an_allow_above_it(self, monkeypatch):
-        """Deny-first, at every level, matching `check_access`: nothing further up re-allows what a
-        nearer deny refused."""
-        _chain_is(monkeypatch, COLLECTION, "parent-collection")
-        resolver = _Resolver({ALICE: [_Grant(COLLECTION, effect="deny", can_read=True),
-                                      _Grant("parent-collection", can_read=True)]})
-        v = LightConeGrantVerifier(object(), resolver=resolver)
-
-        assert not v.authorized(requester_id=ALICE, requester_type="user",
-                                principal_id=PRINCIPAL, collection_id=COLLECTION,
-                                action="read")
-
-    def test_a_grant_for_another_action_does_not_authorize_this_one(self, monkeypatch):
-        _chain_is(monkeypatch, COLLECTION)
-        resolver = _Resolver({ALICE: [_Grant(COLLECTION, can_update=True)]})
+    def test_a_cone_for_another_action_does_not_authorize_this_one(self):
+        resolver = _Resolver({ALICE: {"update": {COLLECTION}}})
         v = LightConeGrantVerifier(object(), resolver=resolver)
 
         assert not v.authorized(requester_id=ALICE, requester_type="user",
@@ -423,7 +393,6 @@ class TestLightConeGrantVerifier:
     def test_a_principal_with_no_grants_is_denied_everything(self, monkeypatch):
         import mantle.search.mantle.lightcone as lc
 
-        _chain_is(monkeypatch, COLLECTION)
         monkeypatch.setattr(lc, "resolve_authorized_contexts",
                             lambda db, who, *, lightcone, action, principal_type="user": [])
         v = LightConeGrantVerifier(object(), resolver=_Resolver({}))
@@ -434,27 +403,21 @@ class TestLightConeGrantVerifier:
                                 principal_id=PRINCIPAL, collection_id=None,
                                 action="read")
 
-    def test_memoization_does_not_outlive_its_ttl(self, monkeypatch):
-        """The authorization cache must expire; key material may be cached longer.
-
-        The memo now holds the requester's GRANTS rather than resolved pairs, because that is what
-        the walk reads. It is kept for the reason it existed: the TTL is what bounds how long a
-        revoked grant keeps working, and dropping it would change that silently.
-        """
-        _chain_is(monkeypatch, COLLECTION)
-        resolver = _Resolver({ALICE: [_Grant(COLLECTION, can_read=True)]})
-        v = LightConeGrantVerifier(object(), resolver=resolver, ttl_s=0)
+    def test_a_key_check_outside_a_read_scope_asks_the_resolver_each_time(self):
+        """Nothing outside a `one_read()` scope holds a key check's answer, so a revoked grant stops
+        opening on the next check, whatever the TTL."""
+        resolver = _Resolver({ALICE: {"read": {COLLECTION}}})
+        v = LightConeGrantVerifier(object(), resolver=resolver, ttl_s=60)
         for _ in range(3):
             v.authorized(requester_id=ALICE, requester_type="user",
                          principal_id=PRINCIPAL, collection_id=COLLECTION,
                          action="read")
-        assert len(resolver.calls) == 3, "a zero TTL must not memoize the decision"
+        assert len(resolver.calls) == 3
 
-    def test_the_requester_type_reaches_the_lookup(self, monkeypatch):
+    def test_the_requester_type_reaches_the_lookup(self):
         """A grant key's grants are resolved differently from a user's, so the type has to travel
         with the id or the wrong set is read."""
-        _chain_is(monkeypatch, COLLECTION)
-        resolver = _Resolver({ALICE: [_Grant(COLLECTION, can_read=True)]})
+        resolver = _Resolver({ALICE: {"read": {COLLECTION}}})
         v = LightConeGrantVerifier(object(), resolver=resolver, ttl_s=0)
         v.authorized(requester_id=ALICE, requester_type="grant_key",
                      principal_id=PRINCIPAL, collection_id=COLLECTION, action="read")

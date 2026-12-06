@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import os
 
+from mantle.atomic_file import write_atomic
+
 from .store import ContentStore
 
 # cas/ objects are write-once at a content address (promotion is skip-if-exists), so this header
@@ -102,7 +104,7 @@ class S3ContentStore(ContentStore):
 
 class DirContentStore(ContentStore):
     """A directory-backed content mirror — the same opaque `cas/<sha>` interface as S3ContentStore,
-    but the shared store is a filesystem directory (a CIFS-mounted NAS share, a mounted volume).
+    but the shared store is a filesystem directory (a CIFS-mounted network share, a mounted volume).
 
     For an on-prem fleet with no cloud bucket: content promotes to the shared directory and reads
     pull through from it, exactly as the S3 mirror does, with no boto/creds. Ciphertext-only from
@@ -119,11 +121,9 @@ class DirContentStore(ContentStore):
         return self.root / key.replace("/", os.sep)
 
     def put(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> None:
-        p = self._p(key)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, p)     # atomic; cas/ is write-once so any racer writes byte-identical content
+        # atomic and fsync'd; each writer has its own temp file, and cas/ is write-once, so a
+        # racer writes byte-identical content
+        write_atomic(self._p(key), data)
 
     def get(self, key: str) -> bytes:
         p = self._p(key)
@@ -142,9 +142,9 @@ class DirContentStore(ContentStore):
 
 
 class SMBContentStore(ContentStore):
-    """A userspace-SMB content mirror — the same `cas/` interface, backed by an SMB share (a NAS)
+    """A userspace-SMB content mirror — the same `cas/` interface, backed by an SMB share (a file server)
     reached directly over the network via `smbprotocol`: no CIFS mount, no sudo. For a WSL ember
-    that cannot mount the NAS. Scoped to one share with a gated, least-privilege account (never the
+    that cannot mount the share. Scoped to one share with a gated, least-privilege account (never the
     admin), so the fleet touches only that share. Ciphertext-only from the store's view (the tier
     re-encrypts under the shared cipher and verifies sha256 against the ref).
 

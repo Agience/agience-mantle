@@ -915,10 +915,17 @@ class TestStateIsARequestFieldNotAFilter:
 
 
 class TestAFilterIsNotARecall:
-    def test_a_query_of_only_filters_is_refused(self, stack):
-        with pytest.raises(QueryFilterError) as exc:
-            _accessor(stack).search(_query("type:application/pdf"))
-        assert "not a recall by itself" in str(exc.value)
+    def test_a_query_of_only_filters_lists_what_the_filter_names_newest_first(self, stack):
+        """B-4853 (pilot A15): a filter-only recall answered 400, so a client could not list its
+        PDFs, or its artifacts with a tag, without inventing a search term. It is a listing: the
+        artifacts the caller can read that the filter names, ordered by recency, with no score."""
+        _act(ALICE, "user")
+        result = _accessor(stack).search(_query("type:application/pdf"))
+        assert _ids(result) == PDFS_ALICE_CAN_READ
+        assert result.ordering == "recency"
+        assert result.applied_filters == ["content_type:application/pdf"]
+        tagged = _accessor(stack).search(_query("tag:budget"))
+        assert _ids(tagged) == {PDF, NOTE}, "by tag alone, and never the tagged artifact Alice cannot read"
 
     def test_candidates_refuses_it_too(self, stack):
         with pytest.raises(QueryFilterError):
@@ -1150,3 +1157,90 @@ def test_a_scope_naming_only_unreachable_ids_searches_NOTHING() -> None:
         "scope is being probed for existence again; `router_accessor` already applies scope as "
         "an intersection, so the probe buys nothing and leaks existence"
     )
+
+
+class TestOwnerMeLeavesOutWhatTheCallerDidNotMake:
+    """B-4856 (pilot A15): a person's recall listed the platform's seeded artifacts beside their
+    own. `owner_id:me` keeps what the caller made, so it leaves out what the platform seeded and
+    what others shared, with no special case for either; `!owner_id:me` keeps only those."""
+
+    def test_me_is_the_caller(self):
+        plan = plan_recall("quasar owner_id:me", caller="user-bob")
+        assert plan.predicate(_doc(PDF)), "Bob made it"
+        assert not plan.predicate({**_doc(PDF), "created_by": "platform"}), "the platform's seed is not his"
+        not_mine = plan_recall("quasar !owner_id:me", caller="user-bob")
+        assert not not_mine.predicate(_doc(PDF))
+
+    def test_me_with_no_caller_is_refused(self):
+        with pytest.raises(QueryFilterError):
+            plan_recall("quasar owner_id:me")
+
+    def test_a_recall_of_only_what_alice_made_holds_nothing_she_did_not(self, stack):
+        _act(ALICE, "user")
+        assert _ids(_accessor(stack).search(_query("owner_id:me"))) == set(), "Bob made every one"
+        assert _ids(_accessor(stack).search(_query("!owner_id:me"))) == AUTHORIZED
+
+
+@pytest.mark.asyncio
+class TestAHitIsNeverUntitled:
+    @patch("mantle.search.mantle.wiring.build_sse_search_accessor")
+    async def test_a_hit_with_no_title_the_caller_can_open_says_untitled(self, builder, client):
+        """B-4856: a seeded artifact's title is sealed under keys a person does not hold, and its
+        hit came back `title: null`."""
+        from unittest.mock import MagicMock
+
+        from mantle.search.types import SearchHit, SearchResult
+
+        hit = SearchHit(doc_id=PDF, score=None, root_id=PDF, version_id=PDF, title="",
+                        description="", content="", tags=[], metadata={})
+        accessor = MagicMock()
+        accessor.search.return_value = SearchResult(
+            hits=[hit], total=1, parsed_query=parse_query("x"), applied_filters=[],
+            corrections=[], ordering="recency")
+        builder.return_value = accessor
+        resp = await client.post("/artifacts/recall", headers={"Authorization": "Bearer fake-token"},
+                                 json={"query_text": "x"})
+        assert resp.status_code == 200, resp.text
+        assert [h["title"] for h in resp.json()["hits"]] == ["Untitled"]
+
+
+def test_every_count_a_delete_answers_is_documented():
+    """B-4856: a client reads what each count in a DELETE response means from the schema."""
+    from mantle.routers.artifacts_router import (DeleteArtifactResponse, DeleteDestroyedCounts,
+                                                 DeleteKeptCounts)
+
+    for model in (DeleteArtifactResponse, DeleteDestroyedCounts, DeleteKeptCounts):
+        bare = [n for n, f in model.model_fields.items() if n != "id" and not f.description]
+        assert not bare, "%s: %s carry no description" % (model.__name__, bare)
+
+
+class TestATagIsAMembershipEdge:
+    """B-4855 (pilot A15): a tag set on create is a membership edge from a group artifact, not the
+    origin parent, so `tag:<group id>` reads the group's members, once per group per recall."""
+
+    GROUP = "group-cover-art"
+
+    def _with_group(self, stack, members):
+        store = _FakeStoreDB()
+
+        class _Graph(_FakeGraph):
+            def edges_of(self, node, label=None, direction="out", limit=None) -> list:
+                return [{"src": node, "dst": m, "label": "contains"} for m in members.get(node, [])]
+        store.graph = _Graph()
+        return MantleSseSearchAccessor(
+            _FakeLightCone(AUTHORIZED), store_db=store,
+            embeddings=lambda texts: [list(QUERY_VEC) for _ in texts],
+            narrower=stack["narrower"], ranker=stack["vector"])
+
+    def test_a_tag_finds_what_the_group_holds_and_nothing_it_does_not(self, stack):
+        _act(ALICE, "user")
+        accessor = self._with_group(stack, {self.GROUP: [IMAGE, SECRET]})
+        assert _ids(accessor.search(_query("tag:%s" % self.GROUP))) == {IMAGE}, (
+            "the group's member Alice can read, never the one she cannot")
+        assert _ids(accessor.search(_query("%s tag:%s" % (TERM, self.GROUP)))) == {IMAGE}
+        assert IMAGE not in _ids(accessor.search(_query("%s !tag:%s" % (TERM, self.GROUP))))
+
+    def test_the_old_tags_still_match_beside_the_edges(self, stack):
+        _act(ALICE, "user")
+        accessor = self._with_group(stack, {self.GROUP: [IMAGE]})
+        assert _ids(accessor.search(_query("tag:budget"))) == {PDF, NOTE}

@@ -59,7 +59,7 @@ NAMED_SURFACE = ("services/acting_principal.py",)
 
 # Sibling Agience packages and the reasoning stack. An embedding consumer installs NONE of these.
 #
-# A non-Agience entry was removed 2026-08-25 [John: that brand must not appear in this repo], and
+# A non-Agience entry was removed because that brand must not appear in this repo, and
 # the guard did NOT weaken — measured, not assumed. `FORBIDDEN` is the specific-message half; the
 # load-bearing half is the ALLOWLIST below (`INTERNAL | STDLIB | ALLOWED_THIRD_PARTY`), which every
 # import and every loaded module is checked against. A root that is in none of those fails whether
@@ -329,8 +329,10 @@ def test_the_store_actually_works_on_the_base_install(tmp_path):
                                "content_type": "application/vnd.agience.collection+json"})
     api.upsert_user_collection_grant(db, user_id="alice", collection_id="coll-1",
                                      can_read=True, granted_by="external-root")
-    assert api.get_active_collection_ids_for_user(db, "alice") == ["coll-1"]
-    assert api.get_active_collection_ids_for_user(db, "bob") == []      # isolation holds
+    from mantle.db import access
+    assert access.granted_resources(db, "alice") == ["coll-1"]
+    assert access.granted_resources(db, "bob") == []                    # isolation holds
+    assert access.reachable_collections(db, "alice") == {"coll-1"}
 
 
 def test_encrypted_content_works_on_the_base_install(tmp_path):

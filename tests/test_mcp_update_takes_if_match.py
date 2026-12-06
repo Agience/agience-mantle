@@ -13,7 +13,7 @@ from mantle.db import lattice_api as store
 from mantle.routers import mcp_router
 from mantle.services.acting_principal import acting_as
 
-from .test_a_claim_takes_if_match import VICTIM, _auth, _new, db  # noqa: F401,F811 - `db` is a fixture
+from .test_a_claim_takes_if_match import VICTIM, _auth, _new, _ref, db  # noqa: F401,F811 - `db` is a fixture
 
 
 def _request():
@@ -44,7 +44,9 @@ async def test_the_read_names_its_version_and_one_writer_at_it_wins(db):  # noqa
     lost = await _tool(db, "update_artifact", artifact_id=aid, if_match=tag, content="b")
     assert lost["isError"]
     text = lost["content"][0]["text"]
-    assert text.startswith("412:") and text.endswith("Current version: " + won["version"])
+    assert text.startswith("412: The artifact changed") and text.endswith(
+        "Current version: " + won["version"])
+    assert lost["structuredContent"]["current"]["content_ref"] == _ref("a"), "the loser is shown the winner"
     assert store.version_tag(db, aid) == won["version"], "the loser wrote nothing"
 
 

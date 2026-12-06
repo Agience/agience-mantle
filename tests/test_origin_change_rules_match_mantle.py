@@ -21,6 +21,7 @@ those only narrow, so the check is one-way: everything Mantle lets through, Orig
 from __future__ import annotations
 
 import itertools
+import sys
 import types
 
 import pytest
@@ -275,9 +276,15 @@ def test_a_creation_edge_needs_the_same_rights_as_mantle_s_create(world):
 def test_the_check_sees_a_creator_given_rights_by_created_by(world, monkeypatch):
     """Let `created_by` grant the creator their own grant in Origin and the comparison must
     report it."""
-    monkeypatch.setattr(origin_ledger, "_creation_grant",
-                        lambda rc, ctx, new: "created" if rc.r.node(new.resource_id) and
-                        rc.r.node(new.resource_id).get("created_by") == ctx.actor else None)
+    def created(rc, ctx, new):
+        node = rc.r.node(new.resource_id)
+        return "created" if node and node.get("created_by") == ctx.actor else None
+
+    # Patched where the decision reads it: the module the grant rule is defined in (the shared
+    # rules, when Origin imports them), and Origin's own name for it.
+    rules = sys.modules[origin_ledger._DECIDE["grant"].__module__]
+    for module in {id(m): m for m in (origin_ledger, rules)}.values():
+        monkeypatch.setattr(module, "_creation_grant", created, raising=False)
     with pytest.raises(AssertionError):
         test_created_by_grants_nothing_on_either_side(world)
 
@@ -299,6 +306,28 @@ def test_an_invite_whose_grantee_id_is_a_person_s_is_no_grant_on_either_side(wor
     db, reach = world
     verifier = _mantle_verifier(db)
     for node in ("C1", "C3", "card"):
-        assert _mantle_may(db, "ivan", node, "read") == verifier._reaches(
-            "ivan", "user", node, "read"), node
+        assert _mantle_may(db, "ivan", node, "read") == verifier.authorized(
+            requester_id="ivan", requester_type="user", principal_id="W1",
+            collection_id=node, action="read"), node
     assert not _mantle_may(db, "ivan", "C3", "read")
+
+
+@pytest.mark.parametrize("actor,node,action,held", [
+    ("kim", "C3", "admin", False),   # a deny on C1 reaches C3 up its creation chain
+    ("kim", "C3", "share", False),
+    ("lee", "L", "admin", False),    # a deny on W1 reaches L down a link that carries admin
+    ("lee", "L", "share", True),     # the deny names admin only
+    ("lee", "C1", "admin", False),   # a grant on W1 does not conduct admin to C1
+    ("lee", "C1", "share", False),
+    ("lee", "W1", "share", True),
+    ("gina", "W1", "admin", True),
+])
+def test_share_and_admin_hold_directly_and_a_container_deny_refuses_them(world, actor, node,
+                                                                         action, held):
+    from mantle.services import grant_service
+
+    db, reach = world
+    assert grant_service.user_has_any_action(db, actor, node, action) is held
+    assert reach.has_any_action(actor, node, action) is held
+    assert grant_service.effective_flags(db, actor, node)["can_" + action] is held
+    assert (action in reach.effective_actions(actor, node)) is held

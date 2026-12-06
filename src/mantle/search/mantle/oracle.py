@@ -34,12 +34,11 @@ import logging
 import os
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Callable, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol
 
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
@@ -56,7 +55,6 @@ from mantle.services.acting_principal import KeyCustodyDenied, require_acting_pr
 from .custody import MasterKeyMissing, MasterKeyUnavailable
 
 if TYPE_CHECKING:  # pragma: no cover
-    from mantle.db.store import Database
 
     from .key_provider import KeyProvider
 
@@ -227,7 +225,7 @@ class LatticeMasterKeyStore:
 
     def get(self, principal_id: str) -> bytes | None:
         try:
-            doc = self._db_factory().artifacts.get_artifact(self._id(principal_id))
+            doc = _scoped_doc(self._db_factory(), self._id(principal_id))
         except Exception as exc:
             logger.error("Master key read failed for %s: %s", principal_id, exc)
             raise MasterKeyUnavailable(
@@ -417,27 +415,40 @@ def _seconds_until(expires_at: Optional[str], now: datetime) -> Optional[float]:
     return (parsed - now).total_seconds()
 
 
-#: The grants read inside one `one_read()` scope, keyed by (verifier, requester, type).
-_ONE_READ: ContextVar[Optional[dict]] = ContextVar("mantle_one_read_grants", default=None)
+from .request_scope import _ONE_READ, one_read  # noqa: E402,F401 — the request memo lives there
 
 
-@contextmanager
-def one_read():
-    """Read each requester's grants once for the length of one request.
+def _scoped_doc(db, doc_id: str):
+    """`db.artifacts.get_artifact(doc_id)`, or the doc a prefetch read for it in the current
+    `one_read()` scope. A prefetched doc is handed out once and the next read goes to the store,
+    so a key minted later in the same request is never answered by a stale miss."""
+    scope = _ONE_READ.get()
+    docs = None if scope is None else scope.get("\x00docs")
+    if docs is not None and doc_id in docs:
+        return docs.pop(doc_id)
+    return db.artifacts.get_artifact(doc_id)
 
-    A page of N encrypted artifacts asks the oracle for 2N keys, and each ask re-reads the
-    requester's grants when the TTL memo is off (`ttl_s <= 0`) or was just cleared by a write.
-    Inside this scope the first read is held and the rest reuse it. The scope ends with the
-    request, so a revocation takes effect on the next request whatever the TTL; `invalidate`
-    clears the scope too. Nested scopes share the outer one."""
-    if _ONE_READ.get() is not None:
-        yield
+
+def _prefetch_docs(db, doc_ids) -> None:
+    """Read these docs in batched statements into the current `one_read()` scope, for
+    `_scoped_doc`: an absent doc is held as None, so its read is answered too."""
+    scope = _ONE_READ.get()
+    many = getattr(getattr(db, "artifacts", None), "get_many", None)
+    if scope is None or many is None:
         return
-    token = _ONE_READ.set({})
-    try:
-        yield
-    finally:
-        _ONE_READ.reset(token)
+    ids = list(dict.fromkeys(str(i) for i in doc_ids if i))
+    found = many(ids)
+    docs = scope.setdefault("\x00docs", {})
+    for i in ids:
+        docs.setdefault(i, found.get(i))
+
+
+#: The most keys `OracleService` holds at once, master and collection keys together. A key past
+#: it goes, oldest first, and is read from the store again when next used.
+KEY_CACHE_MAX = 4096
+
+#: The most authorization decisions a `LightConeGrantVerifier` memoizes at once.
+VERDICT_CACHE_MAX = 8192
 
 
 class LightConeGrantVerifier:
@@ -475,13 +486,29 @@ class LightConeGrantVerifier:
     """
 
     def __init__(self, db, *, resolver=None, ttl_s: float = 30.0,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 cache_max: int = VERDICT_CACHE_MAX) -> None:
         self._db = db
         self._resolver = resolver
         self._ttl_s = float(ttl_s)
         self._clock = clock
         self._lock = threading.RLock()
-        self._cache: dict[tuple[str, str, str], tuple[float, frozenset]] = {}
+        self._cache_max = max(1, int(cache_max))
+        #: `(requester, type, action) -> (deadline, value)`, oldest first; at most `cache_max`.
+        self._cache: "OrderedDict[tuple[str, str, str], tuple[float, Any]]" = OrderedDict()
+
+    def _memo(self, ck: tuple[str, str, str], deadline: float, value, now: float) -> None:
+        """Store one decision, drop those past their deadline from the oldest end, and keep the
+        memo at `cache_max` by dropping the oldest. Takes the lock."""
+        with self._lock:
+            self._cache.pop(ck, None)
+            self._cache[ck] = (deadline, value)
+            cache, bound = self._cache, getattr(self, "_cache_max", VERDICT_CACHE_MAX)
+            while cache:
+                oldest = next(iter(cache.values()))
+                if oldest[0] > now and len(cache) <= bound:
+                    break
+                cache.popitem(last=False)
 
     def _contexts(self, requester_id: str, requester_type: str, action: str) -> frozenset:
         ck = (requester_id, requester_type, action)
@@ -503,8 +530,7 @@ class LightConeGrantVerifier:
         )
         ttl = self._memo_ttl(resolver, requester_id, requester_type)
         if ttl > 0:
-            with self._lock:
-                self._cache[ck] = (now + ttl, pairs)
+            self._memo(ck, now + ttl, pairs, now)
         return pairs
 
     def _memo_ttl(self, resolver, requester_id: str, requester_type: str) -> float:
@@ -593,30 +619,18 @@ class LightConeGrantVerifier:
         if requester_id == principal_id:
             return True
 
-        # ── one collection, walked rather than enumerated ────────────────────────────────────
-        # The question is "may this requester reach THIS collection", and answering it does not
-        # require the requester's whole light cone. Enumerating means materialising every
-        # descendant of every grant — `list_origin_descendants` holds them all in a set — and that
-        # does not survive a corpus: `stage.0.lexicon` has 1,841,335 members, so `edges_of` raises
-        # `EdgesTruncated` at its cap and the cone cannot be computed at all. One large grant then
-        # denied keys for every OTHER collection the requester held, because the failure was in
-        # computing the answer rather than in the answer.
-        #
-        # `origin_chain` walks the other way: the collection, its root, then each origin ancestor,
-        # stopping at the first edge whose propagate mask does not carry the action. It is the same
-        # traversal `check_access` performs for an artifact and the same attenuation
-        # `list_origin_descendants` applies going down, in one implementation — which is the point.
-        # Two readers of one question is how they came to disagree at scale.
-        #
-        # It is not wider than the cone. A collection is authorized here only when the requester
-        # holds a grant on it or on an ancestor that still conducts the action, which is exactly
-        # what descending from those grants would have reached.
+        # ── one collection, from the diamond resolver ─────────────────────────────────────────
+        # The question is "is THIS collection in the requester's cone", and `visible_of` answers it
+        # from both ends (`diamond.Visible`), so its cost follows the collection asked about, not
+        # every member below every grant (`stage.0.lexicon` has 1,841,335 members). It is the rule
+        # listing and search use, so a key and a listing cannot disagree: Read reaches down every
+        # `contains` edge that conducts it, the creation edge or a link, and a deny reaches down
+        # every creation edge whatever it conducts and every link that conducts Read, and beats
+        # every allow, however that allow reaches. A grant on the artifact alone
+        # (`KeyRequest.artifact_id`) opens its collection's key for it, under the same deny.
         if collection_id:
-            if self._reaches(requester_id, requester_type, collection_id, action):
-                return True
-            # A grant on the artifact alone (`KeyRequest.artifact_id`): its chain runs through the
-            # collection, so this reaches no further than `check_access` on the artifact does.
-            return bool(artifact_id) and self._reaches(requester_id, requester_type, artifact_id, action)
+            targets = [str(collection_id)] + ([str(artifact_id)] if artifact_id else [])
+            return bool(self._visible(requester_id, requester_type, targets, action))
 
         # Principal-scoped key (e.g. the SSE key, which spans a principal's whole corpus):
         # authorized iff the requester reaches at least one collection under that principal.
@@ -723,8 +737,7 @@ class LightConeGrantVerifier:
             resolver = self._resolver or LightConeResolver(self._db)
             ttl = self._memo_ttl(resolver, requester_id, requester_type)
             if ttl > 0:
-                with self._lock:
-                    self._cache[ck] = (now + ttl, result)
+                self._memo(ck, now + ttl, result, now)
         return result
 
     def _root_of(self, artifact_id: str) -> str:
@@ -734,167 +747,53 @@ class LightConeGrantVerifier:
 
         return str(get_origin_root(self._db, artifact_id))
 
-    def _reaches(self, requester_id: str, requester_type: str,
-                 collection_id: str, action: str) -> bool:
-        """Does a grant this requester holds sit on `collection_id`, or above it and still conduct?
+    def _visible(self, requester_id: str, requester_type: str, targets, action: str) -> set:
+        """The members of `targets` in the requester's cone for `action`: what `ready` settled for
+        the current `one_read()` scope when it settled all of them, else `visible_of` on the
+        resolver. A resolver of the caller's own that answers only the enumerated pairs is asked
+        those, and a target is in the cone when a pair names it."""
+        wanted = [str(t) for t in targets if t]
+        asked = self._ready(requester_id, requester_type, "\x00asked", action)
+        if asked is not None and all(t in asked for t in wanted):
+            held = self._ready(requester_id, requester_type, "\x00readable", action) or set()
+            return {t for t in wanted if t in held}
+        return self._resolve_visible(requester_id, requester_type, wanted, action)
 
-        Deny is checked at every level before allow, matching `check_access`: a deny nearer the
-        artifact refuses, and nothing further up re-allows it.
+    def _resolve_visible(self, requester_id: str, requester_type: str, wanted: list,
+                         action: str) -> set:
+        from .lightcone import LightConeResolver
 
-        The grant set comes from `_grants` below, which is memoized on the same key and TTL the
-        pair cache used — so revocation is bounded exactly as it was, and `invalidate` still clears
-        it.
-        """
-        allow, deny = self._split(requester_id, requester_type, action)
-        if not allow:
-            return False
+        resolver = getattr(self, "_resolver", None) or LightConeResolver(self._db)
+        visible_of = getattr(resolver, "visible_of", None)
+        if visible_of is None:
+            named = {c for _p, c in self._contexts(requester_id, requester_type, action)}
+            return {t for t in wanted if t in named}
+        return set(visible_of(requester_id, wanted, action, principal_type=requester_type))
 
-        try:
-            for resource in self._chain(str(collection_id), action, cut=deny.__contains__):
-                if resource in deny:
-                    if resource == str(collection_id):
-                        return False
-                    continue                  # a deny above cuts the paths through it only
-                if resource in allow:
-                    return True
-        except Exception:  # noqa: BLE001 — a malformed or unreadable chain authorizes nothing,
-            return False   # which is the fail-closed direction
-        return False
-
-    def _split(self, requester_id: str, requester_type: str, action: str):
-        """`(allow, deny)`: the resources the requester's grants allow and deny for `action`, from
-        `_grants`. Inside a `one_read()` scope it is worked out once per action."""
-        from mantle.entities.grant import mask_of
-
+    def ready(self, requester_id: str, requester_type: str, collection_ids,
+              action: str = "read") -> None:
+        """Settle, once for the current `one_read()` scope, which of `collection_ids` the requester
+        may `action`, in one `visible_of` over all of them, so a search over thousands of
+        collections asks the resolver once and each key check answers from the set. Outside a
+        scope it does nothing; a resolver that fails leaves each check to ask on its own."""
         scope = _ONE_READ.get()
-        sk = (id(self), requester_id, requester_type, action)
-        if scope is not None and sk in scope:
-            return scope[sk]
-        allow, deny = set(), set()
-        for g in self._grants(requester_id, requester_type):
-            rid = getattr(g, "resource_id", None)
-            if not rid:
-                continue
-            m = mask_of(g)
-            if m.is_deny and m.carries(action):
-                deny.add(str(rid))
-            elif m.allows(action):
-                allow.add(str(rid))
-        split = (frozenset(allow), frozenset(deny))
-        if scope is not None:
-            scope[sk] = split
-        return split
-
-    def reaches_each(self, requester_id: str, requester_type: str, collection_id: str,
-                     actions) -> dict:
-        """`_reaches` for several actions at once: `{action: bool}`, each decided exactly as
-        `_reaches` decides it.
-
-        The grants are read per node of the light cone, not per requester: the cost is the nodes
-        the walk visits, not every grant the requester holds. A writer who has made a thousand
-        artifacts holds a thousand owner grants, and reading them all on each create made a
-        create's cost grow with the writer's history (B-768). Each node's grants are read once
-        for all the actions asked.
-        """
-        from mantle.entities.grant import mask_of
-
-        held = {}
-
-        def on(rid):
-            if rid not in held:
-                held[rid] = [mask_of(g) for g in self._grants_on(requester_id, requester_type, rid)]
-            return held[rid]
-
-        target = str(collection_id)
-        out = {}
-        for action in actions:
-            def denies(rid, action=action):
-                return any(m.is_deny and m.carries(action) for m in on(rid))
-
-            def allows(rid, action=action):
-                return any(not (m.is_deny and m.carries(action)) and m.allows(action)
-                           for m in on(rid))
-
-            out[action] = False
-            try:
-                for resource in self._chain(target, action, cut=denies):
-                    if denies(resource):
-                        if resource == target:
-                            break
-                        continue              # a deny above cuts the paths through it only
-                    if allows(resource):
-                        out[action] = True
-                        break
-            except Exception:  # noqa: BLE001 — a malformed or unreadable chain authorizes nothing
-                out[action] = False
-        return out
-
-    def _grants_on(self, requester_id: str, requester_type: str, resource_id: str):
-        """The requester's grants on one resource.
-
-        A pair seek on the ledger when nothing is memoized: a user, service or agent holds its
-        grants under its own id. A grant key's grants come from its bundle, and a verifier that
-        memoizes (`ttl_s > 0`) or was handed a resolver reads its memoized set, so revocation is
-        bounded as `_grants` bounds it.
-        """
-        if self._ttl_s > 0 or self._resolver is not None or requester_type == "grant_key":
-            return [g for g in self._grants(requester_id, requester_type)
-                    if str(getattr(g, "resource_id", None) or "") == resource_id]
-        from mantle.db.backend import get_active_grants_for_principal_resource
-        from .lightcone import ledger_grantee_type
-
-        kind = ledger_grantee_type(requester_type)
-        return [g for g in get_active_grants_for_principal_resource(self._db, requester_id, resource_id)
-                if getattr(g, "grantee_type", None) == kind]
-
-    def _denied(self, requester_id: str, requester_type: str, collection_id: str,
-                action: str) -> bool:
-        """Does a live deny this requester holds sit on `collection_id` or anywhere up its creation
-        chain, whatever each edge on the way conducts (review 17, M2: Origin's `Reach.denies`)? A
-        malformed chain counts as denied (fail closed)."""
-        deny = self._split(requester_id, requester_type, action)[1]
-        if not deny:
-            return False
+        if scope is None:
+            return
+        ids = [str(c) for c in collection_ids if c]
         try:
-            return any(r in deny for r in self._creation_chain(str(collection_id)))
-        except Exception:  # noqa: BLE001
-            return True
+            readable = self._resolve_visible(requester_id, requester_type, ids, action)
+        except Exception:  # noqa: BLE001 — unsettled: each check asks the resolver itself
+            return
+        scope.setdefault((id(self), requester_id, requester_type, "\x00readable", action),
+                         set()).update(readable)
+        scope.setdefault((id(self), requester_id, requester_type, "\x00asked", action),
+                         set()).update(ids)
 
-    def _creation_chain(self, node_id: str):
-        """`node_id`, its root, and every node up its creation edges to the top, whatever each
-        edge conducts: where a deny holds against it."""
-        from mantle.db import lattice_api as la
-
-        seen = set()
-        first = str(node_id)
-        yield first
-        seen.add(first)
-        doc = self._db.artifacts.get_artifact(first) if hasattr(self._db, "artifacts") else None
-        cur = str((doc or {}).get("root_id") or first)
-        if cur not in seen:
-            yield cur
-            seen.add(cur)
-        while True:
-            if len(seen) > la.ORIGIN_WALK_CEILING:
-                raise RuntimeError(f"the creation chain from {node_id!r} does not end")
-            parent = la.get_origin_parent(self._db, cur)
-            if not parent or not parent[0] or str(parent[0]) in seen:
-                return
-            cur = str(parent[0])
-            seen.add(cur)
-            yield cur
-
-    def _chain(self, collection_id: str, action: str, cut=None):
-        """Where a grant could sit to reach `collection_id` under `action`, nearest first.
-
-        One method for one external dependency, so a test can describe a containment shape without
-        reaching past this object into the store. Production reads `lattice_api.light_cone`, the
-        same walk `check_access` performs for an artifact: every `contains` edge by its mask,
-        each path cut at a node `cut` is true of (BUG-074).
-        """
-        from mantle.db.backend import light_cone
-
-        return light_cone(self._db, collection_id, action, cut=cut)
+    def _ready(self, requester_id: str, requester_type: str, what: str, action: str):
+        scope = _ONE_READ.get()
+        if scope is None:
+            return None
+        return scope.get((id(self), requester_id, requester_type, what, action))
 
     def _grants(self, requester_id: str, requester_type: str):
         """The requester's grants, memoized on `(requester, type)` for the same TTL the resolved
@@ -928,8 +827,7 @@ class LightConeGrantVerifier:
             scope[sk] = grants
         ttl = self._memo_ttl(resolver, requester_id, requester_type)
         if ttl > 0:
-            with self._lock:
-                self._cache[ck] = (now + ttl, grants)
+            self._memo(ck, now + ttl, grants, now)
         return grants
 
     def invalidate(self, requester_id: Optional[str] = None) -> None:
@@ -966,6 +864,29 @@ def _owner_bound(principal_id: str, collection_id: str) -> str:
     return f"{len(principal_id.encode('utf-8'))}:{principal_id}:{collection_id}"
 
 
+_DROP_PUBLIC: "dict[bytes, bytes]" = {}
+_DROP_PUBLIC_MAX = 65536
+
+
+def _drop_public(collection_key: bytes) -> bytes:
+    """`content_crypto.drop_public_key`, remembered by a digest of the collection key: the public
+    half is a pure function of the key, and deriving it (HKDF and an X25519 point) on every open
+    of every collection a search reaches made a large reader's searches CPU-bound. Bounded: the
+    memo is emptied when it fills."""
+    import hashlib as _hashlib
+
+    from mantle.services.content_crypto import drop_public_key
+
+    k = _hashlib.sha256(b"mantle-drop-public-memo" + collection_key).digest()
+    got = _DROP_PUBLIC.get(k)
+    if got is None:
+        got = drop_public_key(collection_key)
+        if len(_DROP_PUBLIC) >= _DROP_PUBLIC_MAX:
+            _DROP_PUBLIC.clear()
+        _DROP_PUBLIC[k] = got
+    return got
+
+
 def collection_key_id(collection_id: str) -> str:
     return COLLECTION_KEY_PREFIX + str(collection_id)
 
@@ -975,6 +896,10 @@ def collection_key_id(collection_id: str) -> str:
 #: canon's verdict memo TTL (architecture §51: thirty seconds bounds post-revocation validity):
 #: a cache of key material is key-equivalent and holds no longer than the verdict that gates it.
 MASTER_KEY_CACHE_TTL_MAX = 30.0
+
+#: How many collection keys `OracleService.open_collection_keys` opens at once. Under threshold
+#: custody each is a request to Origin, so this bounds what one search asks of it at a time.
+KEY_OPEN_CONCURRENCY = 16
 
 #: Operator setting for the cache lifetime, in seconds, clamped to `[0, MASTER_KEY_CACHE_TTL_MAX]`.
 MASTER_KEY_CACHE_TTL_SETTING = "MANTLE_MASTER_KEY_CACHE_TTL"
@@ -1005,6 +930,7 @@ class OracleService:
         grant_verifier: Optional[GrantVerifier] = None,
         cache_ttl_s: Optional[float] = None,
         clock: Callable[[], float] = time.monotonic,
+        cache_max: int = KEY_CACHE_MAX,
     ) -> None:
         self._store = store
         self._verifier = grant_verifier
@@ -1016,7 +942,10 @@ class OracleService:
         ttl = master_key_cache_ttl() if cache_ttl_s is None else float(cache_ttl_s)
         self._cache_ttl = max(0.0, min(ttl, MASTER_KEY_CACHE_TTL_MAX))
         self._clock = clock
-        self._cache: dict[str, tuple[float, bytes]] = {}
+        # Oldest first. Every entry has the same TTL, so the oldest is also the first to expire,
+        # and each `_remember` drops expired keys from that end; at most `cache_max` are held.
+        self._cache_max = max(1, int(cache_max))
+        self._cache: "OrderedDict[str, tuple[float, bytes]]" = OrderedDict()
 
     def _cached(self, principal_id: str) -> Optional[bytes]:
         hit = self._cache.get(principal_id)
@@ -1033,8 +962,20 @@ class OracleService:
         self._cache.clear()
 
     def _remember(self, principal_id: str, key: bytes) -> None:
-        if self._cache_ttl > 0:
-            self._cache[principal_id] = (self._clock() + self._cache_ttl, key)
+        """Hold `key` for `cache_ttl_s`. Keys past their TTL go now, whoever they belong to, and
+        past `cache_max` the oldest go, so no key outlives its TTL by more than one remember."""
+        if self._cache_ttl <= 0:
+            return
+        now = self._clock()
+        with self._lock:
+            cache = self._cache
+            cache.pop(principal_id, None)
+            cache[principal_id] = (now + self._cache_ttl, key)
+            while cache:
+                oldest = next(iter(cache.values()))
+                if oldest[0] > now and len(cache) <= self._cache_max:
+                    break
+                cache.popitem(last=False)
 
     # ------------------------------------------------------------------
     # Authorization
@@ -1055,7 +996,7 @@ class OracleService:
     # The Add seal: the public half a writer holding Add (and not Read) seals to
     # ------------------------------------------------------------------
     #
-    # Not an authority object (John, 2026-11-03: "It's not a drop key. It's a grant with Add
+    # Not an authority object ("It's not a drop key. It's a grant with Add
     # rights and nothing else."). What lets a sender write without reading is their Add grant at
     # Origin. The public half they seal to is this store's own key material: derived from the
     # collection key when a reader opens the collection, cached here, and re-checked on every
@@ -1089,7 +1030,7 @@ class OracleService:
         db = self._drop_db()
         if db is None:
             return None
-        doc = db.artifacts.get_artifact(f"add-seal:{collection_id}")
+        doc = _scoped_doc(db, f"add-seal:{collection_id}")
         ctx = (doc or {}).get("context") or {}
         if isinstance(ctx, str):
             import json as _json
@@ -1115,7 +1056,7 @@ class OracleService:
     def add_seal_public(self, collection_id: str) -> Optional[bytes]:
         """The public half an Add-only write seals to, or None: no seal yet, or one this node
         cannot verify as bound to the collection key (review 17). Either way the write is refused
-        until a reader opens the collection (John, 2026-11-03)."""
+        until a reader opens the collection."""
         import base64 as _b64
         import hmac as _hmac
 
@@ -1130,7 +1071,7 @@ class OracleService:
         if ck is None:
             # No reader has opened the collection lately (a timer firing hours after its arm): the
             # seal is trusted on Mantle's own signature, made when a reader's open wrote the row
-            # (John, 2026-11-12). Writing to the store alone cannot forge one.
+            # Writing to the store alone cannot forge one.
             return public if self._seal_signed(collection_id, public, row) else None
         from mantle.services.content_crypto import drop_public_key
         bound = (public == drop_public_key(ck) and _hmac.compare_digest(
@@ -1195,7 +1136,7 @@ class OracleService:
 
         from mantle.services.content_crypto import drop_public_key
 
-        derived = drop_public_key(collection_key)
+        derived = _drop_public(collection_key)
         mac = self._seal_mac(collection_key, collection_id, derived)
         row = self._seal_row(collection_id) or {}
         if (row.get("public") == _b64.b64encode(derived).decode("ascii") and row.get("mac") == mac
@@ -1300,13 +1241,7 @@ class OracleService:
         # whatever action the request names. `request.action` still says whether a request may
         # mint (`_WRITE_ACTIONS`); it never widens who is given the key.
         # A deny on the collection, or above it, holds against every path to its key, a member's
-        # Read included (review 11, M3): Origin's `may_release` holds the same.
-        denied = getattr(self._verifier, "_denied", None)
-        if (collection_id and principal_id != request.requester_id and denied is not None
-                and denied(request.requester_id, request.requester_type, collection_id, "read")):
-            raise GrantDenied(
-                f"{request.requester_id!r} is denied 'read' on collection {collection_id!r}, "
-                f"which holds against every path to its key")
+        # Read included (review 11, M3): the verifier's cone carries it (`authorized`).
         if not self._verifier.authorized(
             requester_id=request.requester_id,
             requester_type=request.requester_type,
@@ -1458,7 +1393,7 @@ class OracleService:
     # ------------------------------------------------------------------
 
     def get_or_create_collection_key(self, principal_id: str, collection_id: str,
-                                     request: KeyRequest) -> bytes:
+                                     request: KeyRequest, *, check_seal: bool = True) -> bytes:
         """The collection's own random content key, minted on its first write.
 
         Checked exactly as a master key for that collection is (`_authorize`, collection-scoped),
@@ -1478,23 +1413,30 @@ class OracleService:
         cached = self._cached(key_id)
         if cached is not None:
             self._requester_verdict(key_id, collection_id, request)
-            self._check_drop_key(collection_id, cached)
+            if check_seal:
+                self._check_drop_key(collection_id, cached)
             return cached
+        get_scoped = getattr(self._store, "get_scoped", None)
+
+        def stored() -> Optional[bytes]:
+            return (get_scoped(key_id, collection_id=collection_id,
+                               artifact_id=request.artifact_id)
+                    if get_scoped is not None else self._store.get(key_id))
+
+        # A key that exists is read outside the lock, so the reads of many collections' keys run
+        # side by side (`open_collection_keys`): under threshold custody each is a round trip to
+        # Origin. Only minting holds the lock, so no two callers mint one collection's key.
+        existing = stored()
+        if existing is not None:
+            return self._held_collection_key(key_id, collection_id, existing, check_seal)
         with self._lock:
             cached = self._cached(key_id)
             if cached is not None:
                 self._requester_verdict(key_id, collection_id, request)       # review 12, M6
                 return cached
-            get_scoped = getattr(self._store, "get_scoped", None)
-            existing = (get_scoped(key_id, collection_id=collection_id,
-                                   artifact_id=request.artifact_id)
-                        if get_scoped is not None else self._store.get(key_id))
+            existing = stored()
             if existing is not None:
-                if len(existing) != _MASTER_KEY_BYTES:
-                    raise RuntimeError(f"collection key {key_id} is {len(existing)} bytes")
-                self._remember(key_id, existing)
-                self._check_drop_key(collection_id, existing)
-                return existing
+                return self._held_collection_key(key_id, collection_id, existing, check_seal)
             if request.action not in _WRITE_ACTIONS and not request.may_create:
                 raise MasterKeyMissing(
                     f"no key exists for collection {collection_id!r} and a read does not mint "
@@ -1502,10 +1444,52 @@ class OracleService:
             key = os.urandom(_MASTER_KEY_BYTES)
             self._store.put(key_id, key)
             self._remember(key_id, key)
-            self._check_drop_key(collection_id, key)
+            self._check_drop_key(collection_id, key)        # a new key's first seal, always
             logger.info("Generated a collection key for collection=%s (principal=%s)",
                         collection_id, principal_id)
             return key
+
+    def _held_collection_key(self, key_id: str, collection_id: str, key: bytes,
+                             check_seal: bool) -> bytes:
+        if len(key) != _MASTER_KEY_BYTES:
+            raise RuntimeError(f"collection key {key_id} is {len(key)} bytes")
+        self._remember(key_id, key)
+        if check_seal:
+            self._check_drop_key(collection_id, key)
+        return key
+
+    def open_collection_keys(self, pairs, request: KeyRequest) -> int:
+        """Open the keys of many `(principal_id, collection_id)` pairs side by side, at most
+        `KEY_OPEN_CONCURRENCY` at once, so the opens that follow one at a time find them cached.
+        Under threshold custody each key not cached is a round trip to Origin, and a search
+        opening hundreds of them one after another held its first run after a start for many
+        seconds. Each open is the full `get_or_create_collection_key`, checks included, and a
+        refusal is left for the open that follows to raise. Returns how many opened. A read never
+        mints here.
+
+        Only for a store whose reads are round trips (`round_trips`): a key held on this node opens
+        in microseconds, and opening thousands of them on threads cost a search more in the
+        threads than it saved."""
+        import contextvars
+        from concurrent.futures import ThreadPoolExecutor
+
+        if not getattr(self._store, "round_trips", False):
+            return 0
+        todo = [(str(p), str(c)) for p, c in dict.fromkeys(pairs)
+                if p and c and self._cached(collection_key_id(str(c))) is None]
+        if len(todo) < 2:
+            return 0
+
+        def one(pair) -> bool:
+            try:
+                self.get_or_create_collection_key(pair[0], pair[1], request, check_seal=False)
+                return True
+            except Exception:  # noqa: BLE001 — refused or missing: the open that follows says so
+                return False
+
+        with ThreadPoolExecutor(max_workers=min(KEY_OPEN_CONCURRENCY, len(todo))) as pool:
+            done = [pool.submit(contextvars.copy_context().run, one, pair) for pair in todo]
+            return sum(1 for f in done if f.result())
 
     # ------------------------------------------------------------------
     # Cell key derivation
@@ -1539,6 +1523,48 @@ class OracleService:
                                                    collection_id=collection_id)
         return self._derive(master_key, collection_id, cluster_id)
 
+    def ready_collections(self, requester_id: str, requester_type: str, collection_ids) -> None:
+        """Settle which of `collection_ids` the requester may read, once for the current
+        `one_read()` scope (`LightConeGrantVerifier.ready`), and read each one's key row and Add
+        seal in batched statements. Every key is still checked when it is asked for."""
+        if _ONE_READ.get() is None or not requester_id:
+            return
+        ids = [str(c) for c in collection_ids if c]
+        ready = getattr(self._verifier, "ready", None)
+        if ready is not None:
+            ready(requester_id, requester_type, ids)
+        self._prefetch_key_rows(ids)
+
+    def _prefetch_key_rows(self, ids) -> None:
+        db = self._drop_db()
+        if db is None:
+            return
+        rows = [f"add-seal:{c}" for c in ids]
+        key_doc = getattr(self._store, "_id", None)
+        if isinstance(self._store, LatticeMasterKeyStore) and key_doc is not None:
+            rows += [key_doc(collection_key_id(c)) for c in ids]
+        _prefetch_docs(db, rows)
+
+    def prefetch(self, requester_id: str, requester_type: str, collection_ids) -> None:
+        """Read, in batched statements, what opening many collections' keys reads one collection
+        at a time: the verifier's reads for each key check (`LightConeGrantVerifier.prefetch`),
+        each collection key's stored row and its Add seal. Held in the current `one_read()`
+        scope; every check still runs on each open. Outside a scope it does nothing."""
+        if _ONE_READ.get() is None:
+            return
+        ids = [str(c) for c in collection_ids if c]
+        ready = getattr(self._verifier, "ready", None)
+        if ready is not None:
+            ready(requester_id, requester_type, ids)
+        db = self._drop_db()
+        if db is None:
+            return
+        rows = [f"add-seal:{c}" for c in ids]
+        key_doc = getattr(self._store, "_id", None)
+        if isinstance(self._store, LatticeMasterKeyStore) and key_doc is not None:
+            rows += [key_doc(collection_key_id(c)) for c in ids]
+        _prefetch_docs(db, rows)
+
     # ------------------------------------------------------------------
     # SSE key derivation (MANTLE-SSE encrypted lexical)
     # ------------------------------------------------------------------
@@ -1558,7 +1584,8 @@ class OracleService:
             # The principal-wide key postings had before collections had keys. Every index path
             # names its collection; this form is for reading what predates that.
             return self.derive_legacy_sse_key(principal_id, request)
-        ck = self.get_or_create_collection_key(principal_id, collection_id, request)
+        ck = self.get_or_create_collection_key(principal_id, collection_id, request,
+                                               check_seal=False)
         return HKDF(algorithm=hashes.SHA256(), length=_SSE_KEY_BYTES,
                     salt=_HKDF_SALT_COLLECTION_SSE,
                     info=_HKDF_SSE_INFO + b"\x00" + principal_id.encode("utf-8")).derive(ck)

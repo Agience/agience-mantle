@@ -86,7 +86,7 @@ def test_a_deny_grant_does_not_seed_the_light_cone():
     deny = _grant("col-1", can_read=True, effect="deny")
     with (
         patch.object(db_store, "get_active_grants_for_grantee", return_value=[deny]),
-        patch.object(db_store, "list_origin_descendants", return_value={"art-a"}),
+        patch.object(db_store, "list_cone_descendants", return_value={"art-a"}),
     ):
         reached = LightConeResolver(db=MagicMock()).resolve("user-1", "read")
 
@@ -108,7 +108,7 @@ def test_a_deny_grant_does_not_drag_its_descendants_in_either():
     with (
         patch.object(db_store, "get_active_grants_for_grantee",
                      return_value=[_grant("col-1", can_read=True, effect="deny")]),
-        patch.object(db_store, "list_origin_descendants", side_effect=fake_descendants),
+        patch.object(db_store, "list_cone_descendants", side_effect=fake_descendants),
     ):
         reached = LightConeResolver(db=MagicMock()).resolve("user-1", "read")
 
@@ -122,7 +122,7 @@ def test_an_unrecognized_effect_confers_nothing_here_too():
     with (
         patch.object(db_store, "get_active_grants_for_grantee",
                      return_value=[_grant("col-1", can_read=True, effect="permit")]),
-        patch.object(db_store, "list_origin_descendants", return_value=set()),
+        patch.object(db_store, "list_cone_descendants", return_value=set()),
     ):
         assert LightConeResolver(db=MagicMock()).resolve("user-1", "read") == set()
 
@@ -142,7 +142,7 @@ def test_an_allow_grant_alongside_a_deny_one_still_reaches_its_own_resource():
     ]
     with (
         patch.object(db_store, "get_active_grants_for_grantee", return_value=grants),
-        patch.object(db_store, "list_origin_descendants", return_value=set()),
+        patch.object(db_store, "list_cone_descendants", return_value=set()),
     ):
         assert LightConeResolver(db=MagicMock()).resolve("user-1", "read") == {"col-2"}
 
@@ -157,7 +157,7 @@ def test_the_deny_check_is_not_a_blanket_and_still_honours_the_action():
             _grant("col-2", can_update=True),                    # allow, no bit -> out
             _grant("col-3", can_read=True, effect="deny"),       # bit, no allow -> out
         ]),
-        patch.object(db_store, "list_origin_descendants", return_value=set()),
+        patch.object(db_store, "list_cone_descendants", return_value=set()),
     ):
         assert LightConeResolver(db=MagicMock()).resolve("user-1", "read") == {"col-1"}
 
@@ -173,7 +173,7 @@ def test_direct_grant_with_no_descendants():
     with (
         patch.object(db_store, "get_active_grants_for_grantee",
                      return_value=[_grant("col-1", can_read=True)]),
-        patch.object(db_store, "list_origin_descendants", return_value=set()),
+        patch.object(db_store, "list_cone_descendants", return_value=set()),
     ):
         resolver = LightConeResolver(db=MagicMock())
         assert resolver.resolve("user-1", "read") == {"col-1"}
@@ -183,7 +183,7 @@ def test_direct_grant_unions_with_descendants():
     with (
         patch.object(db_store, "get_active_grants_for_grantee",
                      return_value=[_grant("col-1", can_read=True)]),
-        patch.object(db_store, "list_origin_descendants",
+        patch.object(db_store, "list_cone_descendants",
                      return_value={"art-a", "art-b", "sub-col"}),
     ):
         resolver = LightConeResolver(db=MagicMock())
@@ -204,7 +204,7 @@ def test_two_grants_descendants_unioned():
             _grant("col-1", can_read=True),
             _grant("col-2", can_read=True),
         ]),
-        patch.object(db_store, "list_origin_descendants", side_effect=fake_descendants),
+        patch.object(db_store, "list_cone_descendants", side_effect=fake_descendants),
     ):
         resolver = LightConeResolver(db=MagicMock())
         result = resolver.resolve("user-1", "read")
@@ -225,7 +225,7 @@ def test_action_passes_through_to_descendant_lookup():
     with (
         patch.object(db_store, "get_active_grants_for_grantee",
                      return_value=[_grant("col-1", can_create=True)]),
-        patch.object(db_store, "list_origin_descendants", side_effect=fake_descendants),
+        patch.object(db_store, "list_cone_descendants", side_effect=fake_descendants),
     ):
         resolver = LightConeResolver(db=MagicMock())
         resolver.resolve("user-1", "create")
@@ -243,103 +243,38 @@ def test_action_passes_through_to_descendant_lookup():
 # `tests/test_context_lattice.py`.
 
 
-def test_the_context_walk_is_seeded_from_everything_containment_reached():
-    """Not from the grants alone. A context edge hanging off a descendant is as real as one
-    hanging off the granted resource, and seeding only the grants would make reach depend on
-    where in a collection someone happened to attach it."""
-    seen = {}
-
-    def fake_reach(_db, seeds, action, **kw):
-        seen["seeds"] = set(seeds)
-        seen["action"] = action
-        seen["authority"] = kw.get("authority")
-        seen["within"] = kw.get("within")
-        seen["expander"] = kw.get("expand_containment")
-        return context_service.ContextReach(frozenset({"ctx-child"}), 1)
-
+def test_the_cone_is_what_grants_authorize_and_the_context_lattice_is_not_walked():
+    """A context edge shapes authority a grant already conferred and never adds any, so a walk
+    confined to the grant-derived set can add nothing. The resolve does not run it: on a large
+    granted set that unbounded walk held a cold resolve for tens of seconds, longer than a
+    client waits for its workspace list."""
     with (
         patch.object(db_store, "get_active_grants_for_grantee",
                      return_value=[_grant("col-1", can_read=True)]),
-        patch.object(db_store, "list_origin_descendants", return_value={"art-a"}),
-        patch.object(context_service, "reach", side_effect=fake_reach),
-    ):
-        reached = LightConeResolver(db=MagicMock()).resolve("user-1", "read")
-        # Asserted inside the patch: the expander the resolver hands over must be the LIVE
-        # containment BFS, so the two lattices alternate inside one walk rather than being
-        # unioned afterwards.
-        assert seen["expander"] is db_store.list_origin_descendants
-
-    assert seen["seeds"] == {"col-1", "art-a"}
-    assert seen["action"] == "read"
-    # `ctx-child` is outside what grants authorize, so it does not survive — even though the
-    # (here deliberately lying) walk returned it. The resolver intersects rather than trusts.
-    assert reached == {"col-1", "art-a"}
-
-
-def test_the_context_walk_may_not_leave_what_grants_authorize():
-    """The confinement, at the point the resolver states it.
-
-    `within` must be exactly the grant-derived set: the granted ids plus the origin
-    containment cone below them. A resolver that passed `UNCONFINED` and relied on filtering
-    the result afterwards would be one refactor away from the bug this replaced — a grant on
-    `org` returning `{"org", "project", "doc-1"}`, ids `check_access` would refuse to read
-    and `oracle.LightConeGrantVerifier` would issue a content key for.
-    """
-    seen = {}
-
-    with (
-        patch.object(db_store, "get_active_grants_for_grantee",
-                     return_value=[_grant("col-1", can_read=True)]),
-        patch.object(db_store, "list_origin_descendants", return_value={"art-a", "art-b"}),
+        patch.object(db_store, "list_cone_descendants", return_value={"art-a", "art-b"}),
         patch.object(context_service, "reach",
-                     side_effect=lambda *a, **kw: seen.update(kw) or context_service.EMPTY_REACH),
+                     side_effect=AssertionError("the resolve walked the context lattice")),
+        patch.object(context_service, "fan_out_targets",
+                     side_effect=AssertionError("the resolve walked the context lattice")),
     ):
         reached = LightConeResolver(db=MagicMock()).resolve("user-1", "read")
 
-    assert seen["within"] == {"col-1", "art-a", "art-b"}
-    assert seen["within"] is not context_service.UNCONFINED
     assert reached == {"col-1", "art-a", "art-b"}
 
 
-def test_the_context_walk_is_held_under_a_ceiling_that_states_the_action():
-    """Every seed already passed `allows(action)`, and they came from grants with different
-    bits. `Mask.of((action,))` is exactly what is true of all of them — and because the first
-    hop meets with it, it is a real ceiling rather than a comment."""
-    seen = {}
-
+def test_a_large_granted_set_resolves_in_one_pass_over_the_grants():
+    """Thousands of granted ids, and the resolve reads the grants and the containment cone once
+    each, whatever the size."""
+    many = {f"art-{i}" for i in range(20_000)}
     with (
         patch.object(db_store, "get_active_grants_for_grantee",
-                     return_value=[_grant("col-1", can_update=True)]),
-        patch.object(db_store, "list_origin_descendants", return_value=set()),
-        patch.object(context_service, "reach",
-                     side_effect=lambda *a, **kw: seen.update(kw) or context_service.EMPTY_REACH),
+                     return_value=[_grant("col-1", can_read=True)]) as grants,
+        patch.object(db_store, "list_cone_descendants", return_value=many) as cone,
     ):
-        LightConeResolver(db=MagicMock()).resolve("user-1", "update")
+        reached = LightConeResolver(db=MagicMock()).resolve("user-1", "read")
 
-    assert seen["authority"] == Mask.of(("update",))
-    assert seen["authority"].allows("update") and not seen["authority"].allows("read")
-
-
-def test_the_resolver_passes_no_depth_or_node_bound_to_the_context_walk():
-    """The context walk stops at its aperture, the first hop that admits no new node, so no
-    bound is passed into it and none can be set on the resolver or per request."""
-    import inspect
-
-    seen = {}
-    with (
-        patch.object(db_store, "get_active_grants_for_grantee",
-                     return_value=[_grant("col-1", can_read=True)]),
-        patch.object(db_store, "list_origin_descendants", return_value=set()),
-        patch.object(context_service, "reach",
-                     side_effect=lambda *a, **kw: seen.update(kw) or context_service.EMPTY_REACH),
-    ):
-        LightConeResolver(db=MagicMock()).resolve("user-1", "read")
-    assert "max_depth" not in seen and "max_nodes" not in seen
-
-    for fn in (LightConeResolver.__init__, LightConeResolver.resolve, context_service.reach,
-               context_service.fan_out_targets, context_service.context_root):
-        params = inspect.signature(fn).parameters
-        assert "max_depth" not in params and "max_nodes" not in params, fn
+    assert reached == many | {"col-1"}
+    assert grants.call_count <= 2 and cone.call_count == 1
 
 
 def test_a_principal_with_no_grants_does_not_enter_the_context_lattice():
@@ -362,7 +297,7 @@ def test_a_deny_grant_does_not_enter_the_context_lattice_either():
     with (
         patch.object(db_store, "get_active_grants_for_grantee",
                      return_value=[_grant("col-1", can_read=True, effect="deny")]),
-        patch.object(db_store, "list_origin_descendants", return_value=set()),
+        patch.object(db_store, "list_cone_descendants", return_value=set()),
         patch.object(context_service, "reach",
                      side_effect=lambda *a, **kw: calls.append(a) or context_service.EMPTY_REACH),
     ):
@@ -392,7 +327,7 @@ def test_service_principal_resolves_against_the_ledgers_principal_grant_kind():
 
     with (
         patch.object(db_store, "get_active_grants_for_grantee", side_effect=fake_grants),
-        patch.object(db_store, "list_origin_descendants", return_value=set()),
+        patch.object(db_store, "list_cone_descendants", return_value=set()),
     ):
         resolver = LightConeResolver(db=MagicMock())
         result = resolver.resolve("sys-1", "update", principal_type="service")
@@ -442,7 +377,7 @@ def test_a_grant_key_is_resolved_through_its_bundle_not_by_grantee_lookup():
     with (
         patch.object(db_store, "get_active_grants_for_grantee", side_effect=fake_grants),
         patch.object(db_store, "get_grant_by_id", return_value=root),
-        patch.object(db_store, "list_origin_descendants", return_value=set()),
+        patch.object(db_store, "list_cone_descendants", return_value=set()),
         patch("mantle.services.grant_service.effective_flags", side_effect=_issuer_holds_all),
     ):
         reached = LightConeResolver(db=MagicMock()).resolve(
@@ -505,7 +440,8 @@ class TestAPostingKeyedByRootStillResolves:
 
     @staticmethod
     def _store(vertices, lineages):
-        """A store double: `id` lookups miss, `versions_of_many` answers by root."""
+        """A store double: `id` lookups miss, `newest_of_many` answers by root, walking each
+        lineage (given oldest first) newest first, as the store does."""
         class _Artifacts:
             def __init__(self):
                 self.calls = []
@@ -514,9 +450,16 @@ class TestAPostingKeyedByRootStillResolves:
             def db(self):
                 raise RuntimeError("no SQL handle")     # force the per-id fallback path
 
-            def versions_of_many(self, root_ids):
+            def newest_of_many(self, root_ids, pick=None, *, live=False, collections=None):
+                from mantle.db.constants import state_of
                 self.calls.append(list(root_ids))
-                return {r: lineages[r] for r in root_ids if r in lineages}
+                out = {}
+                for r in root_ids:
+                    walk = [d for d in reversed(lineages.get(r, []))
+                            if not (live and state_of(d) == "archived")]
+                    if walk:
+                        out[r] = (pick or (lambda docs: next(docs, None)))(iter(walk))
+                return out
 
         class _Store:
             def __init__(self):
@@ -586,25 +529,28 @@ class TestAPostingKeyedByRootStillResolves:
 
 
 class TestAConeTooLargeToHoldCanStillBePaged:
-    """`authorized_page` answers "what may I see" without materialising the answer.
+    """`visible_page` answers "what may I see" without materialising the answer: the store's ids in
+    id order, asked of the resolver's `visible_of` a batch at a time.
 
-    Measured 2026-08-25 on 71/home for `d36f0429`, the index-writer principal that holds
-    `stage.0.lexicon` (1.85M members) alongside grammar, world, ontology and the whole pharos tree:
-
-        LightConeResolver.resolve(...)      EdgesTruncated after 53.7s
-        authorized_page(offset=0,  limit=20)   20 ids in 0.09s
-        authorized_page(offset=100, limit=20)  20 ids in 0.49s
-
-    The raise happens inside `resolve_authorized_scope`, so before this the principal lost the
-    listing endpoint for EVERY collection it held, not only the oversized one.
+    A principal that holds `stage.0.lexicon` (1.85M members) alongside smaller collections cannot
+    have its cone resolved (`EdgesTruncated`), and without a pager it lost the listing endpoint for
+    every collection it held, not only the oversized one.
     """
 
     @staticmethod
     def _store(ids):
+        class _Cursor:
+            def __init__(self, rows):
+                self._rows = list(rows)
+
+            def fetchmany(self, n):
+                out, self._rows = self._rows[:n], self._rows[n:]
+                return out
+
         class _Conn:
             def execute(self, sql, params=()):
                 assert "ORDER BY id" in sql, "offset indexes into a defined order or into nothing"
-                return [(i, None) for i in sorted(ids)]
+                return _Cursor((i,) for i in sorted(ids))
 
         class _Artifacts:
             class db:
@@ -617,42 +563,44 @@ class TestAConeTooLargeToHoldCanStillBePaged:
 
         return _Store()
 
-    def _page(self, monkeypatch, ids, reachable, **kw):
+    class _Resolver:
+        def __init__(self, reachable):
+            self.reachable, self.asked = set(reachable), []
+
+        def visible_of(self, principal_id, targets, action="read", *, principal_type="user"):
+            self.asked.append(list(targets))
+            return {t for t in targets if t in self.reachable}
+
+    def _page(self, ids, reachable, **kw):
         from mantle.search.mantle import lightcone
 
-        monkeypatch.setattr(lightcone, "_grant_sets", lambda *_a, **_k: ({"g"}, set()))
-        monkeypatch.setattr(
-            lightcone, "_reaches",
-            lambda _db, aid, *_a, **_k: aid in reachable,
-        )
-        return lightcone.authorized_page(self._store(ids), object(), "p", **kw)
+        r = self._Resolver(reachable)
+        return lightcone.visible_page(self._store(ids), r, "p", **kw), r
 
-    def test_it_returns_only_what_the_walk_authorizes(self, monkeypatch):
-        page = self._page(monkeypatch, ["a", "b", "c"], reachable={"a", "c"}, limit=10)
+    def test_it_returns_only_what_the_cone_holds(self):
+        page, _ = self._page(["a", "b", "c"], reachable={"a", "c"}, limit=10)
         assert page == ["a", "c"]
 
-    def test_offset_indexes_into_the_authorized_sequence_not_the_scan(self, monkeypatch):
-        """Skipping must count authorized ids, or a page would drop rows the caller may see."""
-        page = self._page(monkeypatch, ["a", "b", "c", "d"], reachable={"a", "c", "d"},
-                          offset=1, limit=10)
+    def test_offset_indexes_into_the_visible_sequence_not_the_scan(self):
+        """Skipping must count visible ids, or a page would drop rows the caller may see."""
+        page, _ = self._page(["a", "b", "c", "d"], reachable={"a", "c", "d"}, offset=1, limit=10)
         assert page == ["c", "d"]
 
     def test_limit_stops_the_scan(self, monkeypatch):
-        page = self._page(monkeypatch, ["a", "b", "c", "d"], reachable={"a", "b", "c", "d"},
-                          limit=2)
-        assert page == ["a", "b"]
-
-    def test_a_principal_with_no_grants_gets_nothing_without_scanning(self, monkeypatch):
         from mantle.search.mantle import lightcone
 
-        monkeypatch.setattr(lightcone, "_grant_sets", lambda *_a, **_k: (set(), set()))
-        called = []
-        monkeypatch.setattr(lightcone, "_reaches",
-                            lambda *_a, **_k: called.append(1) or True)
-        assert lightcone.authorized_page(self._store(["a"]), object(), "p") == []
-        assert called == [], "no grants is answerable without touching the store"
+        monkeypatch.setattr(lightcone, "VISIBLE_PAGE_BATCH", 2)
+        page, r = self._page(["a", "b", "c", "d", "e", "f"], reachable=set("abcdef"), limit=2)
+        assert page == ["a", "b"] and r.asked == [["a", "b"]]
 
-    def test_no_sql_handle_returns_empty_rather_than_raising(self, monkeypatch):
+    def test_the_resolver_is_asked_a_batch_at_a_time(self, monkeypatch):
+        from mantle.search.mantle import lightcone
+
+        monkeypatch.setattr(lightcone, "VISIBLE_PAGE_BATCH", 2)
+        page, r = self._page(["a", "b", "c", "d", "e"], reachable={"e"}, limit=10)
+        assert page == ["e"] and r.asked == [["a", "b"], ["c", "d"], ["e"]]
+
+    def test_no_sql_handle_returns_empty_rather_than_raising(self):
         from mantle.search.mantle import lightcone
 
         class _Bare:
@@ -662,8 +610,7 @@ class TestAConeTooLargeToHoldCanStillBePaged:
                     def read():
                         raise RuntimeError("no handle")
 
-        monkeypatch.setattr(lightcone, "_grant_sets", lambda *_a, **_k: ({"g"}, set()))
-        assert lightcone.authorized_page(_Bare(), object(), "p") == []
+        assert lightcone.visible_page(_Bare(), self._Resolver({"a"}), "p") == []
 
 
 def _issuer_holds_all(_db, _user, _resource):

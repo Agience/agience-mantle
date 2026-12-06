@@ -129,10 +129,19 @@ def test_both_outcomes_are_reported():
         "the terminal summary no longer distinguishes a rescued failure from one that failed twice")
 
 
+def _unique() -> str:
+    """A probe's own name. Concurrent dev_checks on the CI node run this file in one shared mantle
+    tree, and a fixed name let one run's cleanup delete the probe another was about to collect
+    (B-4453: 'file or directory not found', exit 4)."""
+    import os
+    import uuid
+    return f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+
+
 def test_a_confirmed_failure_still_fails():
     """Measured by running pytest, not by reading the hook. A test that fails both times must
     still fail the run — otherwise the mechanism converts every real defect into a green suite."""
-    probe = pathlib.Path(__file__).parent / "_probe_always_fails.py"
+    probe = pathlib.Path(__file__).parent / f"_probe_always_fails_{_unique()}.py"
     probe.write_text(
         "def test_always_fails():\n"
         "    assert False, 'planted'\n",
@@ -158,8 +167,8 @@ def test_a_failure_under_a_moving_tree_is_rescued_and_announced():
     fails on its first invocation, passing on its second. It must end green and print RESCUED — a
     rescue that is not announced is the failure mode this exists to avoid.
     """
-    probe = pathlib.Path(__file__).parent / "_probe_moves_the_tree.py"
-    flag = probe.parent / "_probe_moves_the_tree.flag"
+    probe = pathlib.Path(__file__).parent / f"_probe_moves_the_tree_{_unique()}.py"
+    flag = probe.with_suffix(".flag")
     flag.unlink(missing_ok=True)
     probe.write_text(
         "import pathlib\n"

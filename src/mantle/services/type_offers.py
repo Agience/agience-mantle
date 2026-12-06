@@ -28,6 +28,13 @@ name. ``"edges": {label: [content types]}`` names the links an artifact of the t
 the types each may point to (an empty list: any). A type that declares none of these is written
 as it always was.
 
+A type may say who its artifacts are for: ``"audience": "person"`` for what a person makes and
+reads (a note, a chat, a collection), ``"platform"`` for what the platform keeps for itself (an
+operator, a host, a key). It comes from the nearest type in the lineage that declares it
+(`audience`), so ``text/*`` saying ``person`` covers every text type below it. Recall reads it to
+leave platform artifacts out of a person's results, and `offers` hands it to the app, so the create
+list and the Type filter read the same answer.
+
 A type may also name the change events its artifacts send and who hears them without asking:
 
     "events": {
@@ -47,12 +54,15 @@ any user wrote would otherwise decide how everyone's artifacts are indexed (the 
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import fnmatch
+import functools
 import json
 import logging
 import re
 import threading
+import time
 import uuid
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -73,6 +83,80 @@ DEFAULT_OFFER: Dict[str, Tuple[str, ...]] = {
 _lock = threading.Lock()
 #: content type -> its published definition (the whole type.json).
 _definitions: Dict[str, dict] = {}
+#: Built once per definition set by `set_definitions`, so a write validates nothing and walks each
+#: type's lineage once: which types' `fields` and `offer` blocks are valid, each type's lineage,
+#: and the field rules resolved for a type (read through `_resolved`).
+_fields_valid: Dict[str, bool] = {}
+_offer_valid: Dict[str, bool] = {}
+_lineages: Dict[str, List[str]] = {}
+_resolved_rules: Dict[Tuple[str, str], Dict[str, dict]] = {}
+#: Counts the definition sets: a rule resolved under one set is not kept once another is set.
+_generation = 0
+#: The store the definitions were last loaded from, and whether a type artifact has been written
+#: to it since (`_changed`, run by the store's write path once such a write commits), so the next
+#: reader loads them again. Writes this process does not see (another worker, a raw update) are
+#: caught by the type's mark (`vertex.content_type_mark`), read at most every MARK_S seconds.
+_store: Any = None
+_stale = False
+_mark: Any = None
+_mark_read = 0.0
+MARK_S = 2.0
+#: Set on a thread while it reloads, so the readers the load itself calls read what is there.
+_reloading = threading.local()
+#: Why the last load of the definitions failed, or None while the definitions in hand are the
+#: store's. While it is set no type's rules are known: a write that checks them is refused
+#: (`on_create`) and `/health` reports not ready. A load that succeeds clears it.
+_load_error: Optional[str] = None
+#: How often a failed load is tried again (`load_until_loaded`).
+RETRY_S = 10.0
+
+
+def _changed() -> None:
+    """A type artifact was written: the next reader loads the definitions again."""
+    global _stale
+    _stale = True
+
+
+def _mark_of(db: Any) -> Any:
+    mark = getattr(getattr(db, "artifacts", None), "content_type_mark", None)
+    try:
+        return mark(TYPE_DEFINITION_CONTENT_TYPE) if mark is not None else None
+    except Exception:
+        return None
+
+
+def _current() -> None:
+    """Load the definitions again when a type artifact was written since they were loaded."""
+    global _stale, _mark_read
+    db = _store
+    if db is None or getattr(_reloading, "on", False):
+        return
+    if not _stale and time.monotonic() - _mark_read >= MARK_S:
+        _mark_read = time.monotonic()
+        if _mark_of(db) != _mark:
+            _stale = True
+    if not _stale:
+        return
+    _stale = False
+    _reloading.on = True
+    try:
+        from mantle.services.system_identity import system_acting_context
+        with system_acting_context(scope="platform.types-load"):
+            load_definitions(db)
+    except Exception:
+        _stale = True
+        logger.warning("type offers: the type definitions did not reload; the last ones stand",
+                       exc_info=True)
+    finally:
+        _reloading.on = False
+
+
+@contextlib.contextmanager
+def _reading():
+    """The definitions, current (`_current`), held under the lock while a reader reads them."""
+    _current()
+    with _lock:
+        yield
 
 
 def _normalize(content_type: Any) -> str:
@@ -167,6 +251,11 @@ def validate_shape(definition: Any) -> List[str]:
     problems = []
     if "closed" in definition and not isinstance(definition["closed"], bool):
         problems.append("closed must be true or false")
+    if "retention_days" in definition and not (_is_int(definition["retention_days"])
+                                               and definition["retention_days"] > 0):
+        problems.append("retention_days must be a positive whole number of days")
+    if "audience" in definition and definition["audience"] not in AUDIENCES:
+        problems.append("audience must be one of " + ", ".join(AUDIENCES))
     edges = definition.get("edges")
     if edges is None:
         return problems
@@ -378,7 +467,14 @@ def all_values(artifact: Any, paths: Iterable[str]) -> List[str]:
 def _lineage(content_type: str) -> List[str]:
     """``content_type``, the types it inherits (depth first), its major wildcard, then the root
     ``*/*`` (Artifact). An Agience or ``+json`` data type skips ``application/*`` (File), as Crystal
-    and the web app resolve it."""
+    and the web app resolve it. Walked once per type per definition set; read under the lock."""
+    known = _lineages.get(content_type)
+    if known is None:
+        known = _lineages[content_type] = _walk_lineage(content_type)
+    return known
+
+
+def _walk_lineage(content_type: str) -> List[str]:
     seen: List[str] = []
 
     def walk(ct: str) -> None:
@@ -401,10 +497,10 @@ def offer_of(content_type: Any) -> Dict[str, Tuple[str, ...]]:
     """The resolved offer for ``content_type``: each key from the nearest type declaring it."""
     ct = _normalize(content_type)
     resolved: Dict[str, Tuple[str, ...]] = {}
-    with _lock:
+    with _reading():
         for link in _lineage(ct):
             declared = (_definitions.get(link) or {}).get("offer")
-            if not isinstance(declared, dict) or validate_offer(declared):
+            if not _offer_valid.get(link):
                 continue
             for key in OFFER_KEYS:
                 if key not in resolved and key in declared:
@@ -414,19 +510,38 @@ def offer_of(content_type: Any) -> Dict[str, Tuple[str, ...]]:
     return resolved
 
 
+def _resolved(content_type: Any, kind: str, resolve: Any) -> Dict[str, dict]:
+    """``resolve(ct)`` for ``content_type``, resolved once per definition set; a copy each call."""
+    ct = _normalize(content_type)
+    if not ct:
+        return {}
+    with _reading():
+        got, generation = _resolved_rules.get((ct, kind)), _generation
+    if got is None:
+        got = resolve(ct)
+        with _lock:
+            if generation == _generation:
+                _resolved_rules[(ct, kind)] = got
+    return copy.deepcopy(got)
+
+
 def _field_rules(content_type: Any, kind: str) -> Dict[str, dict]:
     """``{field: rule}`` of ``kind`` for ``content_type``: each field's rule from the nearest type
     in its lineage that declares the field. Empty for a type with none, the common case."""
+    return _resolved(content_type, kind, lambda ct: _resolve_field_rules(ct, kind))
+
+
+def _resolve_field_rules(content_type: Any, kind: str) -> Dict[str, dict]:
     ct = _normalize(content_type)
     if not ct:
         return {}
     resolved: Dict[str, Any] = {}
-    with _lock:
+    with _reading():
         if not _definitions:
             return {}
         for link in _lineage(ct):
             declared = (_definitions.get(link) or {}).get("fields")
-            if not isinstance(declared, dict) or validate_field_rules(declared):
+            if not _fields_valid.get(link):
                 continue
             for name, rule in declared.items():
                 if name not in resolved:
@@ -437,16 +552,20 @@ def _field_rules(content_type: Any, kind: str) -> Dict[str, dict]:
 def typed_fields(content_type: Any) -> Dict[str, dict]:
     """``{field: {typed key: value}}`` for ``content_type``: each of a field's `TYPED_KEYS` from the
     nearest type in its lineage that declares that key. Empty for a type with none."""
+    return _resolved(content_type, " typed", _resolve_typed_fields)
+
+
+def _resolve_typed_fields(content_type: Any) -> Dict[str, dict]:
     ct = _normalize(content_type)
     if not ct:
         return {}
     resolved: Dict[str, dict] = {}
-    with _lock:
+    with _reading():
         if not _definitions:
             return {}
         for link in _lineage(ct):
             declared = (_definitions.get(link) or {}).get("fields")
-            if not isinstance(declared, dict) or validate_field_rules(declared):
+            if not _fields_valid.get(link):
                 continue
             for name, rule in declared.items():
                 got = resolved.setdefault(name, {})
@@ -458,7 +577,7 @@ def typed_fields(content_type: Any) -> Dict[str, dict]:
 
 def _nearest(ct: str, key: str, valid: Any) -> Any:
     """The nearest ``key`` in ``ct``'s lineage that ``valid`` accepts; None when none does."""
-    with _lock:
+    with _reading():
         for link in _lineage(ct):
             definition = _definitions.get(link) or {}
             if key in definition and valid(definition[key]):
@@ -479,7 +598,7 @@ def known_fields(content_type: Any) -> set:
     from mantle.services.mint_context import SERVER_OWNED_KEYS
     ct = _normalize(content_type)
     names = {"content_type", "title", "description", *SERVER_OWNED_KEYS}
-    with _lock:
+    with _reading():
         for link in _lineage(ct):
             definition = _definitions.get(link) or {}
             for block in ("fields", "context_schema"):
@@ -549,7 +668,7 @@ def context_problems(content_type: Any, ctx: Dict[str, Any],
 
 def declares_edges() -> bool:
     """Whether any published type says which edges its artifacts may make."""
-    with _lock:
+    with _reading():
         return any(isinstance(d.get("edges"), dict) for d in _definitions.values())
 
 
@@ -565,7 +684,7 @@ def edge_problem(source_type: Any, label: str, target_type: Any) -> Optional[str
     for name, targets in allowed.items():
         if label == name or label.startswith(name + "."):
             target = _normalize(target_type)
-            with _lock:
+            with _reading():
                 lineage = _lineage(target) if target else []
             if not targets or any(_normalize(t) in lineage for t in targets):
                 return None
@@ -600,7 +719,7 @@ def secret_fields(content_type: Any) -> set:
     if not ct:
         return set()
     resolved: Dict[str, bool] = {}
-    with _lock:
+    with _reading():
         for link in _lineage(ct):
             declared = (_definitions.get(link) or {}).get("fields")
             if not isinstance(declared, dict):
@@ -619,7 +738,7 @@ def defaults(content_type: Any) -> Dict[str, Any]:
     if not ct:
         return {}
     resolved: Dict[str, Any] = {}
-    with _lock:
+    with _reading():
         for link in _lineage(ct):
             schema = (_definitions.get(link) or {}).get("context_schema")
             if not isinstance(schema, dict):
@@ -637,7 +756,7 @@ def on_create_does(content_type: Any) -> Optional[str]:
     ct = _normalize(content_type)
     if not ct:
         return None
-    with _lock:
+    with _reading():
         for link in _lineage(ct):
             declared = (_definitions.get(link) or {}).get("on_create")
             if declared is not None and not validate_on_create(declared):
@@ -645,19 +764,84 @@ def on_create_does(content_type: Any) -> Optional[str]:
     return None
 
 
+def retention_days(content_type: Any) -> Optional[int]:
+    """How many days an artifact of ``content_type`` is kept from its creation before the expiry run
+    erases it (``"retention_days": N``, a positive integer), from the nearest type in its lineage
+    that declares it; None when none does (`services.retention`)."""
+    ct = _normalize(content_type)
+    if not ct:
+        return None
+    return _nearest(ct, "retention_days", lambda v: _is_int(v) and v > 0)
+
+
+#: Who a type's artifacts are for (``"audience"`` in its definition).
+AUDIENCES: Tuple[str, ...] = ("person", "platform")
+
+
+def audience(content_type: Any) -> Optional[str]:
+    """``person`` or ``platform`` from the nearest type in ``content_type``'s lineage that declares
+    an audience; None when none does."""
+    ct = _normalize(content_type)
+    if not ct:
+        return None
+    return _nearest(ct, "audience", lambda v: v in AUDIENCES)
+
+
+def audiences_declared() -> bool:
+    """Whether any loaded definition declares an audience. A node whose types declare none has no
+    answer to give, so recall leaves its results as they are."""
+    with _reading():
+        return any("audience" in d for d in _definitions.values())
+
+
+def offers() -> List[Dict[str, Any]]:
+    """Each loaded type with its label and audience, for the app's create list and Type filter."""
+    out = []
+    for ct in known_types():
+        with _reading():
+            definition = _definitions.get(ct) or {}
+        ui = definition.get("ui") if isinstance(definition.get("ui"), dict) else {}
+        out.append({"content_type": ct, "label": ui.get("label") or definition.get("description"),
+                    "audience": audience(ct)})
+    return out
+
+
+def known_types() -> List[str]:
+    """Every content type a definition is loaded for."""
+    with _reading():
+        return sorted(_definitions)
+
+
+@functools.lru_cache(maxsize=1)
+def own_readable_types() -> frozenset:
+    """The types Mantle itself reads before any person's key is issued: issuers at token
+    verification, anchors and crosswalks at recall routing, subscriptions on the delivery paths.
+    Their context is configuration on a shard that holds no published definition of them, as a
+    shard that runs no Crystal holds none."""
+    from mantle.entities.subscription import SUBSCRIPTION_CONTENT_TYPE
+    from mantle.search.anchors.crosswalk_artifact import CROSSWALK_CONTENT_TYPE
+    from mantle.services.bootstrap_types import ANCHOR_CONTENT_TYPE
+    from mantle.services.issuers import ISSUER_CONTENT_TYPE
+    return frozenset({ISSUER_CONTENT_TYPE, ANCHOR_CONTENT_TYPE, CROSSWALK_CONTENT_TYPE,
+                      SUBSCRIPTION_CONTENT_TYPE})
+
+
 def readable_context(content_type: Any) -> bool:
     """Whether ``content_type`` declares its context platform configuration, kept in the open with
     its title alone sealed (``"readable_context": true``), from the nearest type in its lineage that
-    declares it."""
+    declares it. With no declaration in its lineage, one of Mantle's own configuration types
+    (`own_readable_types`) is readable."""
     ct = _normalize(content_type)
     if not ct:
         return False
-    with _lock:
-        for link in _lineage(ct):
+    with _reading():
+        lineage = _lineage(ct)
+        for link in lineage:
             declared = (_definitions.get(link) or {}).get("readable_context")
             if isinstance(declared, bool):
                 return declared
-    return False
+    own = own_readable_types()
+    return any(link in own for link in lineage)
 
 
 def events_of(content_type: Any) -> Optional[dict]:
@@ -666,7 +850,7 @@ def events_of(content_type: Any) -> Optional[dict]:
     ct = _normalize(content_type)
     if not ct:
         return None
-    with _lock:
+    with _reading():
         if not _definitions:
             return None
         for link in _lineage(ct):
@@ -688,11 +872,34 @@ def default_subscribers(artifact: Any, event_name: str) -> Tuple[str, ...]:
     return tuple(dict.fromkeys(all_values(view, declared["subscribers"])))
 
 
+def _validate_workflow(declared: Any) -> List[str]:
+    from mantle.services.workflow import validate_workflow
+    return validate_workflow(declared)
+
+
+def load_error() -> Optional[str]:
+    """Why the definitions are not loaded, or None when they are."""
+    return _load_error
+
+
 def set_definitions(definitions: Dict[str, dict]) -> None:
-    """Replace the in-memory definitions (startup load and tests)."""
+    """Replace the in-memory definitions (startup load and tests). They are then the ones known,
+    and no store is watched until `load_definitions` reads one."""
+    global _load_error, _store, _generation
     with _lock:
+        _load_error = None
+        _store = None
+        _generation += 1
         _definitions.clear()
         _definitions.update({_normalize(k): v for k, v in definitions.items() if _normalize(k)})
+        _lineages.clear()
+        _resolved_rules.clear()
+        _fields_valid.clear()
+        _offer_valid.clear()
+        for ct, definition in _definitions.items():
+            fields, offer = (definition or {}).get("fields"), (definition or {}).get("offer")
+            _fields_valid[ct] = isinstance(fields, dict) and not validate_field_rules(fields)
+            _offer_valid[ct] = isinstance(offer, dict) and not validate_offer(offer)
 
 
 # ── the store ────────────────────────────────────────────────────────────────────────────────
@@ -723,9 +930,7 @@ def load_definitions(db: Any) -> int:
     """Load every published definition from the store. Returns how many types are defined."""
     system_id = _system_principal_id()
     if db is None or not system_id:
-        logger.warning("type offers: system principal unknown; every type reads the default offer")
-        set_definitions({})
-        return 0
+        raise RuntimeError("the system principal is unknown, so the stored definitions cannot be read")
     found: Dict[str, dict] = {}
     from_builtin: set = set()
     for _art, ctx in _stored(db, system_id):
@@ -740,9 +945,88 @@ def load_definitions(db: Any) -> int:
             from_builtin.add(target)
         else:
             from_builtin.discard(target)
+    from mantle.services.workflow import queue_of
+    before = {ct: queue_of(ct) for ct in list(_definitions)}
     set_definitions(found)
+    _watch(db)
     logger.info("type offers: %d type definition(s) loaded", len(found))
+    _resync_queues(db, {ct for ct in set(before) | set(found) if queue_of(ct) != before.get(ct)})
+    _arm_stays(db, found)
     return len(found)
+
+
+def _watch(db: Any) -> None:
+    """Keep the definitions in step with `db`: its write path tells `_changed` of each type
+    artifact written, and its mark of the type is the one they were read at."""
+    global _store, _mark, _mark_read
+    from mantle.db import vertex
+    vertex.on_commit_of(TYPE_DEFINITION_CONTENT_TYPE, _changed)
+    _store, _mark, _mark_read = db, _mark_of(db), time.monotonic()
+
+
+def load_until_loaded(db: Any, every: Optional[float] = None) -> bool:
+    """Load the definitions as the system principal. On a failure the reason is kept
+    (`load_error`) and a daemon thread tries again every `every` seconds until a load succeeds.
+    Returns whether this first load succeeded."""
+    global _load_error
+
+    def attempt() -> bool:
+        global _load_error
+        try:
+            from mantle.services.system_identity import system_acting_context
+            with system_acting_context(scope="platform.types-load"):
+                load_definitions(db)
+            return True
+        except Exception as exc:
+            with _lock:
+                _load_error = str(exc) or type(exc).__name__
+            logger.warning("type offers: the type definitions did not load (%s); every write that "
+                           "checks a type's rules is refused until they do", _load_error,
+                           exc_info=True)
+            return False
+
+    if attempt():
+        return True
+    wait = RETRY_S if every is None else every
+
+    def retry() -> None:
+        stop = threading.Event()
+        while not stop.wait(wait):
+            if attempt():
+                logger.info("type offers: the type definitions loaded on a retry")
+                return
+    threading.Thread(target=retry, name="type-definitions-retry", daemon=True).start()
+    return False
+
+
+def _arm_stays(db: Any, content_types: Iterable[str]) -> None:
+    """Arm the workflow `stays` rules of each type on the artifacts already in their state
+    (`workflow.arm_existing`), for a type whose rules changed since they were last armed."""
+    from mantle.services.workflow import arm_existing
+    for ct in sorted(content_types):
+        try:
+            armed = arm_existing(db, ct)
+        except Exception:
+            logger.warning("type offers: the stays rules of %s could not be armed", ct, exc_info=True)
+            continue
+        if armed:
+            logger.info("type offers: %d %s artifact(s) armed by the type's stays rules", armed, ct)
+
+
+def _resync_queues(db: Any, content_types: Iterable[str]) -> None:
+    """Re-queue the artifacts of each type whose workflow queue changed (`resync_tasks`), so
+    artifacts written before a type declared or dropped its queue are queued as later ones are."""
+    resync = getattr(getattr(db, "artifacts", None), "resync_tasks", None)
+    if resync is None:
+        return
+    for ct in sorted(content_types):
+        try:
+            moved = resync(ct)
+        except Exception:
+            logger.warning("type offers: the queue of %s could not be resynced", ct, exc_info=True)
+            continue
+        if moved:
+            logger.info("type offers: %d %s artifact(s) re-queued by the type's workflow", moved, ct)
 
 
 def publish(db: Any, server: str, definitions: List[dict]) -> Dict[str, Any]:
@@ -773,7 +1057,8 @@ def publish(db: Any, server: str, definitions: List[dict]) -> Dict[str, Any]:
                     + validate_field_rules(definition.get("fields"))
                     + validate_shape(definition)
                     + validate_on_create(definition.get("on_create"))
-                    + validate_events(definition.get("events")))
+                    + validate_events(definition.get("events"))
+                    + _validate_workflow(definition.get("workflow")))
         if problems:
             refused[target] = problems
             continue

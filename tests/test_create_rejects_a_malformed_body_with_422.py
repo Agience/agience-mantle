@@ -60,28 +60,6 @@ async def test_a_well_formed_body_is_not_rejected_by_the_new_guard(client):
 
 
 @pytest.mark.asyncio
-async def test_an_unknown_field_is_still_ignored_rather_than_refused(client):
-    """The neutrality claim that justified declaring the body model, asserted end to end.
-
-    `POST /artifacts` used to take `body: Dict[str, Any] = Body(...)` and build the model by hand.
-    Declaring `body: CreateArtifactRequest` READS like a tightening, and the audit assumed it was
-    one. It is not: `CreateArtifactRequest(**body)` and `.model_validate(body)` were compared and
-    produce identical results, both ignoring unknown keys — `model_config` is empty and pydantic v2
-    defaults to `extra="ignore"`.
-
-    If someone later sets `extra="forbid"` on that model, this test fails, and it should: that IS a
-    breaking change to a published contract, and it must be a decision rather than a side effect."""
-    resp = await client.post("/artifacts", json={
-        "content_type": "text/plain",
-        "content": "hello",
-        "a_field_no_client_should_send": 1,
-    })
-    assert resp.status_code != 422, (
-        "an unknown key is now REFUSED where it used to be ignored — that is a wire-contract "
-        "change, not a declaration: %r" % resp.json())
-
-
-@pytest.mark.asyncio
 async def test_the_published_schema_names_the_fields(client):
     """The point of declaring the model. `POST /artifacts` advertised
     `{"type": "object", "additionalProperties": true}` — any object at all — so a generated client

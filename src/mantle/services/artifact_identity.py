@@ -33,15 +33,28 @@ two people choosing the same filename.
 """
 from __future__ import annotations
 
+import threading
 import uuid
-from typing import Optional
+from contextlib import contextmanager
+from typing import Iterator, Optional
 
-__all__ = ["ARTIFACT_IDENTITY_NS", "derive_artifact_id"]
+__all__ = ["ARTIFACT_IDENTITY_NS", "CREATE_KEY_NS", "claim_create", "derive_artifact_id",
+           "derive_create_key_id"]
 
 #: The namespace every derived artifact id hangs off. A named constant rather than
 #: ``NAMESPACE_URL`` directly, so ids derived here can never collide with ids derived for a
 #: different purpose from the same inputs.
 ARTIFACT_IDENTITY_NS = uuid.uuid5(uuid.NAMESPACE_DNS, "artifact-identity.mantle.agience.ai")
+
+#: The namespace ids derived from a ``create_key`` hang off. Separate from
+#: :data:`ARTIFACT_IDENTITY_NS`, so a create key and an identity spelled the same never name one
+#: artifact.
+CREATE_KEY_NS = uuid.uuid5(uuid.NAMESPACE_DNS, "create-key.mantle.agience.ai")
+
+
+def _derive(namespace: uuid.UUID, principal_id: str, part: str) -> str:
+    """``uuid5`` of the principal and ``part`` joined with ``\\n``, under ``namespace``."""
+    return str(uuid.uuid5(namespace, "%s\n%s" % (principal_id, part)))
 
 
 def derive_artifact_id(principal_id: str, identity: str) -> str:
@@ -71,7 +84,7 @@ def derive_artifact_id(principal_id: str, identity: str) -> str:
             "derive_artifact_id needs a non-empty identity — an empty one would derive a "
             "single id for every artifact this principal writes"
         )
-    return str(uuid.uuid5(ARTIFACT_IDENTITY_NS, "%s\n%s" % (principal_id, identity)))
+    return _derive(ARTIFACT_IDENTITY_NS, principal_id, identity)
 
 
 def derived_id_for(principal_id: str, identity: Optional[str]) -> Optional[str]:
@@ -84,3 +97,47 @@ def derived_id_for(principal_id: str, identity: Optional[str]) -> Optional[str]:
     if identity is None:
         return None
     return derive_artifact_id(principal_id, identity)
+
+
+def derive_create_key_id(principal_id: str, create_key: str) -> str:
+    """The id of the artifact *this principal's* create with ``create_key`` makes.
+
+    A create key makes a repeated create safe: a client that sends the same create again, after a
+    timeout or a lost reply, names the same id, so the store can answer with the artifact the
+    first send made instead of making another. It is derived the way an identity's id is, from
+    the principal and the key, under its own namespace, so one caller's key can never name another
+    caller's artifact. ``create_key`` is expected in the canonical lower-case UUID form, so two
+    spellings of one UUID derive one id.
+
+    Raises ``ValueError`` on an empty part, as :func:`derive_artifact_id` does.
+    """
+    if not principal_id:
+        raise ValueError("derive_create_key_id needs a principal id")
+    if not create_key or not create_key.strip():
+        raise ValueError("derive_create_key_id needs a non-empty create key")
+    return _derive(CREATE_KEY_NS, principal_id, create_key)
+
+
+_IN_FLIGHT: set = set()
+_IN_FLIGHT_LOCK = threading.Lock()
+
+
+@contextmanager
+def claim_create(artifact_id: str) -> Iterator[bool]:
+    """Hold ``artifact_id`` for one create while the block runs; yields whether it was free.
+
+    The store writes by upsert, so two creates of one derived id at once would both write and the
+    second would overwrite the first. A create holds its id here from the existence check until
+    its write is done; a second create of the same id while it is held gets ``False`` and is
+    refused. The hold is per process: it covers the requests one Mantle process serves.
+    """
+    with _IN_FLIGHT_LOCK:
+        free = artifact_id not in _IN_FLIGHT
+        if free:
+            _IN_FLIGHT.add(artifact_id)
+    try:
+        yield free
+    finally:
+        if free:
+            with _IN_FLIGHT_LOCK:
+                _IN_FLIGHT.discard(artifact_id)

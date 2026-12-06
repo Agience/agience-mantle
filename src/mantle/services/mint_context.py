@@ -270,8 +270,19 @@ def merge_caller_update(stored: Any, update: Any) -> str:
 
     Nothing is re-minted and no rung is re-derived: an update records what the client changed
     and nothing it asked for about how the artifact was made. The rung derived at create stands,
-    with a claim the principal had not earned in `provenance_history`."""
-    return with_client_keys(stored, update_keys(update, stored))
+    with a claim the principal had not earned in `provenance_history`.
+
+    A sealed blob ``stored`` still holds is one its writer could not open: an authorized read
+    takes it out (`doc_boundary._unseal`). Such a writer was never shown the keys inside it (the
+    title among them), so an update that does not state the blob keeps it rather than dropping
+    it, and the write's seal then merges into it or refuses (`doc_boundary.seal_content_fields`):
+    a writer cannot erase what it could not read."""
+    keys = update_keys(update, stored)
+    from mantle.db.doc_boundary import SEALED
+    kept = parse_context(stored).get(SEALED)
+    if kept and SEALED not in keys:
+        keys = {**keys, SEALED: kept}
+    return with_client_keys(stored, keys)
 
 
 def with_content_type(stored: Any, content_type: str) -> Any:

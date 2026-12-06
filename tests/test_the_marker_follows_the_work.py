@@ -71,20 +71,22 @@ def test_enqueueing_alone_stamps_nothing():
 
 def test_the_batch_path_marks_every_artifact_it_indexed():
     marked: list[str] = []
-    with patch.object(pu, "index_artifacts_batch", return_value=True), \
+    arts = [_Art("a"), _Art("b")]
+    with patch.object(pu, "_index_batch", return_value=(arts, 0)), \
             patch.object(pu, "index_queue", None), \
             patch.object(pu, "_mark_indexed", side_effect=marked.append):
-        pu.enqueue_index_artifacts_batch([_Art("a"), _Art("b")], "c-1")
+        pu.enqueue_index_artifacts_batch(arts, "c-1")
     assert marked == ["a", "b"]
 
 
-def test_a_failed_batch_marks_nothing():
+def test_a_batch_with_a_failure_marks_only_what_indexed():
     marked: list[str] = []
-    with patch.object(pu, "index_artifacts_batch", return_value=False), \
+    a, b = _Art("a"), _Art("b")
+    with patch.object(pu, "_index_batch", return_value=([a], 1)), \
             patch.object(pu, "index_queue", None), \
             patch.object(pu, "_mark_indexed", side_effect=marked.append):
-        pu.enqueue_index_artifacts_batch([_Art("a")], "c-1")
-    assert marked == []
+        pu.enqueue_index_artifacts_batch([a, b], "c-1")
+    assert marked == ["a"]
 
 
 def test_a_marker_that_cannot_be_written_does_not_fail_the_job():

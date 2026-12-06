@@ -880,6 +880,10 @@ class InMemoryPostingStore:
             return gone
 
     # Legacy whole-slot blobs — read for migration, never written by the index path
+    def has_legacy_postings(self, principal_id: str) -> bool:
+        with self._lock:
+            return any(p == principal_id for p, _ in self._postings)
+
     def get_posting(self, principal_id: str, blind_token: str) -> Optional[bytes]:
         with self._lock:
             return self._postings.get((principal_id, blind_token))

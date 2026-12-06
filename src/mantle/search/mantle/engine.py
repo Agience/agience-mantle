@@ -31,6 +31,7 @@ See `.dev/features/mantle-mvp.md` § Layer 2c.
 from __future__ import annotations
 
 import enum
+import hashlib
 import logging
 import threading
 import time
@@ -44,6 +45,10 @@ from . import proximity
 from .oracle import KeyRequest, OracleService
 from .stores import CellStore
 
+#: How many cells one search reads at once (`MantleQueryEngine._load_cells`). Each is a store read and a
+#: decrypt; this bounds what one search asks of the store at a time.
+CELL_LOAD_CONCURRENCY = 16
+
 logger = logging.getLogger(__name__)
 
 
@@ -51,14 +56,14 @@ logger = logging.getLogger(__name__)
 # Where the result set stops
 # ---------------------------------------------------------------------------
 #
-# `search/beacon/cut.py` is the reduced instrument: a Tracy-Widom signal-rank read of a
-# query-relative multi-head screen, cut at the largest relative gap. It is parameter-free —
+# `entroptics_context.cut.select` reads the query-relative multi-head screen at the modes the
+# Entroptics instrument resolves, and cuts at the largest relative gap. It is parameter-free —
 # no fixed k, no MAD multiple, no significance level, no keep-fraction — and it is the
 # project's stated position on result cuts, which is why the arm takes it rather than a
 # noise-floor z-score somebody chose.
 #
 # It applies HERE and to nothing else, and the reason is the shape of its input rather than a
-# preference. `beacon.cut.select` reads `(item_embs, query_emb)`: it needs a vector per
+# preference. `select` reads `(item_embs, query_emb)`: it needs a vector per
 # candidate. Only this arm has those. The blind-token narrowing holds a SET and a pair of
 # integer counts per artifact — no vectors at all — so there is nothing there for a silhouette
 # to read, and `router_accessor._by_coverage` consequently takes no cut: a coverage-ordered
@@ -69,8 +74,8 @@ logger = logging.getLogger(__name__)
 # an RRF score is `Σ 1/(k + rank)`, so the consecutive ratios of a single arm's list are
 # `(k+r+1)/(k+r)` — monotonically decreasing, largest at the very first pair, always cutting
 # after one item. Those gaps are manufactured by `k`, not measured from the data, so reading a
-# silhouette off them measures the fusion constant. Beacon cuts a ranked list that has a
-# spectrum.
+# silhouette off them measures the fusion constant. The cut reads a ranked list that has a
+# spectrum. `MANTLE_SEARCH_CUT=beacon` names it, as operators have set it.
 CUT_BEACON = "beacon"
 CUT_NONE = "none"
 VALID_CUTS = (CUT_BEACON, CUT_NONE)
@@ -120,30 +125,50 @@ class MantleHit:
 class _CacheEntry:
     chunks: List[dict]
     expires_at: float
+    #: A digest of the sealed cell the chunks were opened from: an entry serves only the cell as
+    #: it is still stored.
+    sealed: bytes = b""
+
+
+def sealed_digest(blob: bytes) -> bytes:
+    """A short digest of a sealed cell, so a cached entry is checked against the cell as stored."""
+    return hashlib.blake2b(blob, digest_size=16).digest()
+
+
+#: The most cells held opened at once; past it the soonest to expire are dropped.
+CELL_CACHE_MAX = 4096
 
 
 class _CellCache:
-    """Thread-safe TTL cache keyed by ``(principal_id, collection_id)``.
+    """Thread-safe TTL cache of opened cells, keyed by ``(principal_id, collection_id, cluster)``.
 
-    Trades plaintext-in-memory window against crypto round-trip cost. The
-    default 60s TTL matches the MANTLE MVP spec's grant-check cache.
+    It saves the key derivation and the decryption, never the store read: each entry carries a
+    digest of the sealed cell it was opened from, and `get` serves it only while the cell as
+    stored has that digest. A write that re-seals a cell, or an erase that removes it, is seen on
+    the next search, from any worker, with no eviction call on the write path. An entry lives at
+    most the TTL (60 s by default, the grant-check cache's), and `put` drops every expired entry
+    and holds at most `max_entries`, so plaintext does not outlive the TTL in memory.
     """
 
-    def __init__(self, ttl_seconds: int = 60) -> None:
+    def __init__(self, ttl_seconds: int = 60, max_entries: Optional[int] = None) -> None:
         self._ttl = ttl_seconds
+        self._max = max_entries or CELL_CACHE_MAX
         self._lock = threading.RLock()
         self._entries: dict[tuple[str, str, str], _CacheEntry] = {}
 
     def get(
-        self, principal_id: str, collection_id: str, cluster_id: str = ""
+        self, principal_id: str, collection_id: str, cluster_id: str = "",
+        sealed: Optional[bytes] = None,
     ) -> Optional[List[dict]]:
+        """The opened chunks, while the entry is live and, when ``sealed`` is given, was opened
+        from the cell whose digest it is; None otherwise (and a stale entry is dropped)."""
         key = (principal_id, collection_id, cluster_id)
         now = time.time()
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
                 return None
-            if entry.expires_at < now:
+            if entry.expires_at < now or (sealed is not None and entry.sealed != sealed):
                 self._entries.pop(key, None)
                 return None
             return entry.chunks
@@ -154,12 +179,22 @@ class _CellCache:
         collection_id: str,
         chunks: List[dict],
         cluster_id: str = "",
+        sealed: bytes = b"",
     ) -> None:
         key = (principal_id, collection_id, cluster_id)
+        now = time.time()
         with self._lock:
-            self._entries[key] = _CacheEntry(
-                chunks=chunks, expires_at=time.time() + self._ttl
-            )
+            for k in [k for k, e in self._entries.items() if e.expires_at < now]:
+                del self._entries[k]
+            self._entries[key] = _CacheEntry(chunks=chunks, expires_at=now + self._ttl, sealed=sealed)
+            if len(self._entries) > self._max:
+                for k in sorted(self._entries, key=lambda k: self._entries[k].expires_at)[
+                        :len(self._entries) - self._max]:
+                    del self._entries[k]
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
 
     def evict(self, principal_id: str, collection_id: str, cluster_id: str = "") -> None:
         key = (principal_id, collection_id, cluster_id)
@@ -167,9 +202,7 @@ class _CellCache:
             self._entries.pop(key, None)
 
     def evict_context(self, principal_id: str, collection_id: str) -> None:
-        """Evict every cached cluster of one ``(owner, collection)`` — an
-        artifact's chunks span several anchor cells, so re-index invalidation
-        must drop them all, not just one cluster."""
+        """Evict every cached cluster of one ``(owner, collection)``."""
         with self._lock:
             stale = [
                 k for k in self._entries
@@ -227,8 +260,12 @@ class MantleQueryEngine:
         request: "KeyRequest",
         *,
         authorized_artifacts: Optional[AbstractSet[str]] = None,
+        space_id: Optional[str] = None,
     ) -> List[MantleHit]:
         """Run a vector search over the union of authorized cells.
+
+        ``space_id`` is the query vector's embedding space; its AnchorSet routes the query, so
+        only that space's cells are opened. ``None`` is the node's default space.
 
         ``authorized_contexts`` is an iterable of ``(principal_id, collection_id)``
         tuples — the result of :class:`LightConeResolver`.resolve() filtered
@@ -300,7 +337,7 @@ class MantleQueryEngine:
         from mantle.search.anchors.routing import route_query
         from mantle.search.anchors.store import require_live_anchorset
 
-        clusters = route_query(require_live_anchorset(), q, nprobe=self._nprobe)
+        clusters = route_query(require_live_anchorset(space_id), q, nprobe=self._nprobe)
 
         # Best-score-wins dedup.
         best: dict[Tuple[str, int], MantleHit] = {}
@@ -316,28 +353,25 @@ class MantleQueryEngine:
         failed_auth = 0
         make_probe = proximity.probe_factory()
 
-        for principal_id, collection_id in contexts:
-            if not principal_id or not collection_id:
-                continue
-            for cluster_id in clusters:
-                chunks, outcome = self._load_cell(
-                    principal_id, collection_id, cluster_id, request
+        cells = [(p, c, k) for p, c in contexts if p and c for k in clusters]
+        for (principal_id, collection_id, _cluster), (chunks, outcome) in zip(
+            cells, self._load_cells(cells, request)
+        ):
+            # Only OK and TAMPERED are evidence about the key; MALFORMED and
+            # absent cells are excluded from BOTH sides of the ratio so a
+            # storage defect can neither trigger nor mask a key fault.
+            if outcome is _CellOutcome.OK:
+                attempted += 1
+            elif outcome is _CellOutcome.TAMPERED:
+                attempted += 1
+                failed_auth += 1
+            if chunks:
+                self._score_chunks(
+                    q, chunks, principal_id, collection_id, best,
+                    authorized_artifacts=authorized_artifacts,
+                    vectors=vectors,
+                    probe_factory=make_probe,
                 )
-                # Only OK and TAMPERED are evidence about the key; MALFORMED and
-                # absent cells are excluded from BOTH sides of the ratio so a
-                # storage defect can neither trigger nor mask a key fault.
-                if outcome is _CellOutcome.OK:
-                    attempted += 1
-                elif outcome is _CellOutcome.TAMPERED:
-                    attempted += 1
-                    failed_auth += 1
-                if chunks:
-                    self._score_chunks(
-                        q, chunks, principal_id, collection_id, best,
-                        authorized_artifacts=authorized_artifacts,
-                        vectors=vectors,
-                        probe_factory=make_probe,
-                    )
 
         #
         # One tampered cell must not fail a whole query, because then anyone who can
@@ -372,6 +406,29 @@ class MantleQueryEngine:
     # Internals
     # ------------------------------------------------------------------
 
+    def _load_cells(self, cells, request: "KeyRequest"):
+        """`_load_cell` of each `(principal, collection, cluster)` in cells, yielded in their order. Two or
+        more are read side by side, at most `CELL_LOAD_CONCURRENCY` at once, so a search over many cells
+        costs about its slowest reads, not their sum; the caller scores each as it arrives, in the same
+        order as one after another, so its hits are the same. A refusal is raised at its cell, as it
+        would be read alone."""
+        if len(cells) < 2:
+            for cell in cells:
+                yield self._load_cell(*cell, request)
+            return
+        import contextvars
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(CELL_LOAD_CONCURRENCY, len(cells))) as pool:
+            done = [pool.submit(contextvars.copy_context().run, self._load_cell, *cell, request)
+                    for cell in cells]
+            try:
+                for f in done:
+                    yield f.result()
+            finally:
+                for f in done:
+                    f.cancel()
+
     def _load_cell(
         self,
         principal_id: str,
@@ -405,7 +462,16 @@ class MantleQueryEngine:
         # identical check without paying for a derivation on every hit.
         self._oracle.authorize(principal_id, collection_id, request)
 
-        cached = self._cache.get(principal_id, collection_id, cluster_id)
+        # The sealed cell is read first: the cache serves an opened cell only while the cell as
+        # stored is the one it was opened from, so a re-indexed or erased cell is never served
+        # from memory.
+        blob = self._cells.get(principal_id, collection_id, cluster_id)
+        if blob is None:
+            self._cache.evict(principal_id, collection_id, cluster_id)
+            return [], None
+        sealed = sealed_digest(blob)
+
+        cached = self._cache.get(principal_id, collection_id, cluster_id, sealed=sealed)
         if cached is not None:
             # A hit opens no key, so it would otherwise be served on Mantle's own walk alone:
             # under threshold custody Origin's verdict is asked as a key open asks it.
@@ -413,10 +479,6 @@ class MantleQueryEngine:
             if verdict is not None:
                 verdict(principal_id, collection_id, request)
             return cached, None
-
-        blob = self._cells.get(principal_id, collection_id, cluster_id)
-        if blob is None:
-            return [], None
 
         aad = cell_mod.cell_aad(collection_id, cluster_id)
         try:
@@ -440,7 +502,7 @@ class MantleQueryEngine:
             # systemic-key ratio. Only GCM auth failure is evidence about the key.
             return [], _CellOutcome.MALFORMED
 
-        self._cache.put(principal_id, collection_id, chunks, cluster_id)
+        self._cache.put(principal_id, collection_id, chunks, cluster_id, sealed=sealed)
         return chunks, _CellOutcome.OK
 
     def _beacon_cut(
@@ -453,7 +515,7 @@ class MantleQueryEngine:
 
         ``hits`` is every scored chunk of the cone-confined routed set, in score order. The
         set is already bounded twice before it gets here — by the light cone and by routing to
-        the query's nearest cells — so it is the candidate pool :func:`beacon.cut.select` reads,
+        the query's nearest cells — so it is the candidate pool :func:`entroptics_context.cut.select` reads,
         with no count cut into it first. Order is preserved — beacon decides membership, cosine
         decides rank.
 
@@ -465,7 +527,7 @@ class MantleQueryEngine:
             # a cut that never had a reading must not look like one that did.
             return hits
         try:
-            from mantle.search.beacon.cut import select
+            from entroptics_context.cut import select
 
             pool = np.stack([vectors[(h.artifact_id, h.chunk_id)] for h in hits])
             keep = select(pool, query)

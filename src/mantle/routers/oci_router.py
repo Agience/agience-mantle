@@ -57,7 +57,7 @@ from fastapi.responses import JSONResponse
 
 from mantle.db.backend import content_handle
 from mantle.oci.address import OciAddressError, parse_digest
-from mantle.oci.store import read_blob
+from mantle.oci.store import blob_size, read_blob
 from mantle.services.dependencies import AuthContext, get_auth, offload_sync
 
 
@@ -173,9 +173,16 @@ async def _serve(digest_ref: str, *, head_only: bool, kind: str, repository: str
             "this node has no local content tier, so it cannot serve blobs. That is a node shape, "
             "not a missing image — ask a node that holds content.")
 
+    body = None
     try:
-        body = await offload_sync(read_blob, content_store, str(_keys_dir()), digest,
-                                  collection=repository or None)
+        # A HEAD answers from the stored size when the store can give it without a read: a pull
+        # HEADs every layer, and decrypting a layer to count its bytes would read the whole image
+        # twice. Only when the store cannot tell, or does not hold the blob locally, is it read.
+        size = (await offload_sync(blob_size, content_store, digest)) if head_only else None
+        if size is None:
+            body = await offload_sync(read_blob, content_store, str(_keys_dir()), digest,
+                                      collection=repository or None)
+            size = len(body)
     except _ABSENT:
         # `FileNotFoundError` alone would be wrong: `FsContentStore` — what the unit tests build —
         # raises `FileNotFoundError` for a missing blob, but a deployed node's `TieredContentStore`
@@ -205,7 +212,7 @@ async def _serve(digest_ref: str, *, head_only: bool, kind: str, repository: str
     # is the same check `oci.layout` runs on ingest — the content is verified at both ends and by
     # its own name in between.
     headers["Docker-Content-Digest"] = digest
-    headers["Content-Length"] = str(len(body))
+    headers["Content-Length"] = str(size)
     headers["Etag"] = '"%s"' % digest
     # Immutable by construction: the name IS the hash, so this can never go stale.
     headers["Cache-Control"] = "max-age=31536000, immutable"

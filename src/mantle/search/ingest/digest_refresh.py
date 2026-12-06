@@ -1,5 +1,4 @@
 # ---------------------------------------------------------------------------
-# Copyright (c) 2026 Ikailo Inc.  Licensed under the Apache License, Version 2.0.
 # ---------------------------------------------------------------------------
 
 """When a collection's proximity digest is retaken, and who counts the reasons.

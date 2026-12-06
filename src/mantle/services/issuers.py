@@ -116,8 +116,10 @@ def create_issuer_artifact(
         # name one (review 12, H1).
         raise ValueError("this issuer is pinned by the authority manifest; it is never an "
                          "issuer artifact")
-    if not jwks and not jwks_uri:
-        raise ValueError("jwks or jwks_uri is required")
+    # An https issuer's keys come by discovery (`<issuer>/.well-known/openid-configuration`),
+    # which is how an issuer configured by its URL and audience alone is verified.
+    if not jwks and not jwks_uri and not issuer.startswith("https://"):
+        raise ValueError("jwks, jwks_uri or an https issuer (keys by discovery) is required")
     if role not in ("external", "platform"):
         raise ValueError("role must be 'external' or 'platform'")
     if role == "external" and not audience:

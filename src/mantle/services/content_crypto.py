@@ -152,28 +152,33 @@ def content_key_action(action: str) -> Iterator[None]:
 
 
 def _within_reach(artifact: Optional[str], reach: tuple) -> bool:
-    """Is `artifact` one of `reach`, or held under one along edges that conduct a read? The walk
-    is `light_cone`'s, the one access decides a job's reach by. A walk that doesn't end is no."""
+    """Is `artifact` (or its root) one of `reach`, or held under one along edges that conduct a
+    read? Diamond's answer (`diamond.Reach`), the one access decides a job's reach by. A walk
+    that cannot be answered is no."""
     if not artifact:
         return False
-    ids = {str(r) for r in reach}
+    ids = {str(r) for r in reach if r}
     if str(artifact) in ids:
         return True
     from mantle.db import backend
+    from mantle.search.mantle.diamond import Reach
     try:
-        return any(r in ids for r in backend.light_cone(backend.store_handle(), str(artifact), "read"))
+        db = backend.store_handle()
+        doc = db.artifacts.get_artifact(str(artifact)) or {}
+        targets = {str(artifact), str(doc.get("root_id") or artifact)}
+        return bool(Reach(db, sorted(ids), "read").of(targets))
     except Exception:  # noqa: BLE001 — an unanswerable walk opens nothing
         logger.warning("job reach walk failed for %s", artifact, exc_info=True)
         return False
 
 
 def _refuse_ember(actor, *, may_create: bool = False) -> None:
-    """A narrowed delegation opens no person's key (John, 2026-11-02, review 10; review 11 for the
+    """A narrowed delegation opens no person's key (review 10; review 11 for the
     personas): on one, no content key, master or collection, is asked for, whatever the person's
     grants. An Ember write then goes to the collection's drop key (`encrypt_content`), and a read
     is refused.
 
-    One exception (John, 2026-11-10 and 2026-11-11): a job delegation reads the key of an artifact
+    One exception: a job delegation reads the key of an artifact
     its job grant lists (`ActingPrincipal.job_reach`), or of one held under a listed artifact along
     its origin edges, as access decides it (`dependencies.within_job_reach`), and only to decrypt.
     Origin decides the release on the same rule (`share_credentials.bind_to_job_reach`). Its
@@ -290,7 +295,7 @@ def _provider_for(collection_id: Optional[str], *, may_create: bool = False,
 def _default_collection_key(principal_id: str, collection_id: str, *, may_create: bool = False,
                             creator_id: Optional[str] = None) -> bytes:
     """The collection's own content key, checked against the grant ledger as the master key is.
-    Each collection has one (John, 2026-10-31); under threshold custody Origin releases its share
+    Each collection has one; under threshold custody Origin releases its share
     only to a caller whose walk reaches that collection."""
     from mantle.search.mantle.oracle import KeyPurpose, KeyRequest
     from mantle.search.mantle.wiring import _build_oracle

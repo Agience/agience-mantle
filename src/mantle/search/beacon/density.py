@@ -1,5 +1,4 @@
 # ---------------------------------------------------------------------------
-# Copyright (c) 2026 Ikailo Inc.  Licensed under the Apache License, Version 2.0.
 #
 # Beacon is the permissive half of the two-tier model, deliberately: mantle ships
 # Apache so a store can be taken, built on and shipped by anyone, and beacon is the
@@ -31,7 +30,7 @@ definition and calls one cut, and a rule set does not belong beside them.
 
 The problem that cut was aimed at is open. Entropy is query-independent by
 construction, so one artifact returns a byte-identical excerpt to every question asked
-of it: measured on node 71/dev, three unrelated questions each got the same 368
+of it: measured on a dev node, three unrelated questions each got the same 368
 characters of this project's README, and those characters were its installation
 instructions. Recall picks the right document and shows the wrong part of it, which no
 ranking can fix. The answer is to select windows by VECTOR PROXIMITY to the query --
@@ -45,13 +44,16 @@ Public surface
 """
 from __future__ import annotations
 
+import functools
+import logging
 from collections import Counter
 from typing import List
 
 import numpy as np
 
 from mantle.search.ingest.chunking import chunk_text
-from .cut import top_break
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["shannon_bits", "dense_windows", "dense_excerpt"]
 
@@ -107,7 +109,7 @@ def dense_windows(content: str) -> List[str]:
     Chunks `content` into small, non-overlapping windows (`chunking.chunk_text` —
     overlap is that module's concern for embedding-index continuity across chunk
     boundaries, which does not apply here, so it is off), scores each window, and keeps
-    the top cluster via `beacon.cut.top_break`: whichever windows stand out from the
+    the top cluster via `entroptics_context.lock.top_break`: whichever windows stand out from the
     document's own others, at whatever count that turns out to be — never a fixed top-k,
     never a per-corpus threshold, and never a length cap.
 
@@ -129,7 +131,7 @@ def dense_windows(content: str) -> List[str]:
 
     scores = np.array([shannon_bits(_char_weights(w["text"])) for w in windows])
 
-    keep, _ = top_break(scores)
+    keep = _cut(scores)
     kept = [w for w, k in zip(windows, keep) if k]
 
     out: List[str] = []
@@ -139,6 +141,31 @@ def dense_windows(content: str) -> List[str]:
         out.append(sep + window["text"] if sep else window["text"])
         prev_end = window["end_word"]
     return out
+
+
+@functools.lru_cache(maxsize=1)
+def _top_break():
+    """`entroptics_context.lock.top_break`, or None when the install lacks `mantle[semantic]`;
+    looked up once, and its absence logged once."""
+    try:
+        from entroptics_context.lock import top_break
+    except ImportError:
+        logger.warning("MANTLE: entroptics_context is not installed (mantle[semantic]); a recall "
+                       "preview keeps its densest window alone")
+        return None
+    return top_break
+
+
+def _cut(scores: np.ndarray) -> np.ndarray:
+    """`top_break`'s keep mask over `scores`. Without `entroptics_context` recall still serves:
+    the densest window alone stands as the excerpt."""
+    top_break = _top_break()
+    if top_break is None:
+        keep = np.zeros(len(scores), dtype=bool)
+        keep[int(np.argmax(scores))] = True
+        return keep
+    keep, _ = top_break(scores)
+    return np.asarray(keep, dtype=bool)
 
 
 def dense_excerpt(content: str) -> str:

@@ -46,10 +46,17 @@ ORDER_COVERAGE = "coverage"
 #: it.
 ORDER_REACH = "reach"
 
+#: Reciprocal rank fusion of the two rankings, asked for with ``sort="fused"``: the query's
+#: coverage order over what its terms matched, and the cosine order over everything the caller
+#: can read. Each hit's score is ``1/(k + lexical rank) + 1/(k + vector rank)``, a list it is
+#: absent from adding nothing. It needs no calibration between a count and a cosine, and it is
+#: comparable across the hits of one response and nothing else, like every other ordering.
+ORDER_FUSED = "fused"
+
 #: What ordered a result. Four values, because there are four things that can: a cosine, measured
 #: reach, the query's own coverage, or the clock. There is no value meaning "we would rather not
 #: say".
-Ordering = Literal["semantic", "reach", "coverage", "recency"]
+Ordering = Literal["semantic", "reach", "coverage", "recency", "fused"]
 
 
 @dataclass
@@ -98,7 +105,9 @@ class SearchQuery:
     #: query vector reached the ranker, otherwise the query's own coverage, and recency when
     #: there was neither. It is a REQUEST, so it cannot promise an outcome;
     #: ``SearchResult.ordering`` is the outcome, and the caller reads which it got there.
-    sort: Optional[Literal["relevance", "recency"]] = "relevance"
+    sort: Optional[Literal["relevance", "recency", "fused"]] = "relevance"
+    #: The embedding space of ``query_embedding``, which picks the AnchorSet that routes it.
+    query_space_id: Optional[str] = None
 
     # UI features
     highlight: bool = False
@@ -162,6 +171,17 @@ class SearchHit:
     #: Store fields a caller that orders hits itself reads: who created it, when it last changed.
     created_by: Optional[str] = None
     modified_time: Optional[str] = None
+    #: Where the artifact's content lives when it holds it by reference: ``source_uri``,
+    #: ``source_sha256`` and ``content_locator`` from its context, whichever it set.
+    reference: Optional[Dict[str, str]] = None
+    #: On a fused order: this hit's 1-based place in the coverage order and in the cosine order,
+    #: ``None`` for a list it is not in.
+    rank_lexical: Optional[int] = None
+    rank_vector: Optional[int] = None
+    #: The stored document this hit was hydrated from, opened for the caller, or ``None`` when it
+    #: did not resolve. A caller that returns whole documents beside the hits (`/artifacts/recall`
+    #: with ``artifacts: true``) takes them from here rather than reading them again.
+    document: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -198,7 +218,7 @@ class SearchResult:
     #: a node with no provisioned AnchorSet does with every vector. Node-level readiness is a
     #: node fact, constant until an operator changes it, and it is answered on demand rather
     #: than restated in every response body — see `search/mantle/anchors/store.py` and
-    #: `python -m mantle.system.manage_anchors --action inspect`.
+    #: `mantle-anchors show`.
     #:
     #: There is no value for "empty result". A body with no hits reports whichever ordering the
     #: recall would have used; an empty list is trivially in every order, and the field
@@ -227,6 +247,7 @@ class SearchResult:
 
 __all__ = [
     "ORDER_COVERAGE",
+    "ORDER_FUSED",
     "ORDER_RECENCY",
     "ORDER_SEMANTIC",
     "Ordering",

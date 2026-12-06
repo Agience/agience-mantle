@@ -152,12 +152,11 @@ def test_the_manifest_is_written_last(tmp_path: Path, monkeypatch):
 
     order = []
     import mantle.oci.store as mod
-    real = mod.put_content
-    # `**kw` rather than a fixed signature: `put_content` gained a `collection` keyword on
-    # 2026-08-24 (repository == collection), and a double that pins the old shape fails on the
-    # change instead of measuring the ordering it exists to measure. Forwarded verbatim so the
-    # real call still receives it.
-    monkeypatch.setattr(mod, "put_content",
+    real = mod.store_content
+    # `**kw` rather than a fixed signature: `store_content` takes a `collection` keyword
+    # (repository == collection), and a double that pins one shape fails on a change instead of
+    # measuring the ordering it exists to measure. Forwarded verbatim so the real call receives it.
+    monkeypatch.setattr(mod, "store_content",
                         lambda s, k, d, **kw: (order.append(hashlib.sha256(d).hexdigest()),
                                                real(s, k, d, **kw))[1])
     ingest_image(cs, keys, image, repository="agience-mantle")
@@ -171,7 +170,7 @@ def test_the_repository_is_the_collection_the_blobs_land_in(tmp_path: Path, monk
 
     Checked at the seam rather than through a scoping store, because `FsContentStore` (what these
     tests use) accepts no collection and would swallow the distinction. What matters is that the
-    value reaching `put_content` is the repository the caller named.
+    value reaching `store_content` is the repository the caller named.
     """
     root, _man = make_layout(tmp_path / "layout")
     image = read_layout(root)[0]
@@ -179,8 +178,8 @@ def test_the_repository_is_the_collection_the_blobs_land_in(tmp_path: Path, monk
 
     seen = []
     import mantle.oci.store as mod
-    real = mod.put_content
-    monkeypatch.setattr(mod, "put_content",
+    real = mod.store_content
+    monkeypatch.setattr(mod, "store_content",
                         lambda s, k, d, **kw: (seen.append(kw.get("collection")), real(s, k, d))[1])
     ingest_image(cs, keys, image, repository="agience-mantle")
 

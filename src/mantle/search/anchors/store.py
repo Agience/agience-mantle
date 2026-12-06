@@ -6,6 +6,14 @@ module is the process-level cache around it:
 - :func:`require_live_anchorset` — mandatory accessor for the index/query path; returns the
   seeded set or raises.
 
+A node serves one AnchorSet per embedding space, keyed by the set's ``model_id`` (the
+``space_id`` a writer or a reader names). The first set lives in the `agience-anchorset`
+collection; each further one in a collection of its own, listed in the ``search.anchorset.spaces``
+setting, up to ``MANTLE_MAX_SPACES`` (default 2: the old and the new space of a re-embed). A call
+that names no space reads the default one: ``MANTLE_DEFAULT_SPACE`` when it names a served space,
+else the first set. Cluster ids derive from each anchor's model, so two spaces never share a cell,
+a cell key or a region.
+
 The AnchorSet is loaded by a direct, non-authorizing read (canonical plan §1:
 public geometry — no cell keys, no light-cone, no ledger).
 
@@ -13,15 +21,16 @@ public geometry — no cell keys, no light-cone, no ledger).
 and there is no code path here or anywhere else in Mantle that would give it one:
 :func:`get_live_anchorset` answers ``None`` and :func:`require_live_anchorset` raises. That is
 the semantic arm off — writes index lexically, recall answers lexically — until a client loads
-a set with ``python -m mantle.system.manage_anchors --action load --path anchors.json``.
+a set with ``mantle-anchors load anchors.json``.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
-from typing import Optional
+from typing import Dict, List, Optional
 
 from .anchorset import AnchorSet, AnchorSetCorrupt, anchorset_fingerprint
 from .repo import AnchorRepo
@@ -33,6 +42,22 @@ logger = logging.getLogger(__name__)
 #: reason: it is a small durable fact about this deployment, not content.
 _GEOMETRY_KEY = "search.anchorset.indexed_geometry"
 _GEOMETRY_CATEGORY = "search"
+#: The spaces served beyond the first set, as a JSON list of space ids; and the spaces dropped.
+_SPACES_KEY = "search.anchorset.spaces"
+_DROPPED_KEY = "search.anchorset.dropped"
+#: The space a call that names none reads, when it names a served space.
+DEFAULT_SPACE_ENV = "MANTLE_DEFAULT_SPACE"
+#: How many spaces a node serves at once. Each one costs a full set of cells.
+MAX_SPACES_ENV = "MANTLE_MAX_SPACES"
+DEFAULT_MAX_SPACES = 2
+
+
+class SpaceNotServed(RuntimeError):
+    """A space this node holds no AnchorSet for, while it holds one for another."""
+
+
+class TooManySpaces(RuntimeError):
+    """Loading one more space would pass ``MANTLE_MAX_SPACES``."""
 
 
 class AnchorSetDiverged(RuntimeError):
@@ -59,21 +84,70 @@ class AnchorSetNotProvisioned(RuntimeError):
 
 
 _lock = threading.RLock()
-_cache: Optional[AnchorSet] = None
+_sets: Dict[str, AnchorSet] = {}              # space_id -> its AnchorSet
+_first_space: Optional[str] = None            # the space of the set in the first collection
 _loaded = False
-_repo_override: Optional[AnchorRepo] = None   # tests inject an InMemoryAnchorRepo
-_fingerprint: Optional[str] = None            # fingerprint of the cached set (computed once)
-_warned_geometry: Optional[str] = None        # fingerprint already warned about, once per process
+_repo_override: Optional[AnchorRepo] = None   # tests inject an InMemoryAnchorRepo: the first set
+_space_repos: Dict[str, AnchorRepo] = {}      # tests: each further space's in-memory repo
+_test_spaces: Dict[str, list] = {"served": [], "dropped": []}   # tests: the two settings
+_fingerprints: Dict[str, str] = {}            # space_id -> fingerprint (computed once per load)
+_warned_geometry: Optional[Dict[str, str]] = None   # space_id -> fingerprint already warned about
 
 
-def get_anchor_repo() -> AnchorRepo:
-    """The active :class:`AnchorRepo` — an injected one (tests) or the
-    production the lattice-backed repo over the current request DB handle."""
+def _db_call(fn):
+    """Run ``fn(db)`` on a store handle, closing the handle after."""
+    from mantle.services.dependencies import get_store_db
+    db_gen = get_store_db()
+    db = next(db_gen)
+    try:
+        return fn(db)
+    finally:
+        try:
+            next(db_gen)
+        except StopIteration:
+            pass
+
+
+def _read_list(key: str) -> List[str]:
     if _repo_override is not None:
-        return _repo_override
+        return list(_test_spaces["served" if key == _SPACES_KEY else "dropped"])
+    try:
+        from mantle.db import identity_backend as identity_store
+        row = _db_call(lambda db: identity_store.get_platform_setting(db, key))
+        value = json.loads((row or {}).get("value") or "[]")
+    except Exception:
+        return []
+    return [str(v) for v in value] if isinstance(value, list) else []
+
+
+def _write_list(key: str, values: List[str]) -> None:
+    values = sorted(set(values))
+    if _repo_override is not None:
+        _test_spaces["served" if key == _SPACES_KEY else "dropped"] = values
+        return
+    from mantle.db import identity_backend as identity_store
+    _db_call(lambda db: identity_store.set_platform_setting(
+        db, key=key, value=json.dumps(values), category=_GEOMETRY_CATEGORY))
+
+
+def max_spaces() -> int:
+    try:
+        return max(1, int(os.environ.get(MAX_SPACES_ENV) or DEFAULT_MAX_SPACES))
+    except ValueError:
+        return DEFAULT_MAX_SPACES
+
+
+def get_anchor_repo(space_id: Optional[str] = None) -> AnchorRepo:
+    """The :class:`AnchorRepo` for one space's set — an injected one (tests) or the
+    lattice-backed repo over the current request DB handle. ``None`` is the first set's."""
+    if _repo_override is not None:
+        if space_id is None:
+            return _repo_override
+        from .repo import InMemoryAnchorRepo
+        return _space_repos.setdefault(space_id, InMemoryAnchorRepo())
     from mantle.services.dependencies import get_store_db
     from .repo import StoreAnchorRepo
-    return StoreAnchorRepo(next(get_store_db()))
+    return StoreAnchorRepo(next(get_store_db()), space_id)
 
 
 def set_anchor_repo(repo: Optional[AnchorRepo]) -> None:
@@ -82,51 +156,134 @@ def set_anchor_repo(repo: Optional[AnchorRepo]) -> None:
     global _repo_override
     with _lock:
         _repo_override = repo
+        _space_repos.clear()
+        _test_spaces["served"], _test_spaces["dropped"] = [], []
     reset_anchorset()
 
 
-def get_live_anchorset() -> Optional[AnchorSet]:
-    """Return the cached live AnchorSet, loading from the repo once.
-
-    Read-only accessor for inspection. Returns ``None`` until a set is seeded. Index and query
-    callers MUST use :func:`require_live_anchorset` instead — the routed path needs the set to
-    exist and never has a flat fallback.
-    """
-    global _cache, _loaded
+def _load() -> None:
+    """Read every served space's set into the cache, once."""
+    global _loaded, _first_space
     if _loaded:
-        return _cache
+        return
     with _lock:
         if _loaded:
-            return _cache
+            return
+        sets: Dict[str, AnchorSet] = {}
+        dropped = set(_read_list(_DROPPED_KEY))
         try:
-            _cache = get_anchor_repo().load()
+            first = get_anchor_repo().load()
         except AnchorSetCorrupt:
             # NOT swallowed into `None`. `None` means "nobody provisioned this node", and
             # `require_live_anchorset` says so at length — which is the wrong answer, and an
             # actively misleading one, for a node somebody DID provision, incorrectly. A set
             # whose ids do not follow from its contents has no reading under which the semantic
             # arm is safe to run, and one command fixes it.
-            _loaded = False
             raise
         except Exception:
             logger.warning("Failed to load AnchorSet from repo", exc_info=True)
-            _cache = None
-        if _cache is not None:
-            logger.info(
-                "Loaded live AnchorSet: %d anchors (%s)", len(_cache), _cache.model_id
-            )
+            first = None
+        _first_space = first.model_id if first is not None and len(first) else None
+        if _first_space and _first_space not in dropped:
+            sets[_first_space] = first
+        for space in _read_list(_SPACES_KEY):
+            if space in sets or space in dropped:
+                continue
+            try:
+                aset = get_anchor_repo(space).load()
+            except AnchorSetCorrupt:
+                raise
+            except Exception:
+                logger.warning("Failed to load the AnchorSet of space %s", space, exc_info=True)
+                aset = None
+            if aset is not None and len(aset):
+                sets[space] = aset
+        for space, aset in sets.items():
+            logger.info("Loaded live AnchorSet: %d anchors (%s)", len(aset), space)
+        _sets.clear()
+        _sets.update(sets)
         _loaded = True
-        return _cache
 
 
-def save_live_anchorset(anchorset: AnchorSet) -> None:
-    """Persist every anchor of ``anchorset`` through the repo, then refresh the cache.
+def default_space() -> Optional[str]:
+    """The space a call that names none reads, or ``None`` when no set is served."""
+    _load()
+    want = (os.environ.get(DEFAULT_SPACE_ENV) or "").strip()
+    if want and want in _sets:
+        return want
+    if _first_space in _sets:
+        return _first_space
+    return sorted(_sets)[0] if _sets else None
+
+
+def live_spaces() -> List[str]:
+    """Every space this node serves, the default first."""
+    _load()
+    first = default_space()
+    return ([first] if first else []) + sorted(s for s in _sets if s != first)
+
+
+def get_live_anchorset(space_id: Optional[str] = None) -> Optional[AnchorSet]:
+    """The live AnchorSet of ``space_id`` (the default space when ``None``), loading once.
+
+    Read-only accessor for inspection. Returns ``None`` until a set is seeded, and for a space
+    this node does not serve. Index and query callers MUST use :func:`require_live_anchorset`
+    instead — the routed path needs the set to exist and never has a flat fallback.
+    """
+    _load()
+    space = space_id if space_id is not None else default_space()
+    return _sets.get(space) if space is not None else None
+
+
+def save_live_anchorset(anchorset: AnchorSet, *, progress=None) -> None:
+    """Persist every anchor of ``anchorset`` as its space's set, then refresh the cache.
 
     The whole-set path, and the only one: a set arrives whole, from a file the client authored.
+    A set in the first collection's space (or the first set of all) goes there; a set in any
+    other space goes to that space's own collection, and adds the space to those served, up to
+    ``MANTLE_MAX_SPACES``.
     """
-    get_anchor_repo().bulk_add(anchorset.anchors)
+    _load()
+    space = anchorset.model_id
+    kw = {"progress": progress} if progress is not None else {}
+    if _first_space is None or space == _first_space:
+        get_anchor_repo().bulk_add(anchorset.anchors, **kw)
+    else:
+        served = _read_list(_SPACES_KEY)
+        if space not in _sets and len(_sets) >= max_spaces():
+            raise TooManySpaces(
+                f"this node serves {len(_sets)} embedding spaces ({', '.join(live_spaces())}), "
+                f"the most {MAX_SPACES_ENV} allows, so {space!r} is not added. Drop a space "
+                f"(`mantle-anchors drop SPACE`) or "
+                f"raise {MAX_SPACES_ENV}.")
+        get_anchor_repo(space).bulk_add(anchorset.anchors, **kw)
+        if space not in served:
+            _write_list(_SPACES_KEY, served + [space])
+    dropped = _read_list(_DROPPED_KEY)
+    if space in dropped:
+        _write_list(_DROPPED_KEY, [d for d in dropped if d != space])
     reset_anchorset()
-    logger.info("Saved live AnchorSet: %d anchors", len(anchorset))
+    logger.info("Saved live AnchorSet: %d anchors (%s)", len(anchorset), space)
+
+
+def drop_space(space_id: str) -> AnchorSet:
+    """Stop serving ``space_id``: its set is no longer loaded and its geometry row goes. Returns
+    the set that was dropped, whose anchor ids are the clusters of its cells. Refused for the
+    default space, which a node always serves while it serves any."""
+    _load()
+    aset = _sets.get(space_id)
+    if aset is None:
+        raise SpaceNotServed(f"this node serves no space {space_id!r}; it serves "
+                             f"{', '.join(live_spaces()) or 'none'}")
+    if space_id == default_space():
+        raise ValueError(
+            f"{space_id!r} is the default space, so it is not dropped. Set "
+            f"{DEFAULT_SPACE_ENV} to another served space first.")
+    _write_list(_DROPPED_KEY, _read_list(_DROPPED_KEY) + [space_id])
+    _write_list(_SPACES_KEY, [x for x in _read_list(_SPACES_KEY) if x != space_id])
+    _forget_geometry(space_id)
+    reset_anchorset()
+    return aset
 
 
 # ── the fingerprint gate ────────────────────────────────────────────────────────────────────────
@@ -136,24 +293,40 @@ def save_live_anchorset(anchorset: AnchorSet) -> None:
 # mode is silent: queries route to regions the writer never produced, cells miss, recall returns
 # nothing, and every call still answers 200. These three functions are the check that says so.
 
-def live_fingerprint() -> Optional[str]:
+def live_fingerprint(space_id: Optional[str] = None) -> Optional[str]:
     """:func:`anchorset_fingerprint` of the live set — computed once per load, ``None`` if none.
 
     Cached with the set: it is a hash over every anchor id, so recomputing it per request would
     be a six-figure loop on the query path for a value that cannot change without a reload.
     """
-    global _fingerprint
-    aset = get_live_anchorset()
+    aset = get_live_anchorset(space_id)
     if aset is None or len(aset) == 0:
         return None
-    if _fingerprint is None:
+    space = aset.model_id
+    if space not in _fingerprints:
         with _lock:
-            if _fingerprint is None:
-                _fingerprint = anchorset_fingerprint(aset)
-    return _fingerprint
+            if space not in _fingerprints:
+                _fingerprints[space] = anchorset_fingerprint(aset)
+    return _fingerprints[space]
 
 
-def indexed_geometry() -> Optional[dict]:
+def _geometry_key(space_id: Optional[str]) -> str:
+    """The first set's space keeps the one row it always had; each further space has its own."""
+    if space_id is None or space_id == _first_space:
+        return _GEOMETRY_KEY
+    return "%s:%s" % (_GEOMETRY_KEY, space_id)
+
+
+def _forget_geometry(space_id: str) -> None:
+    try:
+        from mantle.db import identity_backend as identity_store
+        _db_call(lambda db: identity_store.set_platform_setting(
+            db, key=_geometry_key(space_id), value="", category=_GEOMETRY_CATEGORY))
+    except Exception:
+        logger.warning("Could not clear the geometry row of space %s", space_id, exc_info=True)
+
+
+def indexed_geometry(space_id: Optional[str] = None) -> Optional[dict]:
     """The geometry this store's cells were written under, or ``None`` if nothing was recorded.
 
     Read from the store, not from :mod:`platform_settings_service`'s process cache. The record is
@@ -167,7 +340,7 @@ def indexed_geometry() -> Optional[dict]:
         db_gen = get_store_db()
         db = next(db_gen)
         try:
-            row = identity_store.get_platform_setting(db, _GEOMETRY_KEY)
+            row = identity_store.get_platform_setting(db, _geometry_key(space_id))
         finally:
             try:
                 next(db_gen)
@@ -215,10 +388,11 @@ def _gate_geometry(aset: AnchorSet) -> None:
     not a mismatch; :func:`record_indexed_geometry` claims it on the first cell write.
     """
     global _warned_geometry
-    rec = indexed_geometry()
+    space = aset.model_id
+    rec = indexed_geometry() if _geometry_key(space) == _GEOMETRY_KEY else indexed_geometry(space)
     if not rec:
         return
-    fp = live_fingerprint()
+    fp = live_fingerprint(space)
     if fp is None or rec.get("fingerprint") == fp:
         return
 
@@ -235,9 +409,9 @@ def _gate_geometry(aset: AnchorSet) -> None:
             "reindex against the new one. There is no in-place re-cell."
         )
 
-    if _warned_geometry != fp:
+    if (_warned_geometry or {}).get(space) != fp:
         with _lock:
-            _warned_geometry = fp
+            _warned_geometry = dict(_warned_geometry or {}, **{space: fp})
         logger.warning(
             "AnchorSet changed under an indexed store: cells were written under %s (%s anchors), "
             "the live set is %s (%d anchors), same model %s / dim %d. Already-written cells keep "
@@ -254,10 +428,12 @@ def record_indexed_geometry(aset: AnchorSet) -> None:
     look like it was indexed under whatever set happens to be loaded. Cheap enough for that path —
     a cached fingerprint against one primary-key row read, and a write only when they differ.
     """
-    fp = live_fingerprint()
+    space = aset.model_id
+    fp = live_fingerprint(space)
     if fp is None:
         return
-    rec = indexed_geometry()
+    key = _geometry_key(space)
+    rec = indexed_geometry() if key == _GEOMETRY_KEY else indexed_geometry(space)
     if rec and rec.get("fingerprint") == fp:
         return
     payload = json.dumps({
@@ -273,7 +449,7 @@ def record_indexed_geometry(aset: AnchorSet) -> None:
         db = next(db_gen)
         try:
             identity_store.set_platform_setting(
-                db, key=_GEOMETRY_KEY, value=payload, category=_GEOMETRY_CATEGORY,
+                db, key=key, value=payload, category=_GEOMETRY_CATEGORY,
             )
         finally:
             try:
@@ -294,7 +470,7 @@ def record_indexed_geometry(aset: AnchorSet) -> None:
                 fp, len(aset), aset.model_id, aset.dim)
 
 
-def require_live_anchorset() -> AnchorSet:
+def require_live_anchorset(space_id: Optional[str] = None) -> AnchorSet:
     """Return the live AnchorSet. Never returns ``None`` — the routed path is the only path.
 
     Reads the process cache, then the anchor repo. **Raises when the set is absent**: it cannot be
@@ -305,15 +481,20 @@ def require_live_anchorset() -> AnchorSet:
     it: :mod:`mantle.search.mantle.indexer` (no cell is written) and
     :mod:`mantle.search.mantle.engine` (no cell is read).
     """
-    aset = get_live_anchorset()
+    aset = get_live_anchorset(space_id)
     if aset is not None and len(aset) > 0:
         _gate_geometry(aset)
         return aset
     with _lock:
-        aset = get_live_anchorset()
+        aset = get_live_anchorset(space_id)
         if aset is not None and len(aset) > 0:
             _gate_geometry(aset)
             return aset
+        if space_id is not None and _sets:
+            raise SpaceNotServed(
+                f"this node serves no AnchorSet in space {space_id!r}; it serves "
+                f"{', '.join(live_spaces())}. Send vectors in a served space, or load the set "
+                f"for {space_id!r} (`mantle-anchors load anchors.json`) and reindex.")
         raise AnchorSetNotProvisioned(
             "No AnchorSet is present, so the semantic arm cannot run: artifact writes index "
             "lexically only and recall answers lexically only. This is the state of a node "
@@ -323,12 +504,12 @@ def require_live_anchorset() -> AnchorSet:
             "healthy and share with nobody; and anchors are vectors, which the no-models rule "
             "says this process never produces. "
             "TO FIX: seed the set your client authored with "
-            "`python -m mantle.system.manage_anchors --action load --path anchors.json`, which "
+            "`mantle-anchors load anchors.json`, which "
             "preserves every anchor id and verifies each one against its own content. Do not "
             "post anchors through POST /artifacts: an anchor's id IS its cluster id and that "
             "path assigns a fresh uuid4, which routes this node into regions no peer computes "
             "while every call still answers 200. Read the current state with "
-            "`python -m mantle.system.manage_anchors --action inspect`, and reindex afterwards "
+            "`mantle-anchors show`, and reindex afterwards "
             "so already-stored artifacts reach the vector cells. See README.md, "
             "'Semantic recall is inert until you seed an AnchorSet'."
         )
@@ -336,8 +517,9 @@ def require_live_anchorset() -> AnchorSet:
 
 def reset_anchorset() -> None:
     """Drop the cached set and its fingerprint (admin reload / tests / after a set is loaded)."""
-    global _cache, _loaded, _fingerprint
+    global _loaded, _first_space
     with _lock:
-        _cache = None
+        _sets.clear()
+        _fingerprints.clear()
+        _first_space = None
         _loaded = False
-        _fingerprint = None

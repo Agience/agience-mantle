@@ -11,7 +11,7 @@ queues on its own lane, and an interactive call always finds a thread.
 
 A thread is not the core, though. The store work is GIL-bound and the interpreter switches between runnable threads
 in turn, so with k bulk threads running an interactive call gets about 1/(k+1) of the core and takes k+1 times as
-long (B-987). So bulk work also gives way: while any interactive store call is in flight, a bulk thread waits at its
+long. So bulk work also gives way: while any interactive store call is in flight, a bulk thread waits at its
 next checkpoint (`checkpoint`), with the GIL released, for at most `YIELD_S` at a time, so bulk work still moves
 under a steady interactive load. A bulk call checks in once, before it starts, when it holds no lock. It never waits
 inside a store statement: there it may hold a lock an interactive call needs (a search index lock, the write lock),
@@ -25,6 +25,12 @@ On their own lane they give way to interactive calls as bulk work does. A handsh
 every events thread busy is refused at once, and one that waits past `EVENTS_AUTH_S` is refused too: the socket
 closes with 1013, try again later, so a held store lock leaves at most `EVENTS_THREADS` handshakes parked.
 
+A search has a lane of its own (`SEARCH`, `SEARCH_THREADS` threads), whatever lane its request is on
+(`search_call`). A search over a large account runs for minutes; on the lane of its request, a few of them
+held every bulk thread, and a single-artifact read over /mcp waited behind them. On its own lane a search
+never takes a thread another call needs, and while it runs it gives way at its checkpoints to every other
+store call in flight (`_others`), bulk ones included, so a read is not slowed by searches sharing the core.
+
 The lane is a context variable set by `ThreadLanes`, a pure ASGI middleware, from the path and the scope type,
 before any dependency runs; `offload_sync` reads it. The search index queue already runs on its own thread pool and is not a
 request: it is outside both lanes. One process still serves both lanes; running /mcp in a second process needs the
@@ -33,7 +39,10 @@ event back-plane first (`scripts/serve.py`).
 from __future__ import annotations
 
 import contextvars
+import logging
+import os
 import threading
+import time
 from contextlib import contextmanager
 
 import anyio
@@ -44,24 +53,33 @@ from anyio.lowlevel import RunVar
 BULK_PATHS = ("/mcp",)
 #: Threads on the bulk lane. Small on purpose: it bounds how many bulk calls run at once.
 BULK_THREADS = 4
+#: Threads on the search lane: at most this many searches run at once, and the rest queue.
+SEARCH_THREADS = 2
 #: Websocket paths whose connections run on the events lane.
 EVENTS_PATHS = ("/events",)
 #: Threads on the events lane: handshakes queue on these and never take a default thread.
 EVENTS_THREADS = 4
 #: The longest one checkpoint holds a bulk thread while interactive calls run, in seconds.
 YIELD_S = 0.25
+#: An HTTP request that takes at least this many seconds is logged with its lane and how busy the
+#: bulk lane was, so a slow call can be told apart as queueing or as its own work (MANTLE_SLOW_REQUEST_S).
+SLOW_S = float(os.getenv("MANTLE_SLOW_REQUEST_S", "5") or 5)
+
+logger = logging.getLogger(__name__)
 
 INTERACTIVE = "interactive"
 BULK = "bulk"
 EVENTS = "events"
+SEARCH = "search"
 
 _lane: contextvars.ContextVar[str] = contextvars.ContextVar("mantle_thread_lane", default=INTERACTIVE)
 #: One limiter per lane other than the default, per event loop: a limiter belongs to the loop it was made on.
 _limiters: dict[str, RunVar[anyio.CapacityLimiter]] = {
     BULK: RunVar("mantle_bulk_limiter"),
     EVENTS: RunVar("mantle_events_limiter"),
+    SEARCH: RunVar("mantle_search_limiter"),
 }
-_THREADS = {BULK: BULK_THREADS, EVENTS: EVENTS_THREADS}
+_THREADS = {BULK: BULK_THREADS, EVENTS: EVENTS_THREADS, SEARCH: SEARCH_THREADS}
 
 
 def _on(path: str, paths) -> bool:
@@ -88,6 +106,27 @@ _idle.set()
 _thread = threading.local()
 
 
+#: Store calls in flight that are not searches, on any lane, and the event set while there are none.
+_others = [0]
+_others_idle = threading.Event()
+_others_idle.set()
+
+
+@contextmanager
+def other_call():
+    """Hold searches back for the length of one store call that is not a search."""
+    with _interactive_lock:
+        _others[0] += 1
+        _others_idle.clear()
+    try:
+        yield
+    finally:
+        with _interactive_lock:
+            _others[0] -= 1
+            if _others[0] == 0:
+                _others_idle.set()
+
+
 @contextmanager
 def interactive_call():
     """Hold bulk work back for the length of one interactive store call."""
@@ -104,10 +143,32 @@ def interactive_call():
 
 
 def checkpoint() -> None:
-    """On a bulk call's thread, give way to the interactive calls in flight, for at most `YIELD_S`. Elsewhere a
-    no-op. The caller holds no write transaction."""
-    if getattr(_thread, "bulk", False) and not _idle.is_set():
+    """On a search's thread, give way to every other store call in flight; on a bulk call's thread, to the
+    interactive calls in flight. Each wait is at most `YIELD_S`, with the GIL released. Elsewhere a no-op. The
+    caller holds no write transaction."""
+    if getattr(_thread, "search", False):
+        if not _others_idle.is_set():
+            _others_idle.wait(YIELD_S)
+    elif getattr(_thread, "bulk", False) and not _idle.is_set():
         _idle.wait(YIELD_S)
+
+
+def search_call(fn):
+    """`fn` run as a search: it gives way at every checkpoint to the store calls in flight that are not
+    searches."""
+    def run(*args):
+        _thread.search = True
+        try:
+            checkpoint()
+            return fn(*args)
+        finally:
+            _thread.search = False
+    return run
+
+
+def search_limiter() -> anyio.CapacityLimiter:
+    """The search lane's limiter."""
+    return _limiter_of(SEARCH)
 
 
 def bulk_call(fn):
@@ -153,11 +214,19 @@ class ThreadLanes:
         kind = scope.get("type")
         if kind not in ("http", "websocket"):
             return await self.app(scope, receive, send)
-        token = _lane.set(lane_of(scope.get("path") or "", kind))
+        lane = lane_of(scope.get("path") or "", kind)
+        token = _lane.set(lane)
+        started = time.monotonic()
         try:
             return await self.app(scope, receive, send)
         finally:
             _lane.reset(token)
+            took = time.monotonic() - started
+            if kind == "http" and took >= SLOW_S:
+                bulk = _limiter_of(BULK)
+                logger.warning("slow request: %s %s on the %s lane took %.1f s; bulk lane %d of %d threads busy",
+                               scope.get("method", ""), scope.get("path", ""), lane, took,
+                               bulk.borrowed_tokens, int(bulk.total_tokens))
 
 
 # ---------------------------------------------------------------------------

@@ -68,22 +68,31 @@ def test_a_different_directory_is_a_different_store(local_index, tmp_path_factor
     assert wiring._build_sse_store() is not first
 
 
-def test_a_reset_closes_every_thread_s_connection(local_index):
+def test_a_reset_closes_every_live_thread_s_connection(local_index):
+    """A server's worker threads outlive any one request, so a reset closes the connection each
+    live thread holds, not only the caller's."""
     import sqlite3
     import threading
 
     store = wiring._build_sse_store()
     conns = []
+    opened, done = threading.Event(), threading.Event()
 
-    def _open():
+    def _work():
         conns.append(store._conn())
+        opened.set()
+        done.wait(10)
 
-    worker = threading.Thread(target=_open)
+    worker = threading.Thread(target=_work)
     worker.start()
-    worker.join()
-    conns.append(store._conn())
-    assert len(set(map(id, conns))) == 2
-    wiring.reset_file_sse_stores()
-    for c in conns:
-        with pytest.raises(sqlite3.ProgrammingError):
-            c.execute("SELECT 1")
+    try:
+        assert opened.wait(10)
+        conns.append(store._conn())
+        assert len(set(map(id, conns))) == 2
+        wiring.reset_file_sse_stores()
+        for c in conns:
+            with pytest.raises(sqlite3.ProgrammingError):
+                c.execute("SELECT 1")
+    finally:
+        done.set()
+        worker.join()

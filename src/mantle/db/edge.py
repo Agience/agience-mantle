@@ -315,6 +315,32 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
             return _retire_edge_row(cur, key, label, prev, leaves=self.leaves)
 
     @_seq.cosigned(lambda a: a[0].db)
+    def delete_members(self, from_id: str, to_ids: Iterable[str], label: str) -> int:
+        """Delete the `label` edges from `from_id` to each of `to_ids`, in one write, and move the
+        reach generation by one step for all of them. Returns how many edges went.
+
+        Each row is retired as `delete_edge` retires it (`_retire_edge_row`: the merkle XOR-out,
+        the totals, the vacate, the journal entry Origin co-signs), so a batch cannot drift from
+        single deletion. Only the reach step is shared: one `remove_all` step naming `from_id`
+        (`context` for context edges), where single deletions would log one step per edge and run
+        past `seq.REACH_LOG_KEEP` on a large container, making every held cone walk again."""
+        with self.db.write() as cur:
+            self.leaves = _seq.recorded_leaves(cur, self.leaves)
+            gone = 0
+            for to_id in dict.fromkeys(to_ids):
+                key = K.edge_key(from_id, to_id, label)
+                prev = cur.execute(
+                    "SELECT src, dst, _origin, force, propagate, is_origin, order_key, props "
+                    "FROM edge WHERE edge_key = ?", (key,)).fetchone()
+                if prev is not None and _retire_edge_row(cur, key, label, prev,
+                                                         leaves=self.leaves, step=False):
+                    gone += 1
+            if gone and label in (_journal.CONTAINS, CONTEXT_LABEL):
+                _seq.reach_moved(cur, "remove_all" if label == _journal.CONTAINS else "context",
+                                 from_id)
+            return gone
+
+    @_seq.cosigned(lambda a: a[0].db)
     def delete_edges_touching(self, node_id: str) -> int:
         """Delete every edge with `node_id` on either side. Returns how many rows went.
 
@@ -322,7 +348,7 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
         `edge_key = blake2b(src ‖ dst ‖ label)` is derived from the id strings, so a dangling edge
         is not garbage waiting on a sweep but a live row that any future artifact created with the
         same id inherits, `is_origin=1` and `propagate` mask included. That is the
-        edge `list_origin_descendants` walks to decide who holds authority over a subtree, so a
+        edge `list_cone_descendants` walks to decide who holds authority over a subtree, so a
         delete-then-recreate silently hands the new artifact the old one's grant reach.
 
         BOTH SIDES, and that is the point rather than thoroughness for its own sake: authority
@@ -357,7 +383,7 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
         a shared or referential context edge must pass `is_origin=False`. Without that
         distinction anyone able to write an edge could name someone else's artifact as
         sitting in their context and inherit authority over it — the exact reason
-        `list_origin_descendants` refuses to walk a non-origin link.
+        `list_cone_descendants` refuses to walk a non-origin link.
 
         `propagate` accepts what the column accepts: `None` (unrestricted), a list of action
         names, an already-encoded string, or an `attenuation.Mask`. See :meth:`_encode`.
@@ -495,7 +521,7 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
         no `ORDER BY` and a plain list back leaves a caller unable to tell a complete answer from a
         clipped one, which is the cap discipline every other surface in the package holds. Eight
         in-tree callers want every edge, and one of them is
-        `lattice_api.list_origin_descendants` — which means the **authorization light cone was
+        `lattice_api.list_cone_descendants` — which means the **authorization light cone was
         silently and non-deterministically incomplete past 1000 edges**. It also made
         `count_children` return exactly 1000 for any larger container, and
         `remove_artifact_from_collection` report success having removed nothing, because
@@ -542,9 +568,49 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
             rows = rows[:capped]
         return [self._row(r) for r in rows]
 
+    def members_after(self, src: str, after: Optional[Tuple[Optional[str], str]] = None,
+                      limit: int = 100) -> List[Dict[str, Any]]:
+        """Up to `limit` outbound edges of `src` in walk order, after position `after`.
+
+        Walk order is `order_key` ascending with the edges that have none last, and `edge_key`
+        between edges with the same key: the order `lattice_api.iter_collection_artifacts` lists
+        a container in. A position is `(order_key, edge_key hex)`, as each returned edge carries
+        it in `position`; None starts at the first edge. Each call is a seek on `ix_e_order` and
+        reads only the rows it returns, so a page deep in a large container costs what the first
+        one does."""
+        con = self.db.read()
+        cols = ("SELECT src, dst, label, force, propagate, is_origin, order_key, _origin, _seq, "
+                "props, edge_key FROM edge WHERE src = ? ")
+        n = max(0, int(limit))
+        rows: List[Any] = []
+        key, edge_hex = after if after is not None else (None, None)
+        edge_key = bytes.fromhex(edge_hex) if edge_hex else b""
+        if after is None or key is not None:
+            if after is None:
+                rows = con.execute(cols + "AND order_key IS NOT NULL ORDER BY order_key, edge_key "
+                                   "LIMIT ?", (src, n)).fetchall()
+            else:
+                rows = con.execute(cols + "AND order_key IS NOT NULL AND (order_key > ? OR "
+                                   "(order_key = ? AND edge_key > ?)) ORDER BY order_key, edge_key "
+                                   "LIMIT ?", (src, key, key, edge_key, n)).fetchall()
+        if len(rows) < n:
+            if after is not None and key is None:
+                rows += con.execute(cols + "AND order_key IS NULL AND edge_key > ? "
+                                    "ORDER BY edge_key LIMIT ?",
+                                    (src, edge_key, n - len(rows))).fetchall()
+            else:
+                rows += con.execute(cols + "AND order_key IS NULL ORDER BY edge_key LIMIT ?",
+                                    (src, n - len(rows))).fetchall()
+        out = []
+        for r in rows:
+            d = self._row(r)
+            d["position"] = (r["order_key"], bytes(r["edge_key"]).hex())
+            out.append(d)
+        return out
+
     def edges_between(self, src: str, dst: str) -> List[Dict[str, Any]]:
         """Every edge from `src` to `dst`, ordered by `edge_key`: one indexed read of the few
-        parents `dst` has, not every member of `src` (B-1751)."""
+        parents `dst` has, not every member of `src`."""
         rows = self.db.read().execute(
             "SELECT src, dst, label, force, propagate, is_origin, order_key, "
             "_origin, _seq, props FROM edge WHERE dst = ? AND src = ? ORDER BY edge_key",
@@ -554,7 +620,7 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
     def max_order_key(self, src: str, below: Optional[str] = None) -> Optional[str]:
         """The largest non-empty `order_key` on an outbound edge of `src`, or the largest one
         under `below`. SQLite answers it from the edge rows alone, with no props decoded, so a
-        create into a large collection does not read its members back (B-1751)."""
+        create into a large collection does not read its members back."""
         sql = "SELECT MAX(order_key) FROM edge WHERE src = ? AND order_key IS NOT NULL AND order_key != ''"
         params: List[Any] = [src]
         if below is not None:
@@ -827,7 +893,8 @@ def _edge_row_content(row: Any) -> Dict[str, Any]:
             "is_origin": row["is_origin"], "order_key": row["order_key"], **blob}
 
 
-def _retire_edge_row(cur: Any, key: bytes, label: str, prev: Any, *, leaves: int) -> bool:
+def _retire_edge_row(cur: Any, key: bytes, label: str, prev: Any, *, leaves: int,
+                     step: bool = True) -> bool:
     """Delete one already-read edge row and account for it. `prev` must carry
     `_origin, force, propagate, is_origin, order_key, props`.
 
@@ -849,7 +916,8 @@ def _retire_edge_row(cur: Any, key: bytes, label: str, prev: Any, *, leaves: int
     cur.execute("DELETE FROM edge WHERE edge_key = ?", (key,))
     if cur.rowcount < 1:
         return False
-    if label in (_journal.CONTAINS, CONTEXT_LABEL):
+    # `step=False`: the caller moves the reach generation once for a batch (`delete_members`).
+    if step and label in (_journal.CONTAINS, CONTEXT_LABEL):
         _seq.reach_moved(cur, "context" if label == CONTEXT_LABEL else "remove",
                          prev["src"], prev["dst"])
     if label == _journal.CONTAINS:

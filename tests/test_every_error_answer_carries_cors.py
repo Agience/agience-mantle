@@ -9,6 +9,8 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+from ._routes import unmount
+
 ORIGIN = "https://workspace.example.test"
 
 
@@ -24,8 +26,7 @@ def client(monkeypatch):
     try:
         yield TestClient(main.app, raise_server_exceptions=False)
     finally:
-        main.app.router.routes[:] = [r for r in main.app.router.routes
-                                     if getattr(r, "path", None) != "/__test_boom"]
+        unmount(main.app, "/__test_boom")
 
 
 @pytest.mark.parametrize("path, headers, status", [

@@ -105,14 +105,25 @@ def content_cipher(keys_dir) -> "MultiFernet":
     ent = _KEY_CACHE.get(ck)
     if ent is not None and now - ent[0] <= _KEY_TTL:
         return ent[1]
-    kp = kd / "content.key"
+    from mantle.key_provider import key_ref, store
+    kp = key_ref(kd, "content.key")
     if not kp.exists():
         raise ContentKeyMissing(
             "no content.key in %s — refusing to mint one on a read path. A generated key would "
             "silently partition this node's content from the fleet. Mount the keys volume, or "
             "bootstrap via the write path (ember content.put_content)." % kd)
     keys = [Fernet(kp.read_bytes().strip())]                 # primary (encrypt) first
-    for extra in sorted(kd.glob("content.key.*")):           # decrypt-only fallbacks
+    s = store()
+    if s is None:
+        extras = sorted(kd.glob("content.key.*"))            # decrypt-only fallbacks
+    else:                                                    # the same, by number, in the store
+        extras = []
+        for n in range(1, 65):
+            ref = key_ref(kd, "content.key.%d" % n)
+            if not ref.exists():
+                break
+            extras.append(ref)
+    for extra in extras:
         try:
             keys.append(Fernet(extra.read_bytes().strip()))
         except Exception:
@@ -258,6 +269,14 @@ class TieredContentStore:
             return True
         return False
 
+    def plain_size(self, ref: str) -> Optional[int]:
+        """The plaintext length of `ref` from the local tier, read from its size and never
+        decrypted. None when the local tier does not hold it: the remote is not asked, so the
+        caller reads the object instead."""
+        if self.cache is None:
+            return None
+        return self.cache.plain_size(ref)
+
     def exists(self, ref: str, *, collection: str = None) -> bool:
         if self.cache is not None and ref in self.cache:
             return True
@@ -286,6 +305,7 @@ class TieredContentStore:
         plain = self.cache.get(ref, collection=collection)   # verified read, loud on failure
         self.remote.put(ref, self._encrypt(plain))
         self._count("promoted")
+        self.cache.durable_changed()         # something is evictable now: the floor may scan
         return "put"
 
     def evict_local(self, ref: str) -> bool:
@@ -307,51 +327,18 @@ class TieredContentStore:
         return True
 
     def evict_for_space(self, *, min_free_bytes: int, limit: int = 5000) -> Dict[str, object]:
-        """Evict remote-confirmed local objects until the cache volume has ≥ `min_free_bytes` free.
+        """Evict remote-confirmed local objects until the cache volume has ≥ `min_free_bytes` free,
+        asking about at most `limit` objects: the cache's one routine, `evict_to_floor`, with its
+        LRU order and its backoff.
 
-        Mechanism only — the floor is the caller's fact (an operator's disk budget, or a measured
-        envelope), deliberately not chosen here: a constant baked into this module would be exactly
-        the arbitrary cap the project forbids. Uncalled, nothing is evicted (the honest default).
-
-        Selection is walk-order among confirmed-remote objects. Under the uniform 2-level hash
-        layout that is uniform-random eviction — an honest working-set policy when re-caching on
-        demand is cheap (the next read pulls the object straight back through the CDN tier).
-        True LRU needs an access-order signal the CAS layout does not record (atime is unreliable
-        on the deployed filesystems); that gap is flagged rather than silently approximated here
-        with mtime, which records population order, not use, and would evict the oldest-ingested
-        hot object first — worse than random, dressed as better.
-        The evict_local rule holds per object: nothing is deleted that is not proven remote."""
-        import shutil
+        The floor is the caller's fact (an operator's disk budget), never chosen here. Nothing is
+        deleted that is not proven remote."""
         if self.cache is None or self.remote is None:
             return {"evicted": 0, "errors": 0, "free": None,
                     "reason": "needs both tiers (never evict the only copy)"}
-        free = shutil.disk_usage(self.cache.root).free
-        out: Dict[str, object] = {"evicted": 0, "errors": 0, "free_before": free}
-        if free < min_free_bytes:
-            done = False
-            for dirpath, _dirs, files in os.walk(self.cache.root):
-                if done:
-                    break
-                for fn in files:
-                    if len(fn) != 64:            # mkstemp leftovers etc. — not CAS objects
-                        continue
-                    if int(out["evicted"]) + int(out["errors"]) >= limit:
-                        done = True              # bounded work per call, like the drain's pages
-                        break
-                    ref = "cas/" + fn
-                    try:
-                        if not self.remote.exists(ref):
-                            continue             # the only copy stays, always
-                        os.unlink(os.path.join(dirpath, fn))
-                        self._count("evicted")
-                        out["evicted"] = int(out["evicted"]) + 1
-                        if int(out["evicted"]) % 128 == 0:
-                            if shutil.disk_usage(self.cache.root).free >= min_free_bytes:
-                                done = True
-                                break
-                    except Exception:
-                        out["errors"] = int(out["errors"]) + 1
-        out["free"] = shutil.disk_usage(self.cache.root).free
+        out = self.cache.evict_to_floor(min_free_bytes, limit=limit)
+        with self._lock:
+            self.stats["evicted"] += int(out["evicted"])
         return out
 
     # ── reporting ────────────────────────────────────────────────────────────

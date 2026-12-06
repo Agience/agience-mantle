@@ -334,14 +334,21 @@ class TestCellCacheIsBehindTheOracle:
                 )
 
     def test_authorized_caller_still_gets_the_cache_hit(self):
-        """Authorizing before the cache must not disable the cache."""
+        """Authorizing before the cache must not disable the cache. The sealed cell is read, to
+        check the entry was opened from it, but not decrypted."""
+        from mantle.search.mantle.engine import MantleQueryEngine, sealed_digest
         oracle = _oracle()
         _seed_victim_key(oracle)
-        engine = self._engine(oracle)
 
+        class SealedCells:
+            def get(self, *a, **kw):
+                return b"the sealed cell"
+
+        engine = MantleQueryEngine(oracle, SealedCells())
         plaintext = [{"artifact_id": "doc", "chunk_id": 0,
                       "embedding": [1.0, 0.0, 0.0], "text": "hello"}]
-        engine._cache.put(VICTIM, VICTIM_COLLECTION, plaintext, "anchor-1")
+        engine._cache.put(VICTIM, VICTIM_COLLECTION, plaintext, "anchor-1",
+                          sealed=sealed_digest(b"the sealed cell"))
 
         with acting_as(LEGIT, principal_type="user"):
             chunks, outcome = engine._load_cell(

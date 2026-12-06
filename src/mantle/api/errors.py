@@ -37,7 +37,8 @@ ERROR_DESCRIPTIONS: dict[int, str] = {
          "Distinct from 404 on purpose: the link was real, and the person holding it should be "
          "told what became of it rather than that it never existed.",
     412: "The `If-Match` version is not the artifact's current one: it changed since that "
-         "version was read. The response's `ETag` is the current version; nothing was written.",
+         "version was read. The response's `ETag` is the current version and `detail.current` "
+         "the artifact at it, so the change that landed first is seen first; nothing was written.",
     413: "The body is larger than this node accepts.",
     500: "The server failed. The `detail` is a stable message; the exception text stays in the log.",
     503: "A dependency this operation needs is not available.",

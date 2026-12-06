@@ -18,7 +18,9 @@ Routes
 - ``GET    /system/seed/{run_id}``               — follow a seed run
 - ``POST   /system/users/{user_id}/grant-admin``
 - ``DELETE /system/users/{user_id}/revoke-admin``
+- ``POST   /system/erasure``                     — inventory (default) or erase one artifact, or one type in a collection
 - ``POST   /system/erasure/{person_id}``         — inventory (default) or erase one person
+- ``GET    /system/metrics``                     — each route's latency, as Prometheus text
 
 Why issuers are not just ``POST /artifacts`` with a content type
 ----------------------------------------------------------------
@@ -80,12 +82,12 @@ from mantle.services.dependencies import (
     is_platform_admin,
     offload_sync,
     require_platform_admin,
-    _authority_bootstrap_complete,
+    authority_admin_holders,
+    direct_admins,
 )
 from mantle.services.operator import resolve_operator_id
 from mantle.services.platform_topology import get_id_optional
 
-from mantle.services.acting_principal import SystemPrincipalUnavailable
 
 
 
@@ -273,13 +275,15 @@ def _authority_id(db: Database) -> str:
     return authority_id
 
 
-def _grant_admin_flags(db, *, user_id: str, authority_id: str, granted_by: str, is_admin: bool, name: str) -> None:
-    """Set or clear a user's admin flags on the authority collection.
+def _grant_admin_flags(db, *, user_id: str, authority_id: str, granted_by: str, is_admin: bool, name: str) -> bool:
+    """Set or clear a user's admin flags on the authority collection. False, with nothing written,
+    when clearing them for a user who holds no grant there: a revoke changes only a grant that
+    exists, so a mistyped id is not given read on the authority collection.
 
     The single choke point for both `grant-admin` and `revoke-admin`, so the cache invalidation
     below covers both directions from one place.
     """
-    db_store.upsert_user_collection_grant(
+    grant, _changed = db_store.upsert_user_collection_grant(
         db,
         user_id=user_id,
         collection_id=authority_id,
@@ -288,7 +292,10 @@ def _grant_admin_flags(db, *, user_id: str, authority_id: str, granted_by: str, 
         can_update=is_admin,
         can_admin=is_admin,
         name=name,
+        create=is_admin,
     )
+    if grant is None:
+        return False
 
     # The light-cone verdict is memoized per principal, so a revoke that only rewrites the ledger
     # keeps issuing keys until the entry lapses. Revocation is the direction that matters: the
@@ -300,6 +307,7 @@ def _grant_admin_flags(db, *, user_id: str, authority_id: str, granted_by: str, 
         invalidate_grant_cache(user_id)
     except Exception:
         logger.warning("grant cache invalidation failed after admin flag change", exc_info=True)
+    return True
 
 
 @router.get(
@@ -334,7 +342,7 @@ def _platform_user_page(
     store_db: Database, limit: int, offset: int, *, credential: str, custodian=None,
 ) -> tuple[List[PlatformUserResponse], int]:
     """One page of Origin's person records, each with this node's admin verdict, plus Origin's
-    total. Origin already knows every sign-up (John, 2026-11-02), so nothing here reads a card.
+    total. Origin already knows every sign-up, so nothing here reads a card.
 
     Origin pages them, and lists them only for a platform admin by its own replica (an Admin
     grant on the Authorities collection it has pinned, or the operator while no one holds one),
@@ -358,9 +366,12 @@ def _platform_user_page(
 
     authority_id = _authority_id(store_db)
     operator_id = resolve_operator_id(store_db)
-    # Resolved once and reused across the page: the predicate would otherwise re-scan the
-    # authority collection's whole grant set for every user listed.
-    bootstrap_open = not _authority_bootstrap_complete(store_db)
+    # Resolved once and reused across the page: the authority collection's admin holders answer
+    # both whether the bootstrap window is open and who can be admin at all, so a listed user who
+    # holds no admin grant there is not read.
+    holders = authority_admin_holders(store_db)
+    bootstrap_open = not holders
+    admins = direct_admins(holders)
     users: List[PlatformUserResponse] = []
     for person in page.get("users") or []:
         uid = str(person.get("id") or "")
@@ -374,7 +385,7 @@ def _platform_user_page(
             # The SAME predicate the write endpoints gate on.
             is_platform_admin=is_platform_admin(
                 store_db, uid, operator_id=operator_id,
-                authority_id=authority_id, bootstrap_open=bootstrap_open,
+                authority_id=authority_id, bootstrap_open=bootstrap_open, admins=admins,
             ),
             created_time=person.get("created_time"),
         ))
@@ -510,8 +521,8 @@ async def _apply_seed(store_db: Database, base: str, root: Path):
     summary = report.summary() + (f" | passes {passes} (first: {first})" if passes > 1 else "")
     # The platform operators, provisioned on the calling admin's own request, so on their
     # credential. Mantle's startup provisions them too, but on a fresh node it can start before
-    # Origin answers and find no operator; a job grant is the other way, and John chose this one
-    # (2026-11-11). Every account is granted them only by the call that creates them: a later call
+    # Origin answers and find no operator; a job grant is the other way, and this is the one
+    # taken. Every account is granted them only by the call that creates them: a later call
     # converges the operators and grants nothing, so a grant withheld from an account stays
     # withheld, and a store's grants are not rescanned on every seed (review, 2026-11-11). A new
     # account is granted them at its first sign-in. A failure here is reported, never a failed seed.
@@ -601,12 +612,13 @@ async def grant_platform_admin(
 
 @router.delete(
     "/users/{user_id}/revoke-admin",
-    responses=_errors(400, 401, 403),
+    responses=_errors(400, 401, 403, 404),
     response_model=AdminChangeResponse,
     summary="Revoke a user's platform admin",
     description=(
         "Downgrades them to read on the authority collection. Refuses to revoke the caller "
-        "themselves or the platform operator — the lockout guards. Admin-only."
+        "themselves or the platform operator — the lockout guards. 404 when the user holds no "
+        "grant on the authority collection, and nothing is written. Admin-only."
     ),
 )
 async def revoke_platform_admin(
@@ -623,11 +635,12 @@ async def revoke_platform_admin(
     if operator_id and user_id == operator_id:
         raise HTTPException(status_code=400, detail="Cannot revoke the platform operator")
 
-    await offload_sync(
+    if not await offload_sync(
         _grant_admin_flags,
         store_db, user_id=user_id, authority_id=authority_id,
         granted_by=admin_id, is_admin=False, name="Platform user (admin revoked)",
-    )
+    ):
+        raise HTTPException(status_code=404, detail="Not found")
     logger.info("platform admin revoked: user=%s by=%s", user_id, admin_id)
     return AdminChangeResponse(status="revoked", user_id=user_id)
 
@@ -635,6 +648,44 @@ async def revoke_platform_admin(
 # =============================================================================
 # Erasure
 # =============================================================================
+
+@router.post(
+    "/erasure",
+    responses=_errors(400, 401, 403),
+    summary="Inventory or erase one artifact, or every artifact of one type in a collection",
+    description=(
+        "Name `artifact_id`, or `collection_id` with `content_type`. A dry run unless "
+        "`apply=true`, with the inventory in the same shape either way. In a collection, only "
+        "members homed there are taken; a member linked in from elsewhere, and a container, are "
+        "listed under `refused` with why. Each artifact goes as `DELETE /artifacts/{id}` erases "
+        "it: every version, its content blobs, edges and index entries. It runs in the server, "
+        "under the store's write lock, while other requests are answered. Admin-only."
+    ),
+)
+async def erase_scoped(
+    apply: bool = Query(False, description="Execute the erasure. Omitted or false, this reports only."),
+    artifact_id: Optional[str] = Query(None, description="Erase this one artifact."),
+    collection_id: Optional[str] = Query(None, description="With `content_type`: the collection "
+                                         "whose members of that type are erased."),
+    content_type: Optional[str] = Query(None, description="With `collection_id`: the type erased."),
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+) -> dict:
+    admin_id = await offload_sync(require_platform_admin, auth, store_db)
+    from mantle.shard import erasure
+    try:
+        report = await offload_sync(
+            erasure.erase_scoped, store_db, apply=apply, artifact_id=artifact_id,
+            collection_id=collection_id, content_type=content_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    report["dry_run"] = not apply
+    report["requested_by"] = admin_id
+    logger.info("scoped erasure %s by=%s: total=%d removed=%s refused=%d",
+                "APPLIED" if apply else "dry-run", admin_id, report.get("total", 0),
+                report.get("removed", "-"), len(report.get("refused") or ()))
+    return report
+
 
 @router.post(
     "/erasure/{person_id}",
@@ -673,7 +724,8 @@ async def erase_person(
     Erasure is defined positively — what is provably grounded at this person — so the report
     also lists what was found and deliberately left alone (``not_yours``: the commons, the
     registry, the operators). Reading "I found these and they are not yours to erase" is part
-    of the answer, not noise.
+    of the answer, not noise. A container the person created that holds anything this does not
+    erase is listed under ``refused`` with why, and the erasure is not complete.
 
     The response is an open dict rather than a declared model: it is the erasure module's own
     inventory, and pinning a schema here would silently drop any category the module learns to
@@ -709,3 +761,58 @@ async def erase_person(
                 "APPLIED" if apply else "dry-run", person_id, admin_id,
                 report.get("total", 0), report.get("removed", "-"))
     return report
+
+
+@router.get(
+    "/backup",
+    responses={**_errors(401, 403), 200: {
+        "content": {"application/vnd.sqlite3": {"schema": {"type": "string", "format": "binary"}}},
+        "description": "A consistent copy of the store, as one SQLite file."}},
+    response_class=Response,
+    summary="Download a consistent copy of the store",
+    description=(
+        "Admin-only. A copy of the node's store taken with SQLite's `VACUUM INTO` while it runs: "
+        "the store as of one moment, never a copy of the live database file, and writers are not "
+        "held. Sealed fields stay sealed. The keys are not in it; back them up apart. The content "
+        "blobs (`cas/`, or the bucket) are files a backup copies as they are."
+    ),
+)
+async def backup_store(
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    from datetime import datetime as _dt
+    from starlette.responses import StreamingResponse
+
+    from mantle.services.backup import snapshot, store_path, stream_once
+
+    await offload_sync(require_platform_admin, auth, store_db)
+    out = await offload_sync(snapshot, store_path(store_db))
+    size = out.stat().st_size
+    stamp = _dt.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return StreamingResponse(stream_once(out), media_type="application/vnd.sqlite3", headers={
+        "Content-Disposition": 'attachment; filename="mantle-store-%s.db"' % stamp,
+        "Content-Length": str(size)})
+
+
+@router.get(
+    "/metrics",
+    responses={**_errors(401, 403), 200: {
+        "content": {"text/plain": {"schema": {"type": "string"}}},
+        "description": "Each route's latency histogram, in the Prometheus text format."}},
+    response_class=Response,
+    summary="Each route's latency, as Prometheus text",
+    description=(
+        "Admin-only. One histogram series per route template, method and status class, with "
+        "buckets from 50 ms to 30 s (`services.route_metrics`). It names no id, principal or "
+        "query text. The counts are this process's, from its start."
+    ),
+)
+async def route_latency_metrics(
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    from mantle.services import route_metrics
+
+    await offload_sync(require_platform_admin, auth, store_db)
+    return Response(route_metrics.render(), media_type="text/plain; version=0.0.4")

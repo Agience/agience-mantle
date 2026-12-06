@@ -29,8 +29,7 @@ assert os.path.basename(_SRC) == "src" and os.path.isdir(os.path.join(_SRC, "man
     "path depth is wrong: expected <repo>/src, resolved %s — fix the depth" % _SRC)
 sys.path.insert(0, _SRC)
 
-from mantle.db.content_cache import (collection_key,          # noqa: E402
-                                             shared_content_key)
+from mantle.db.content_cache import collection_key            # noqa: E402
 from mantle.scripts.mantle_cas_rekey import _legacy_roots, main       # noqa: E402
 
 # Deliberately not `application/vnd.agience.collection+json`.

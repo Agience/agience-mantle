@@ -13,7 +13,7 @@ import logging
 import queue
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional
@@ -43,6 +43,16 @@ class IndexTask:
     #: ``system_acting_context()`` and this carries the system principal instead.
     context: Optional[contextvars.Context] = None
 
+    #: What the task writes, such as one root in one collection. Tasks of one key run one at a
+    #: time, in the order they were enqueued, so the last enqueued is the last written; None runs
+    #: as soon as a worker is free.
+    key: Optional[str] = None
+
+    #: Whether a newer task of the same key replaces this one while it waits, because the newer
+    #: one writes all this one would. A task whose effect the newer one does not carry (a state
+    #: move) says False, and runs in its turn.
+    merges: bool = True
+
 
 class IndexQueue:
     """Thread pool for concurrent search indexing operations."""
@@ -65,6 +75,9 @@ class IndexQueue:
         #: work is still running.
         self._inflight = 0
         self._max_workers = max_workers
+
+        #: Per key with a task queued or running: the tasks of that key waiting behind it.
+        self._keyed: Dict[str, "deque[IndexTask]"] = {}
 
         self._pending_per_tenant: Dict[str, int] = defaultdict(int)
         self._total_enqueued = 0
@@ -114,11 +127,26 @@ class IndexQueue:
 
     # --- enqueue -------------------------------------------------------
     def enqueue(self, task: IndexTask) -> None:
+        """Accept `task`. One whose key has a task queued or running waits behind it, and takes
+        the place of the last one waiting there when that one merges, so N enqueues of one key
+        while its task runs make at most one more run."""
         with self._lock:
+            self._total_enqueued += 1
+            waiting = self._keyed.get(task.key) if task.key else None
+            if waiting is not None and waiting and waiting[-1].merges:
+                dropped = waiting.pop()
+                if dropped.tenant_id:
+                    self._pending_per_tenant[dropped.tenant_id] = max(
+                        0, self._pending_per_tenant.get(dropped.tenant_id, 0) - 1)
+                self._inflight -= 1
             if task.tenant_id:
                 self._pending_per_tenant[task.tenant_id] += 1
-            self._total_enqueued += 1
             self._inflight += 1
+            if waiting is not None:
+                waiting.append(task)
+                return
+            if task.key:
+                self._keyed[task.key] = deque()
         self._queue.put(task)
         logger.debug(f"Enqueued task: {task.description} (queue size: {self._queue.qsize()})")
 
@@ -191,16 +219,31 @@ class IndexQueue:
                         self._executor.submit(self._execute_task, task)
                     except Exception as e:
                         logger.error(f"Failed to submit task to executor: {e}")
+                        self._hand_on(task)
                         self._queue.task_done()
                         self._release()
             else:
                 logger.warning("Executor not available, skipping tasks")
-                for _ in tasks_to_submit:
+                for task in tasks_to_submit:
+                    self._hand_on(task)
                     self._queue.task_done()
                 self._release(len(tasks_to_submit))
 
             if stopping:
                 break
+
+    def _hand_on(self, task: IndexTask) -> None:
+        """End `task`'s turn on its key: queue the next task waiting behind it, or free the key,
+        so a task that runs, fails or is skipped never leaves its key's later tasks waiting."""
+        if not task.key:
+            return
+        with self._lock:
+            waiting = self._keyed.get(task.key)
+            nxt = waiting.popleft() if waiting else None
+            if nxt is None:
+                self._keyed.pop(task.key, None)
+        if nxt is not None:
+            self._queue.put(nxt)
 
     def _execute_task(self, task: IndexTask) -> None:
         """Execute a single indexing task (runs in worker thread)."""
@@ -213,13 +256,21 @@ class IndexQueue:
             # enqueue returned a private copy per task, so running it here mutates
             # nothing the caller can observe.
             if task.context is not None:
-                task.context.run(task.action)
+                ok = task.context.run(task.action)
             else:
-                task.action()
-            with self._lock:
-                self._total_processed += 1
+                ok = task.action()
             elapsed = time.time() - start_time
-            logger.debug(f" Task completed in {elapsed:.2f}s: {task.description}")
+            # An action says it failed by returning False (an arm failed, or a batch member did),
+            # and counts as failed, as one that raised does.
+            with self._lock:
+                if ok is False:
+                    self._total_failed += 1
+                else:
+                    self._total_processed += 1
+            if ok is False:
+                logger.warning(" Task reported failure after %.2fs: %s", elapsed, task.description)
+            else:
+                logger.debug(f" Task completed in {elapsed:.2f}s: {task.description}")
         except Exception:  # pragma: no cover - logged for observability
             with self._lock:
                 self._total_failed += 1
@@ -230,6 +281,7 @@ class IndexQueue:
                 with self._lock:
                     remaining = self._pending_per_tenant.get(task.tenant_id, 0)
                     self._pending_per_tenant[task.tenant_id] = max(0, remaining - 1)
+            self._hand_on(task)
             self._queue.task_done()
             # Last thing done: this is what `flush()` is waiting on.
             self._release()
@@ -256,7 +308,9 @@ def stop_worker(*, drain: bool = True, timeout: float = 5.0) -> None:
     _get_queue().stop(drain=drain, timeout=timeout)
 
 
-def enqueue(action: Callable[[], bool], *, description: str = "", tenant_id: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None) -> None:
+def enqueue(action: Callable[[], bool], *, description: str = "", tenant_id: Optional[str] = None,
+            metadata: Optional[Dict[str, Any]] = None, key: Optional[str] = None,
+            merges: bool = True) -> None:
     queue = _get_queue()
     if not queue.is_running():
         raise RuntimeError(f"IndexQueue worker not running - cannot enqueue task: {description}")
@@ -268,6 +322,8 @@ def enqueue(action: Callable[[], bool], *, description: str = "", tenant_id: Opt
         tenant_id=tenant_id,
         metadata=metadata or {},
         context=contextvars.copy_context(),
+        key=key,
+        merges=merges,
     )
     queue.enqueue(task)
     # Return immediately - task will be processed asynchronously in background threads

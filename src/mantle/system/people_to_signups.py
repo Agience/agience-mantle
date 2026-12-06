@@ -1,9 +1,9 @@
 """Make the old People directory the platform's sign-up collection.
 
-WHY. A person's card is their own (John, 2026-11-01), and the platform's user list is Origin's
-own records (2026-11-02). The People directory provisioning wrote before then holds one card per
+WHY. A person's card is their own, and the platform's user list is Origin's
+own records. The People directory provisioning wrote before then holds one card per
 member, in a collection the platform owns, with an owner grant each member issued themselves.
-John, 2026-11-02: it becomes the platform's sign-up collection. This pass renames it and, on each
+It becomes the platform's sign-up collection. This pass renames it and, on each
 member's old card, revokes the member's own grants, every grant the member issued on it to
 someone else, and its invites, so the platform owns those cards and no one holds anything on
 them through the member. The member is named by the card's id, which provisioning derived from

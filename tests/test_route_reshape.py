@@ -19,29 +19,14 @@ from __future__ import annotations
 import inspect
 
 import pytest
-from fastapi.routing import APIRoute
 
 from mantle.main import app
 from mantle.services.dependencies import require_platform_admin
 
-
-def _routes():
-    seen: set = set()
-
-    def walk(container):
-        for route in getattr(container, "routes", []):
-            if isinstance(route, APIRoute):
-                yield route
-            else:
-                inner = getattr(route, "original_router", None) or getattr(route, "router", None)
-                if inner is not None and id(inner) not in seen:
-                    seen.add(id(inner))
-                    yield from walk(inner)
-
-    return list(walk(app))
+from ._routes import api_routes, paths
 
 
-_PATHS = {(m, r.path) for r in _routes() for m in r.methods}
+_PATHS = paths(app)
 
 
 # ---------------------------------------------------------------------------
@@ -92,7 +77,7 @@ def test_the_retired_routers_are_off_disk():
 def test_every_system_route_requires_platform_admin():
     """One namespace, one predicate. An endpoint that lost its gate in the merge would be
     an admin operation open to any authenticated caller."""
-    system_routes = [r for r in _routes() if r.path.startswith("/system")]
+    system_routes = [r for r in api_routes(app) if r.path.startswith("/system")]
     assert system_routes, "no /system routes found — the walker is wrong"
     for route in system_routes:
         src = inspect.getsource(route.endpoint)
@@ -122,7 +107,7 @@ def test_the_gate_is_the_shared_one():
 def test_the_unbounded_listings_now_take_a_page(method, path):
     """An unbounded listing is work proportional to how much exists, not to what was
     asked for. `/access-log` already had the shape; the other three copy it."""
-    route = next(r for r in _routes() if r.path == path and method in r.methods)
+    route = next(r for r in api_routes(app) if r.path == path and method in r.methods)
     params = {p.name: p for p in route.dependant.query_params}
     assert "limit" in params and "offset" in params, f"{path} takes no page"
     assert params["limit"].default == 100

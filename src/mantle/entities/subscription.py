@@ -70,7 +70,7 @@ class Subscription:
     """
 
     __slots__ = ("id", "name", "filter", "cursor", "delivery", "container_id",
-                 "owner_id", "batch_limit")
+                 "owner_id", "batch_limit", "members")
 
     #: A batch bound rather than an unbounded drain. A durable read that returned everything since
     #: the cursor would hand a long-disconnected consumer an unbounded response; the consumer
@@ -81,7 +81,8 @@ class Subscription:
                  filter: Optional[EventFilter] = None, cursor: Any = "",
                  delivery: str = DELIVERY_DURABLE, container_id: str = "",
                  owner_id: Optional[str] = None,
-                 batch_limit: int = DEFAULT_BATCH_LIMIT):
+                 batch_limit: int = DEFAULT_BATCH_LIMIT,
+                 members: Optional[List[str]] = None):
         self.id = id
         self.name = name
         self.filter = filter if isinstance(filter, EventFilter) else EventFilter.from_dict(filter)
@@ -94,6 +95,10 @@ class Subscription:
         self.container_id = container_id
         self.owner_id = owner_id
         self.batch_limit = max(1, int(batch_limit or self.DEFAULT_BATCH_LIMIT))
+        #: For a set subscription (`filter.where`), the ids in the set at `cursor`, so a resume
+        #: judges what it missed against the set as it stood there (`events.sets`). None: no set,
+        #: or none stored yet.
+        self.members = [str(m) for m in members] if isinstance(members, (list, tuple)) else None
 
     # -- codec ---------------------------------------------------------------------
 
@@ -111,6 +116,7 @@ class Subscription:
             "cursor": str(self.cursor),
             "delivery": self.delivery,
             "batch_limit": self.batch_limit,
+            **({"members": self.members} if self.members is not None else {}),
         }, separators=(",", ":"), ensure_ascii=False)
 
     #: The artifact fields a subscription OWNS — the only ones it may write.
@@ -203,6 +209,7 @@ class Subscription:
             container_id=get("collection_id", "") or "",
             owner_id=get("created_by"),
             batch_limit=int(body.get("batch_limit") or cls.DEFAULT_BATCH_LIMIT),
+            members=body.get("members"),
         )
 
     # -- reading forward ------------------------------------------------------------
@@ -221,13 +228,18 @@ class Subscription:
         """Advance this subscription's cursor over *events* and return the new position.
 
         Monotone by way of `Cursor.advanced`, so acking an out-of-order or replayed batch cannot
-        walk the position backwards and set up unbounded redelivery.
+        walk the position backwards and set up unbounded redelivery. The batch `read` returned
+        carries how far its read went (`scanned`), and acking it moves past the rows the filter
+        dropped as well, so the next read starts after them.
         """
         cursor = self.cursor
         for event in events or ():
             origin, seq = getattr(event, "origin", None), getattr(event, "seq", None)
             if origin and isinstance(seq, int):
                 cursor = cursor.advanced(origin, seq)
+        scanned = getattr(events, "scanned", None)
+        if scanned is not None:
+            cursor = cursor.joined(scanned)
         self.cursor = cursor
         return cursor
 
@@ -331,13 +343,15 @@ def save_subscription(db: Any, subscription: Subscription) -> Subscription:
     return subscription
 
 
-def advance_cursor(db: Any, subscription_id: str, cursor: Any) -> Optional[Subscription]:
+def advance_cursor(db: Any, subscription_id: str, cursor: Any,
+                   members: Optional[List[str]] = None) -> Optional[Subscription]:
     """Persist an acknowledged cursor. Returns the stored subscription, or `None` if it is gone.
 
     Read-modify-write through the ordinary path rather than a targeted field update, because a
     subscription is an artifact and artifacts are written whole. The cursor is merged rather than
     replaced (`Cursor.advanced`), so two acks racing cannot move the position backwards —
-    the later write wins on value, and the value only ever increases.
+    the later write wins on value, and the value only ever increases. members, given, is a set
+    subscription's membership at that cursor, stored with it.
     """
     subscription = load_subscription(db, subscription_id)
     if subscription is None:
@@ -346,4 +360,6 @@ def advance_cursor(db: Any, subscription_id: str, cursor: Any) -> Optional[Subsc
     for origin, seq in Cursor.parse(cursor).marks:
         merged = merged.advanced(origin, seq)
     subscription.cursor = merged
+    if members is not None:
+        subscription.members = list(members)
     return save_subscription(db, subscription)

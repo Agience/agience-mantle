@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Optional
 
 def open_ovh_store(keys_dir: Optional[Path]):
     """Open the content mirror (the tier's remote): the OVH S3 store when creds are present, else a
-    directory mirror when `EMBER_CONTENT_DIR` is set (an on-prem NAS/mounted volume — same `cas/`
+    directory mirror when `EMBER_CONTENT_DIR` is set (an on-prem network share/mounted volume — same `cas/`
     interface, no cloud, no creds), else None (air-gapped, local-only). One selector, two backends."""
     # 1) OVH S3 mirror (cloud) — creds in the keys dir select it.
     if keys_dir:
@@ -51,7 +51,7 @@ def open_ovh_store(keys_dir: Optional[Path]):
                 secret_key=sk.read_text(encoding="utf-8").strip(),
                 bucket=os.getenv("EMBER_OVH_BUCKET", "agience-genesis-content"),
                 max_pool_connections=_res.s3_pool())
-    # 2) SMB mirror (on-prem, userspace — no CIFS mount, no sudo) — a gated account on the NAS share.
+    # 2) SMB mirror (on-prem, userspace — no CIFS mount, no sudo) — a gated account on the network share.
     #    The path for a WSL ember that can't mount: it talks SMB directly. EMBER_SMB_SERVER selects it.
     if os.getenv("EMBER_SMB_SERVER"):
         try:
@@ -351,7 +351,7 @@ def promote_local_content(store, *, max_refs: int = 2000, page: int = 200,
         "exhausted_at": (__import__("time").time()
                          if (exhausted and backfill_done and not errors) else cur.get("exhausted_at")),
         # `offer`, not `content` — corrected 2026-08-26. A constant label describing what this
-        # cursor IS is a title, and `offer` is the one naming field [John, 2026-08-25]. `content`
+        # cursor IS is a title, and `offer` is the one naming field. `content`
         # is what `artifacts_holding_inline_plaintext` counts, pinned at 0, so a fixed label parked
         # there is a row of that population for no benefit — nothing reads this string back.
         # 0 rows of this content-type exist on 71/home, so this corrects a latent path before it

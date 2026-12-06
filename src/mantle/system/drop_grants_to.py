@@ -3,8 +3,8 @@
 For an account the operator has deactivated and means to retire: the release tool's
 `platform_release person drop-grants <who>` runs this only after Origin shows the account
 deactivated. 2026-11-10: the throwaway accounts a night of release smoke tests made held 49 grants
-that never reached Origin's replica (they were made before live co-signing worked); John approved
-dropping them.
+that never reached Origin's replica (they were made before live co-signing worked); this pass
+drops them.
 
 A plain store delete, as `drop_ungranteed_grants` is: these grants are not in Origin's replica, so
 there is nothing there to withdraw. Idempotent: a second run finds nothing.

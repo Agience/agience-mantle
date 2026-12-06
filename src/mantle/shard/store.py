@@ -33,11 +33,10 @@ from __future__ import annotations
 
 import base64
 import json
-import os
-import tempfile
 from pathlib import Path
 from typing import Dict, Iterator, Optional, Tuple
 
+from mantle.atomic_file import write_atomic
 from mantle.search.anchors.anchorset import AnchorSet, AnchorSetCorrupt
 from mantle.mesh.node import MeshNode, ShardVerifyError
 from mantle.mesh.manifest import ShardManifest
@@ -60,17 +59,7 @@ def _write_atomic(path: Path, payload: dict) -> None:
     verification forever, and the cache has no way to tell "corrupt" from "malicious". os.replace
     is atomic on POSIX and Windows, so a reader sees the old file or the new one, never a torn one.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    write_atomic(path, json.dumps(payload).encode("utf-8"))
 
 
 class ShardStore:
@@ -139,7 +128,7 @@ class ShardStore:
                 continue
             manifest, items = got
             try:
-                node.import_shard(manifest, items, authority_pub)
+                node.import_shard(manifest, items, authority_pub, region=region)
                 loaded += 1
             except ShardVerifyError:
                 rejected += 1

@@ -1,9 +1,9 @@
-"""Review 12, decision 1 and L13: authority changes are made at Origin, and Mantle applies them from
+"""Review 12, decision 1 and L13: Mantle applies the authority changes a person makes at Origin from
 Origin's feed, verified.
 
-* With Origin's ledger installed, Mantle's own grant routes change no authority: a grant, an invite,
-  a deny, a claim, a grant key or its members is made in the person's Origin session, and Mantle
-  answers 409 naming that. A creation grant for what a person creates through Mantle is unaffected.
+* A grant, an invite, a deny or a claim is written in Mantle, and the authority co-signs it
+  (B-4991). A grant key and its members are minted at Origin's own page: with the ledger
+  installed, Mantle's key routes answer 409 naming it.
 * Mantle applies every entry made in a person's Origin session (`origin_session`, the kind
   Origin writes for it; review 17) from the feed:
   grants (denies and invites included) and containment edges, with their masks.
@@ -172,7 +172,7 @@ def test_mantle_s_own_entries_are_verified_and_passed_over(db):
     assert _grant(db, "g-own") is None and _grant(db, "g-2") is not None
 
 
-def test_mantle_s_grant_routes_change_no_authority_while_the_ledger_is_installed():
+def test_a_key_route_names_origin_s_page_while_the_ledger_is_installed():
     from fastapi import HTTPException
 
     from mantle.routers import grants_router
@@ -180,20 +180,14 @@ def test_mantle_s_grant_routes_change_no_authority_while_the_ledger_is_installed
     reach_journal.install(lambda *a, **k: None)
     try:
         with pytest.raises(HTTPException) as refused:
-            grants_router.authority_changes_are_made_at_origin()
+            grants_router.keys_are_minted_at_origin()
         assert refused.value.status_code == 409 and "Origin" in refused.value.detail
     finally:
         reach_journal.uninstall()
-    grants_router.authority_changes_are_made_at_origin()     # no ledger: Mantle alone
+    grants_router.keys_are_minted_at_origin()     # no ledger: Mantle alone
 
 
-@pytest.mark.parametrize("method,path", [
-    ("POST", "/grants"), ("POST", "/grants/claim"), ("POST", "/grants/keys"),
-    ("DELETE", "/grants/keys/{key_id}"), ("POST", "/grants/keys/{key_id}/members"),
-    ("DELETE", "/grants/keys/{key_id}/members/{member_id}"), ("DELETE", "/grants/{grant_id}"),
-    ("POST", "/grants/{grant_id}/accept"),
-])
-def test_every_grant_route_that_changes_authority_carries_the_rule(method, path):
+def _rules_of(method, path):
     from mantle.routers import grants_router
 
     def calls(dep):
@@ -203,10 +197,30 @@ def test_every_grant_route_that_changes_authority_carries_the_rule(method, path)
 
     route = next(r for r in grants_router.router.routes
                  if r.path == path and method in r.methods)
-    # A key route names Origin's key route (John, 2026-11-14); every other, the general rule.
-    rules = {grants_router.authority_changes_are_made_at_origin,
-             grants_router.keys_are_minted_at_origin}
-    assert rules & set(calls(route.dependant))
+    return set(calls(route.dependant))
+
+
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/grants/keys"), ("DELETE", "/grants/keys/{key_id}"),
+    ("POST", "/grants/keys/{key_id}/members"),
+    ("DELETE", "/grants/keys/{key_id}/members/{member_id}"),
+])
+def test_every_key_route_carries_origin_s_key_rule(method, path):
+    from mantle.routers import grants_router
+
+    assert grants_router.keys_are_minted_at_origin in _rules_of(method, path)
+
+
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/grants"), ("POST", "/grants/claim"), ("DELETE", "/grants/{grant_id}"),
+    ("POST", "/grants/{grant_id}/accept"),
+])
+def test_a_grant_is_written_here_with_an_authority_named(method, path):
+    """B-4991: grants are written and decided in Mantle; the authority co-signs each under the
+    ledger's mode (tests/test_grants_are_managed_through_mcp.py)."""
+    from mantle.routers import grants_router
+
+    assert grants_router.keys_are_minted_at_origin not in _rules_of(method, path)
 
 
 def test_mantle_s_entry_hash_is_origin_s():
@@ -280,3 +294,25 @@ def test_the_operator_s_link_entry_for_a_missing_link_makes_nothing(db):
                              "propagate": None}, kind_of="operator")
     assert authority_ledger.apply_remote(db, Feed([e1])) == 0
     assert not la.get_edge(db, "C", "X")
+
+
+def test_a_key_member_s_name_is_applied_with_it_and_held_as_the_key_s_role(db):
+    """A key member named at the mint gives the key that role on its resource: the grant applied
+    here carries the name, so the queue reads it as one of the key's roles; its revocation keeps it."""
+    from types import SimpleNamespace
+
+    from mantle.services import grant_key_service, work_queue
+    member = {**_grant_body("m-1", actions=("read", "update")), "grantee_id": "k-1",
+              "grantee_type": "grant", "name": "role-triage"}
+    own = {**_grant_body("g-alice", actions=("read", "update", "admin")), "grantee_id": "alice"}
+    e0 = _entry(1, GENESIS, own)
+    e1 = _entry(2, e0["entry_hash"], _key_body(), kind_of="origin_page")
+    e2 = _entry(3, e1["entry_hash"], member, kind_of="origin_page")
+    assert authority_ledger.apply_remote(db, Feed([e0, e1, e2])) == 3
+    held = grant_key_service.resolve(db, grant_key_service.authenticate(db, "agk_t"))
+    assert [g.name for g in held] == ["role-triage"]
+    auth = SimpleNamespace(principal_type="grant_key", grants=held)
+    assert work_queue.roles_held(db, auth, "C1") == {"role-triage"}
+    e3 = _entry(4, e2["entry_hash"], {**member, "state": "revoked"}, kind_of="origin_page")
+    assert authority_ledger.apply_remote(db, Feed([e0, e1, e2, e3])) == 1
+    assert la.get_grant_by_id(db, "m-1").name == "role-triage"

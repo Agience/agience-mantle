@@ -1,5 +1,4 @@
 # ---------------------------------------------------------------------------
-# Copyright (c) 2026 Ikailo Inc.  Licensed under the Apache License, Version 2.0.
 # ---------------------------------------------------------------------------
 
 """A collection's frame, and the proximity digest taken off it.

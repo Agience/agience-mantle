@@ -62,7 +62,7 @@ def test_live_fingerprint_tracks_the_installed_set():
 # ── the gate ────────────────────────────────────────────────────────────────────────────────────
 
 def test_an_unindexed_store_is_not_a_mismatch(monkeypatch):
-    monkeypatch.setattr(anchor_store, "indexed_geometry", lambda: None)
+    monkeypatch.setattr(anchor_store, "indexed_geometry", lambda *_: None)
     _install(_set(5))
     anchor_store.require_live_anchorset()               # must not raise
 
@@ -70,7 +70,7 @@ def test_an_unindexed_store_is_not_a_mismatch(monkeypatch):
 def test_the_same_set_passes(monkeypatch):
     a = _set(5)
     _install(a)
-    monkeypatch.setattr(anchor_store, "indexed_geometry", lambda: {
+    monkeypatch.setattr(anchor_store, "indexed_geometry", lambda *_: {
         "fingerprint": anchorset_fingerprint(a), "model_id": MODEL, "dim": 8, "anchors": 5})
     anchor_store.require_live_anchorset()
 
@@ -80,7 +80,7 @@ def test_growth_within_one_space_warns_and_still_serves(monkeypatch, caplog):
     would take the arm down for cells that are still perfectly readable."""
     was = _set(5)
     _install(_set(9))                                   # same model + dim, more anchors
-    monkeypatch.setattr(anchor_store, "indexed_geometry", lambda: {
+    monkeypatch.setattr(anchor_store, "indexed_geometry", lambda *_: {
         "fingerprint": anchorset_fingerprint(was), "model_id": MODEL, "dim": 8, "anchors": 5})
 
     with caplog.at_level("WARNING"):
@@ -96,7 +96,7 @@ def test_growth_within_one_space_warns_and_still_serves(monkeypatch, caplog):
 def test_a_different_width_refuses(monkeypatch):
     was = _set(5, dim=8)
     _install(_set(5, dim=32))
-    monkeypatch.setattr(anchor_store, "indexed_geometry", lambda: {
+    monkeypatch.setattr(anchor_store, "indexed_geometry", lambda *_: {
         "fingerprint": anchorset_fingerprint(was), "model_id": MODEL, "dim": 8, "anchors": 5})
     with pytest.raises(AnchorSetDiverged) as e:
         anchor_store.require_live_anchorset()
@@ -106,7 +106,7 @@ def test_a_different_width_refuses(monkeypatch):
 def test_a_different_model_refuses(monkeypatch):
     was = _set(5, model="hf:other@2.0")
     _install(_set(5))
-    monkeypatch.setattr(anchor_store, "indexed_geometry", lambda: {
+    monkeypatch.setattr(anchor_store, "indexed_geometry", lambda *_: {
         "fingerprint": anchorset_fingerprint(was), "model_id": "hf:other@2.0",
         "dim": 8, "anchors": 5})
     with pytest.raises(AnchorSetDiverged):
@@ -126,7 +126,7 @@ def test_the_indexer_records_the_geometry_it_writes_under(monkeypatch):
     a = _set(5)
     _install(a)
     recorded: list = []
-    monkeypatch.setattr(anchor_store, "indexed_geometry", lambda: None)
+    monkeypatch.setattr(anchor_store, "indexed_geometry", lambda *_: None)
     monkeypatch.setattr(anchor_store, "record_indexed_geometry", recorded.append)
 
     idx = MantleIndexer(

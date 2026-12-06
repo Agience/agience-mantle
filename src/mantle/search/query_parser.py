@@ -31,7 +31,7 @@ a word the resolver cannot resolve, and that gap is exactly the class of bug bei
 `STANDARD_FIELDS` was such a list, read by nothing, naming `state`, a field the retrieval path
 refuses.
 
-Anything else keeps its colon and stays a term, so `https://example.com`, `3:30`, `C:\\Users\\example`
+Anything else keeps its colon and stays a term, so `https://example.com`, `3:30`, `C:/example`
 and `16:9` are ordinary searches rather than 400s. The cost is that a typo — `titel:foo` — is a
 search term that finds nothing instead of an error naming it; see `field_filters` for why that
 trade is taken and why there is no did-you-mean here.
@@ -354,8 +354,8 @@ class QueryParser:
         
         field, rest = parts
 
-        # Validate field name
-        if not field or not field.replace("_", "").isalnum():
+        # Validate field name: a word, or `context.<key>` (dotted)
+        if not field or not field.replace("_", "").replace(".", "").isalnum():
             return None, 0
 
         # And it must be a field the resolver knows. Asked, never listed here — see the

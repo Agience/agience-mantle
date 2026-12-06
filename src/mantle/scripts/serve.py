@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run the Mantle service. The `mantle-serve` console script.
 
-    mantle-serve                                  # 0.0.0.0:8081
+    mantle-serve                                  # 127.0.0.1:8081, this machine only
     mantle-serve --port 9000 --reload             # development
-    python -m mantle.scripts.serve --host 127.0.0.1
+    mantle-serve --host 0.0.0.0                   # reachable from the network: an explicit choice
 
 An install should yield a command. Without this, `pip install agience-mantle[service]` produces a
 package whose consumer must already know the ASGI path (`mantle.main:app`), the port the rest of
@@ -13,7 +13,11 @@ travel with it.
 
 This is a thin wrapper and stays one: every flag below maps to a uvicorn parameter of the same
 name, and anything uvicorn offers that is not here is still reachable by invoking uvicorn
-directly. `uvicorn mantle.main:app --host 0.0.0.0 --port 8081` remains exactly equivalent.
+directly. `uvicorn mantle.main:app --host 127.0.0.1 --port 8081` remains exactly equivalent.
+
+It listens on loopback unless told otherwise. A local shard holds a person's own data, and one
+reachable from every network the machine joins should be a choice made with `--host`, not a
+default nobody chose.
 
 `KEYS_DIR` must hold a keyset before this will boot — `main.py`'s lifespan loads key material
 off disk and refuses to invent it. `mantle-init-keys` writes a throwaway one for development.
@@ -23,11 +27,15 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from pathlib import Path
 
 #: The port the rest of the platform addresses this service on (every `MANTLE_URI` default, and
 #: what a reverse proxy in front of a node is pointed at). A different default here would make the
 #: package's own default disagree with where the rest of the platform looks for Mantle.
 _DEFAULT_PORT = 8081
+
+#: Loopback: a shard listens beyond this machine only when `--host` says so.
+DEFAULT_HOST = "127.0.0.1"
 
 #: How long uvicorn waits for in-flight requests before dropping them on shutdown, so a supervised
 #: restart and a local Ctrl-C behave the same way.
@@ -41,7 +49,9 @@ def main(argv: list | None = None) -> int:
         epilog="KEYS_DIR and MANTLE_LATTICE_PATH configure the keyset and the store; "
                "see `mantle-init-keys` for a development keyset.",
     )
-    parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: %(default)s).")
+    parser.add_argument("--host", default=DEFAULT_HOST,
+                        help="Bind address (default: %(default)s, this machine only; 0.0.0.0 listens on every "
+                             "interface).")
     parser.add_argument("--port", type=int, default=_DEFAULT_PORT,
                         help="Bind port (default: %(default)s).")
     parser.add_argument("--workers", type=int, default=None,
@@ -117,10 +127,62 @@ def main(argv: list | None = None) -> int:
     if args.log_level:
         options["log_level"] = args.log_level
 
+    # Everything the node writes (the lattice and its WAL, cas/, a minted key) is its owner's
+    # alone: 0600 files and 0700 directories, whatever umask the shell started with.
+    if os.name != "nt":
+        os.umask(0o077)
+
+    # A second server on the same store says so in one line and exits, instead of starting a
+    # full lifespan beside the first. The `.env` is read first, as the app reads it, so the store
+    # checked is the one the app would open.
+    import mantle
+    from mantle import config
+    from mantle.services import server_lock
+
+    config.load_env(Path(mantle.__file__).resolve().parent.parent)
+    # The lock is taken here, in this process, and held until it exits: a check that let it go
+    # again would race a server starting meanwhile. Workers and a reloaded child are this
+    # process's children, and start under the lock it holds for them.
+    try:
+        server_lock.hold()
+    except RuntimeError:
+        print("mantle-serve: already running: another server holds %s; not starting a second one."
+              % server_lock.default_path(), file=sys.stderr)
+        return 3
+    os.environ[server_lock.PARENT_SETTING] = str(os.getpid())
+
+    # A store a newer release has upgraded is refused here, in one line naming that release,
+    # before uvicorn starts a lifespan that would fail on it.
+    refused = _store_too_new()
+    if refused:
+        print("mantle-serve: %s" % refused, file=sys.stderr)
+        return 2
+
     # The import STRING, not the app object: uvicorn needs a target it can re-import in a child
     # process, and passing the object silently disables both --reload and --workers.
     uvicorn.run("mantle.main:app", **options)
     return 0
+
+
+def _store_too_new() -> str:
+    """Why the store the app would open is too new for this release; empty when it is not, or
+    when there is no store yet."""
+    import sqlite3
+
+    from mantle.db import lattice_api, schema
+
+    path = os.path.abspath(os.path.expanduser(
+        os.getenv("MANTLE_LATTICE_PATH", str(lattice_api.DEFAULT_LATTICE_PATH))))
+    if not os.path.exists(path):
+        return ""
+    conn = sqlite3.connect("file:%s?mode=ro" % Path(path).as_posix(), uri=True)
+    try:
+        schema.refuse_if_too_new(conn)
+    except schema.StoreTooNew as exc:
+        return str(exc)
+    finally:
+        conn.close()
+    return ""
 
 
 if __name__ == "__main__":

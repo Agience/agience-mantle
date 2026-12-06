@@ -278,6 +278,28 @@ def test_a_deny_on_a_vanished_artifact_still_withholds_its_delete(store):
     assert ev._event_visible_to(_auth(), gone, _access(store, _auth())) is False
 
 
+def test_a_deny_on_a_vanished_artifact_s_parent_withholds_its_delete(store):
+    """B-5310: the artifact's row and edges are gone, and a deny sits on its parent, inside a
+    workspace the caller may read. The delete names that parent as its container, and the deny
+    withholds it: diamond's deny side names the parent, and nothing above the deny."""
+    lattice_api.create_artifact(store, Artifact(
+        id="sub", root_id="sub", collection_id=WORKSPACE, name="sub", content="",
+        created_by=OWNER, modified_by=OWNER))
+    lattice_api.add_artifact_to_collection(store, WORKSPACE, "sub")
+    lattice_api.create_artifact(store, Artifact(
+        id="gone", root_id="gone", collection_id="sub", name="gone", content="",
+        created_by=OWNER, modified_by=OWNER))
+    lattice_api.add_artifact_to_collection(store, "sub", "gone")
+    _grant(store, "g-ws", WORKSPACE)
+    lattice_api.delete_artifact(store, "gone")
+    deleted = _event(artifact_id="gone", container_id="sub", name="artifact.deleted")
+    assert ev._event_visible_to(_auth(), deleted, _access(store, _auth())) is True, "readable before the deny"
+    _grant(store, "g-deny-sub", "sub", effect="deny")
+    assert ev._event_visible_to(_auth(), deleted, _access(store, _auth())) is False
+    assert ev._read_denied(_auth(), "sub", store) is True, "the deny side names the parent"
+    assert ev._read_denied(_auth(), WORKSPACE, store) is False, "and nothing above the deny"
+
+
 def test_the_fallback_never_answers_for_an_artifact_the_store_knows(store):
     """The narrowing, stated directly: with the artifact present, the container is not consulted
     at all — which is what stops the fallback from being a second grant."""

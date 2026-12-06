@@ -26,9 +26,11 @@ import hashlib
 import logging
 import os
 import shutil
-import tempfile
 import threading
+import time
 from typing import Callable, Dict, Iterable, Optional, Tuple
+
+from mantle.atomic_file import write_atomic
 
 _log = logging.getLogger(__name__)
 
@@ -188,7 +190,7 @@ class FileContentCache:
         decision an operator makes deliberately, not a side effect of reading.
 
         `is_durable(ref) -> bool` proves an object exists in the durable tier. Required for the
-        disk-floor eviction in `_ensure_free` to run at all — without it nothing is evicted, because
+        disk-floor eviction in `evict_to_floor` to run at all — without it nothing is evicted, because
         this class cannot otherwise tell a re-fetchable blob from the only copy. `TieredContentStore`
         wires it from its remote."""
         if key is None:
@@ -214,8 +216,10 @@ class FileContentCache:
         self._lock = threading.Lock()
         self.stats: Dict[str, int] = {"hit": 0, "miss": 0, "corrupt": 0, "key_mismatch": 0,
                                       "put": 0, "evicted": 0, "rekeyed": 0, "rekey_failed": 0,
-                                      "previous_key_reads": 0}
+                                      "previous_key_reads": 0, "scans": 0}
         self.tiers: Dict[str, int] = {}
+        # Until when the floor is not scanned again after a pass that freed nothing.
+        self._floor_idle_until = 0.0
         os.makedirs(self.root, exist_ok=True)
 
     # ── layout ───────────────────────────────────────────────────────────────
@@ -231,6 +235,20 @@ class FileContentCache:
             return os.path.exists(self.path_of(ref))
         except ValueError:
             return False
+
+    def plain_size(self, ref: str) -> Optional[int]:
+        """The plaintext length of the object under `ref`, from its size on disk, without reading
+        or decrypting it. None when the object is not here or is too short to be a ciphertext.
+
+        Exact, not an estimate: every object is `nonce || ciphertext || tag`, and AES-GCM
+        ciphertext is as long as its plaintext, so the plaintext is the file less the nonce and
+        tag. That holds for every key era. The bytes are not verified; `get` is the read that
+        does that."""
+        try:
+            n = os.path.getsize(self.path_of(ref))
+        except (OSError, ValueError):
+            return None
+        return n - _MIN_BLOB_BYTES if n >= _MIN_BLOB_BYTES else None
 
     # ── read ─────────────────────────────────────────────────────────────────
     def get(self, ref: str, *, collection: str) -> bytes:
@@ -313,7 +331,7 @@ class FileContentCache:
         # and content is durable in S3 / re-ingestable, so it costs a re-fetch, never loss.
         _floor = _min_free_bytes()
         if _floor:
-            self._ensure_free(_floor + len(plaintext))
+            self.evict_to_floor(_floor + len(plaintext))
         self._atomic_write(p, self._encrypt(plaintext, ref))
         with self._lock:
             self.stats["put"] += 1
@@ -326,34 +344,46 @@ class FileContentCache:
         recoverable, but it would count as corruption when it was only interruption.
 
         Shared with the re-key path, where atomicity matters even more: a torn rewrite there would
-        destroy a readable legacy object to produce an unreadable shared-key one."""
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(blob)
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        destroy a readable legacy object to produce an unreadable shared-key one. The write is
+        fsync'd before the store call that wrote it returns (after its write lock is released:
+        `atomic_file`), so a blob whose vertex row is committed survives a power cut."""
+        write_atomic(path, blob)
 
     # ── bounded cache: LRU eviction to a free-space floor ──────────────────────
-    def _ensure_free(self, need_free_bytes: int) -> int:
-        """Evict least-recently-used blobs until at least `need_free_bytes` are free on the cache
-        volume. Returns the count evicted. Runs only when the volume is below the floor; then frees
-        a little extra (to ~1.25× the floor) so subsequent writes do not immediately re-scan.
+    #: How long a pass that freed nothing keeps the next ones from scanning again. A pass reads
+    #: every object's metadata and asks the remote about each candidate, so with nothing
+    #: provably durable every write would repeat that whole cost for the same answer. A
+    #: promotion ends the wait at once (`durable_changed`), since it is what makes an object
+    #: evictable.
+    FLOOR_BACKOFF_S = 60.0
 
-        LRU by access time (falls back to mtime). Only evicts an object `_is_durable` confirms
-        exists in the remote tier; without that oracle nothing is evicted, because this cache
-        cannot otherwise tell a re-fetchable blob from the only copy."""
+    def durable_changed(self) -> None:
+        """Something became durable in the remote tier: the next write below the floor scans."""
+        self._floor_idle_until = 0.0
+
+    def evict_to_floor(self, min_free_bytes: int, *, limit: Optional[int] = None) -> Dict[str, object]:
+        """Evict least-recently-used objects until the cache volume has ``min_free_bytes`` free:
+        the one eviction routine, for a write (`put`) and for the drain
+        (`TieredContentStore.evict_for_space`). Returns ``{"evicted", "errors", "free_before",
+        "free", "reason"}``.
+
+        Runs only when the volume is below the floor; then frees a little extra (to ~1.25x the
+        floor) so the next writes do not scan again at once. LRU by access time (mtime when the
+        filesystem keeps none). Only an object `_is_durable` confirms in the remote tier is
+        evicted; without that oracle nothing is, because this cache cannot otherwise tell a
+        re-fetchable object from the only copy. ``limit`` bounds the objects asked about in one
+        pass. A pass that frees nothing backs off for `FLOOR_BACKOFF_S`, or until
+        `durable_changed`."""
+        out: Dict[str, object] = {"evicted": 0, "errors": 0, "free_before": None, "free": None,
+                                  "reason": None}
         try:
-            if shutil.disk_usage(self.root).free >= need_free_bytes:
-                return 0
+            free = shutil.disk_usage(self.root).free
         except OSError:
-            return 0
+            out["reason"] = "free space unreadable"
+            return out
+        out["free_before"] = out["free"] = free
+        if free >= min_free_bytes:
+            return out
         if self._is_durable is None:
             _log.warning(
                 "content cache: %s is below its free-space floor, but NOTHING WAS EVICTED — this "
@@ -361,9 +391,16 @@ class FileContentCache:
                 "only copy. The floor is UNENFORCED. Wire a remote tier (TieredContentStore does "
                 "this automatically) or accept an unbounded cache; deleting on a guess is not an "
                 "option.", self.root)
-            return 0
-        target = int(need_free_bytes * 1.25)
+            out["reason"] = "no durability oracle (never evict the only copy)"
+            return out
+        if time.monotonic() < self._floor_idle_until:
+            out["reason"] = "backing off: the last pass freed nothing"
+            return out
+
+        target = int(min_free_bytes * 1.25)
         entries = []
+        with self._lock:
+            self.stats["scans"] += 1
         try:
             for aa in os.scandir(self.root):
                 if not aa.is_dir():
@@ -372,6 +409,8 @@ class FileContentCache:
                     if not bb.is_dir():
                         continue
                     for f in os.scandir(bb.path):
+                        if len(f.name) != 64:
+                            continue                  # mkstemp leftovers etc. — not CAS objects
                         try:
                             st = f.stat()
                             entries.append((st.st_atime or st.st_mtime, f.path))
@@ -379,31 +418,37 @@ class FileContentCache:
                             continue
         except OSError:
             pass
-        entries.sort(key=lambda e: e[0])          # oldest access first
-        evicted = 0
+        entries.sort(key=lambda e: e[0])              # oldest access first
+        asked = 0
         for _t, path in entries:
             try:
                 if shutil.disk_usage(self.root).free >= target:
                     break
             except OSError:
                 break
-            fn = os.path.basename(path)
-            if len(fn) != 64:
-                continue                          # mkstemp leftovers etc. — not CAS objects
+            if limit is not None and asked >= limit:
+                break
+            asked += 1
             try:
-                if not self._is_durable(CAS_PREFIX + fn):
-                    continue                      # the only copy stays, always
+                if not self._is_durable(CAS_PREFIX + os.path.basename(path)):
+                    continue                          # the only copy stays, always
             except Exception:
-                continue                          # can't prove it's durable → keep it
+                continue                              # can't prove it's durable → keep it
             try:
                 os.unlink(path)
-                evicted += 1
+                out["evicted"] = int(out["evicted"]) + 1
             except OSError:
-                continue
-        if evicted:
+                out["errors"] = int(out["errors"]) + 1
+        if out["evicted"]:
             with self._lock:
-                self.stats["evicted"] = self.stats.get("evicted", 0) + evicted
-        return evicted
+                self.stats["evicted"] = self.stats.get("evicted", 0) + int(out["evicted"])
+        else:
+            self._floor_idle_until = time.monotonic() + self.FLOOR_BACKOFF_S
+        try:
+            out["free"] = shutil.disk_usage(self.root).free
+        except OSError:
+            pass
+        return out
 
     # ── crypto ───────────────────────────────────────────────────────────────
     def _encrypt(self, plain: bytes, ref: str) -> bytes:

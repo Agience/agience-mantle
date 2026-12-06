@@ -150,12 +150,45 @@ def test_acking_without_naming_a_cursor_acks_what_was_sent(store):
     assert ev._persist_cursor(store, socket, None, _auth("u-1")).to_dict() == {"node-a": 9}
 
 
-def test_an_ack_merges_rather_than_replaces(store):
-    """A client acking one origin must not drop this socket's progress on another."""
+def test_an_ack_stores_the_cursor_the_client_named_not_the_served_one(store):
+    """Sent up to 100, acked 50, then a crash: 51 to 100 must come again on reconnect."""
     sub = _sub(store, owner="u-1")
-    socket = _socket_sub(durable_id=sub.id, cursor=event_bus.Cursor.of({"node-a": 5}))
-    merged = ev._persist_cursor(store, socket, "node-b:2", _auth("u-1"))
-    assert merged.to_dict() == {"node-a": 5, "node-b": 2}
+    socket = _socket_sub(durable_id=sub.id, cursor=event_bus.Cursor.of({"o": 100}))
+    socket.in_step = True        # its replay read the log to the end, so the client's cursor counts
+    acked = ev._persist_cursor(store, socket, "o:50", _auth("u-1"))
+    assert acked.to_dict() == {"o": 50}
+    assert load_subscription(store, sub.id).cursor.to_dict() == {"o": 50}
+
+
+def test_an_origin_the_ack_leaves_out_keeps_its_stored_position(store):
+    """Acking one origin neither drops the stored progress on another nor raises it to the served."""
+    sub = _sub(store, owner="u-1")
+    socket = _socket_sub(durable_id=sub.id, cursor=event_bus.Cursor.of({"node-a": 3}))
+    ev._persist_cursor(store, socket, None, _auth("u-1"))
+    socket.cursor = event_bus.Cursor.of({"node-a": 9, "node-b": 4})
+    socket.in_step = True
+    acked = ev._persist_cursor(store, socket, "node-b:2", _auth("u-1"))
+    assert acked.to_dict() == {"node-a": 3, "node-b": 2}
+    assert load_subscription(store, sub.id).cursor.to_dict() == {"node-a": 3, "node-b": 2}
+
+
+def test_an_older_ack_never_moves_the_stored_cursor_back(store):
+    sub = _sub(store, owner="u-1")
+    socket = _socket_sub(durable_id=sub.id, cursor=event_bus.Cursor.of({"o": 100}))
+    socket.in_step = True        # its replay read the log to the end, so the client's cursor counts
+    ev._persist_cursor(store, socket, "o:60", _auth("u-1"))
+    ev._persist_cursor(store, socket, "o:40", _auth("u-1"))
+    assert load_subscription(store, sub.id).cursor.to_dict() == {"o": 60}
+
+
+def test_out_of_step_a_named_cursor_is_held_to_the_served_position(store):
+    """Past a gap the client may name a live event's cursor; the gap is not stored as delivered."""
+    sub = _sub(store, owner="u-1")
+    socket = _socket_sub(durable_id=sub.id, cursor=event_bus.Cursor.of({"o": 40}))
+    socket.in_step = False
+    assert ev._persist_cursor(store, socket, "o:90", _auth("u-1")).to_dict() == {"o": 40}
+    assert ev._persist_cursor(store, socket, "o:30", _auth("u-1")).to_dict() == {"o": 40}
+    assert load_subscription(store, sub.id).cursor.to_dict() == {"o": 40}
 
 
 # ---------------------------------------------------------------------------

@@ -14,6 +14,8 @@ Encryption: the stored bytes are ciphertext; only a holder of the content key re
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
 import re
 import time as _time
 from pathlib import Path
@@ -22,6 +24,41 @@ from typing import Optional, Tuple
 from cryptography.fernet import Fernet, MultiFernet
 
 CAS_PREFIX = "cas/"
+
+_log = logging.getLogger(__name__)
+
+#: The largest body that can be stored whole: AES-GCM accepts at most 2**31 - 1 bytes per message,
+#: and content is encrypted in one envelope, so this is where a write stops being possible rather
+#: than merely large.
+MAX_CONTENT_BYTES = 2 ** 31 - 1
+
+
+def max_content_bytes() -> int:
+    """The largest body this node accepts, in bytes.
+
+    Reads `MANTLE_MAX_CONTENT_BYTES` and defaults to the cipher bound, so a node with nothing
+    configured accepts whatever AES-GCM can encrypt in one envelope. The operator-settable value
+    is what puts a smaller ceiling between "fine" and two gigabytes buffered in RAM. It governs
+    `PUT /artifacts/{id}/content`, inline create bodies and OCI blob ingest alike.
+
+    The configured value is clamped, not trusted. Above the cipher bound it cannot be honoured, so
+    it is clamped down, and a non-integer or non-positive value falls back to the cipher bound with
+    a warning rather than failing the node on a config typo. Read at call time, not at import.
+    """
+    raw = (os.getenv("MANTLE_MAX_CONTENT_BYTES", "") or "").strip()
+    if not raw:
+        return MAX_CONTENT_BYTES
+    try:
+        want = int(raw)
+    except ValueError:
+        _log.warning("MANTLE_MAX_CONTENT_BYTES=%r is not an integer — using the cipher bound %d",
+                     raw, MAX_CONTENT_BYTES)
+        return MAX_CONTENT_BYTES
+    if want <= 0:
+        _log.warning("MANTLE_MAX_CONTENT_BYTES=%d is not positive — using the cipher bound %d",
+                     want, MAX_CONTENT_BYTES)
+        return MAX_CONTENT_BYTES
+    return min(want, MAX_CONTENT_BYTES)
 
 
 class ContentKeyMissing(RuntimeError):
@@ -115,9 +152,9 @@ def _content_key(keys_dir: Path, *, create: bool = False) -> MultiFernet:
                 f"Refusing to create it and bootstrap a key, which would partition this node."
             )
         key = Fernet.generate_key()
+        from mantle.key_files import write_secret
         try:
-            with open(kp, "xb") as fh:          # exclusive: loser re-reads rather than clobbering
-                fh.write(key)
+            write_secret(kp, key, exclusive=True)  # 0600; exclusive: loser re-reads, never clobbers
         except FileExistsError:
             pass                                # another thread won the race; fall through and read
     keys = [Fernet(kp.read_bytes().strip())]                 # primary (encrypt) first
@@ -165,7 +202,19 @@ def _put_wants_collection(content_store) -> bool:
 def put_content(content_store, keys_dir, data: bytes, *, collection: str | None = None) -> Tuple[str, int]:
     """Store content-addressed in the content store. Returns (content_ref, size).
 
-    Idempotent: identical content is written once.
+    Idempotent: identical content is written once. `store_content` is the same write and also
+    says whether it wrote.
+    """
+    ref, size, _stored = store_content(content_store, keys_dir, data, collection=collection)
+    return ref, size
+
+
+def store_content(content_store, keys_dir, data: bytes, *,
+                  collection: str | None = None) -> Tuple[str, int, bool]:
+    """Store content-addressed in the content store. Returns (content_ref, size, stored).
+
+    Idempotent: identical content is written once, and `stored` is False when the store already
+    held it. The store's own `exists` is asked once, here, and its errors are not hidden.
 
     `collection` is required by the stores that take it: `mantle/oci/__init__.py` states the
     mapping — repository is a collection — and this is where it is supplied: an image's blobs name
@@ -190,7 +239,7 @@ def put_content(content_store, keys_dir, data: bytes, *, collection: str | None 
     """
     ref = content_ref(data)
     if content_store.exists(ref):
-        return ref, len(data)
+        return ref, len(data), False
 
     if _put_wants_collection(content_store):
         if not collection:
@@ -200,12 +249,23 @@ def put_content(content_store, keys_dir, data: bytes, *, collection: str | None 
                 "collection_id (for federated content) — guessing one here would be an "
                 "authorization decision taken by accident." % ref)
         content_store.put(ref, data, collection=collection)
-        return ref, len(data)
+        return ref, len(data), True
 
     # The caller-encrypts shape. The ONLY caller allowed to bootstrap: a write on a provisioned node
     # may legitimately mint the first key. Still refuses if the keys dir is absent.
     content_store.put(ref, _content_key(keys_dir, create=True).encrypt(data))
-    return ref, len(data)
+    return ref, len(data), True
+
+
+def content_size(content_store, ref: str) -> Optional[int]:
+    """The plaintext length of `ref` if the store can tell it without reading the content, else
+    None. A store answers through its own `plain_size(ref)`; a store without one, or one that does
+    not hold the object locally, answers None, and the caller reads the content to learn its size.
+    Nothing is decrypted or verified here."""
+    size_of = getattr(content_store, "plain_size", None)
+    if size_of is None:
+        return None
+    return size_of(ref)
 
 
 _CAS_HEX = re.compile(r"^[0-9a-f]{64}$")

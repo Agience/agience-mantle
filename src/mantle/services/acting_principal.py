@@ -86,7 +86,7 @@ class KeyCustodyDenied(PermissionError):
 class AddSealPending(KeyCustodyDenied):
     """An Add-only write into a collection with no Add seal bound to its collection key yet: no
     reader has opened it since this node started (or since the seal was changed). Refused, and
-    the sender is told to try again later (John, 2026-11-03); the API answers 503 with a
+    the sender is told to try again later; the API answers 503 with a
     `Retry-After`."""
 
 
@@ -215,6 +215,12 @@ class ActingPrincipal:
     #: here. See :class:`ForwardedCredential`. Excluded from repr and equality.
     credential: Optional[ForwardedCredential] = field(default=None, repr=False, compare=False)
 
+    #: A grant key's own token, when a grant key acts: shown to Origin's authority ledger alone,
+    #: which co-signs the key's changes to reach by what the key carries. Never a credential for a
+    #: key-share release. Excluded from repr and equality.
+    key_credential: Optional[ForwardedCredential] = field(default=None, repr=False,
+                                                          compare=False)
+
     def __post_init__(self) -> None:
         if not self.principal_id:
             raise ValueError("ActingPrincipal.principal_id is required")
@@ -271,7 +277,8 @@ def _job_reach(auth) -> tuple:
     return tuple(str(r) for r in reach) if isinstance(reach, tuple) else ()
 
 
-def acting_from_auth(auth, credential: Optional[ForwardedCredential] = None) -> ActingPrincipal:
+def acting_from_auth(auth, credential: Optional[ForwardedCredential] = None, *,
+                     key_credential: Optional[ForwardedCredential] = None) -> ActingPrincipal:
     """Build an :class:`ActingPrincipal` from an ``AuthContext``.
 
     Reads the delegation chain ``resolve_auth`` already unpacked. Kept here rather
@@ -307,6 +314,7 @@ def acting_from_auth(auth, credential: Optional[ForwardedCredential] = None) -> 
         job_reach=_job_reach(auth),
         source="request",
         credential=credential,
+        key_credential=key_credential if principal_type == "grant_key" else None,
     )
 
 
@@ -332,10 +340,13 @@ def acting_as(
     provisioned at their first sign-in), keeps that credential: what it does is done on the
     person's authority, not the platform's.
     """
+    outer = _acting.get()
     if credential is None:
-        outer = _acting.get()
         if outer is not None and outer.principal_id == principal_id and outer.credential:
             credential = outer.credential
+    # The same grant key acting again keeps its token for the ledger.
+    key_credential = (outer.key_credential if outer is not None and principal_type == "grant_key"
+                      and outer.principal_id == principal_id else None)
     principal = ActingPrincipal(
         principal_id=principal_id,
         principal_type=principal_type,
@@ -346,6 +357,7 @@ def acting_as(
         narrowed=narrowed,
         source=source,
         credential=credential,
+        key_credential=key_credential,
     )
     token = _acting.set(principal)
     try:

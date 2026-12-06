@@ -38,8 +38,12 @@ def no_uvicorn(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def clean_backplane_env(monkeypatch):
+    """Each name absent, and absent again after the test: `main()` publishes `MANTLE_WORKERS` into
+    `os.environ` itself, and a `delenv` of a name already absent records nothing to restore, so the
+    count would outlive the test and reach every server a later test starts."""
     for name in ("MANTLE_WORKERS", "MANTLE_BACKPLANE_KIND", "MANTLE_BACKPLANE_URI"):
-        monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
 
 
 def test_multi_worker_without_backplane_refuses_before_uvicorn(no_uvicorn, capsys):

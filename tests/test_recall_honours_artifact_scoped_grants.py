@@ -185,7 +185,7 @@ class _FakeLightCone:
     reachable through action-permitted containment and context edges. So an
     artifact-scoped grant on ``art-shared`` yields ``{art-shared}``, while a
     collection-scoped grant on ``col-bob`` yields the collection id and — via
-    ``list_origin_descendants`` — every artifact filed under it. Both shapes are
+    ``list_cone_descendants`` — every artifact filed under it. Both shapes are
     exercised below.
     """
 

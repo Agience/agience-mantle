@@ -42,22 +42,26 @@ def _run(*, origin_parent, may_delete, cascade=True, others=0):
         patch.object(ws_svc.store, "get_origin_parent", return_value=origin_parent),
         patch.object(ws_svc, "_may_delete_artifact", return_value=may_delete) as asked,
         patch.object(ws_svc.store, "count_other_containers_for_root", return_value=others),
-        patch.object(ws_svc.store, "delete_artifacts_by_root") as destroy,
-        patch.object(ws_svc.store, "remove_all_edges_for_root"),
-        patch.object(ws_svc.store, "remove_artifact_from_collection") as evict,
+        patch.object(ws_svc, "erase_artifact", return_value={}) as destroy,
+        patch.object(ws_svc.store, "remove_artifacts_from_collection") as evict,
         patch("mantle.search.ingest.pipeline_unified.delete_artifact_from_index"),
         patch.object(ws_svc, "_emit_event"),
     ):
         counts = ws_svc._delete_or_detach_members(
             db, CONTAINER, "u-1", ROWS, cascade=cascade, auth=MagicMock())
-    return counts, destroy, evict, asked
+    return _members(counts), destroy, evict, asked
+
+
+def _members(counts):
+    """The member counts; what each erase removed is `test_an_erased_artifact_leaves_no_byte_...`'s."""
+    return {k: counts[k] for k in ("detached", "destroyed", "refused")}
 
 
 def test_a_member_rooted_here_is_destroyed_without_being_asked_about():
     """The container IS the origin parent, so the grant is already inherited. Asking would be a
     read that can only say yes."""
     counts, destroy, evict, asked = _run(origin_parent=(CONTAINER, 0), may_delete=False)
-    destroy.assert_any_call(destroy.call_args.args[0], "root-1")
+    assert destroy.call_args.args[1] == "root-1", destroy.call_args
     assert counts == {"detached": 0, "destroyed": 1, "refused": 0}, counts
     assert not asked.called, "a member rooted in this container was re-checked needlessly"
     evict.assert_not_called()
@@ -75,7 +79,7 @@ def test_a_linked_member_the_caller_may_not_delete_is_EVICTED_not_destroyed():
     """The finding, closed. The artifact survives and the caller is told."""
     counts, destroy, evict, asked = _run(origin_parent=("somewhere-else", 0), may_delete=False)
     destroy.assert_not_called()
-    evict.assert_any_call(evict.call_args.args[0], CONTAINER, "root-1")
+    evict.assert_called_once_with(evict.call_args.args[0], CONTAINER, ["root-1"])
     assert counts == {"detached": 0, "destroyed": 0, "refused": 1}, counts
 
 
@@ -94,9 +98,8 @@ def test_an_unreadable_origin_edge_refuses_rather_than_assuming_yes():
     with (
         patch.object(ws_svc.store, "get_origin_parent", side_effect=RuntimeError("edges truncated")),
         patch.object(ws_svc.store, "count_other_containers_for_root", return_value=0),
-        patch.object(ws_svc.store, "delete_artifacts_by_root") as destroy,
-        patch.object(ws_svc.store, "remove_all_edges_for_root"),
-        patch.object(ws_svc.store, "remove_artifact_from_collection"),
+        patch.object(ws_svc, "erase_artifact", return_value={}) as destroy,
+        patch.object(ws_svc.store, "remove_artifacts_from_collection"),
         patch("mantle.search.ingest.pipeline_unified.delete_artifact_from_index"),
         patch.object(ws_svc, "_emit_event"),
     ):

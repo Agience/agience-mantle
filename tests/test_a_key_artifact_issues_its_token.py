@@ -273,3 +273,45 @@ async def test_only_its_creator_s_own_token_issues_a_blank_key(keyed):
         assert refused.value.status_code == 403, caller
         assert "credential" in str(refused.value.detail), refused.value.detail
     assert "token_hash" not in _stored(keyed, blank["id"])
+
+
+async def test_a_key_made_again_while_origin_was_asked_hands_back_the_token_it_stored(keyed):
+    """A Key's create is co-signed. When its own creation edge is written by someone else while
+    Origin is asked, the create is run again, and the token handed back is the one whose hash is
+    stored: the run that commits is the run that issued it."""
+    import threading
+
+    from mantle.db import reach_journal
+    from mantle.services import authority_ledger
+    from mantle.services.acting_principal import ForwardedCredential
+
+    from .test_reach_changes_go_to_origin import FakeOrigin
+
+    _, runs, _, _, _ = await _space(keyed)
+
+    class Racing(FakeOrigin):
+        raced = False
+
+        def submit_entry(self, entry, **kw):
+            if (not self.raced and kw.get("compensates") is None
+                    and entry.get("kind") == "edge.add" and entry.get("src") == runs):
+                self.raced = True
+
+                def write_the_same_edge():
+                    with acting_as(USER, principal_type="user", source="request",
+                                   credential=ForwardedCredential("t")):
+                        keyed.graph.add_edges(
+                            [(entry["src"], entry["dst"], "contains", {"is_origin": 1})])
+                t = threading.Thread(target=write_the_same_edge)
+                t.start()
+                t.join(timeout=10)
+            return super().submit_entry(entry, **kw)
+
+    origin = Racing()
+    reach_journal.install(authority_ledger.Submitter(origin, "record"))
+    with acting_as(USER, principal_type="user", source="request",
+                   credential=ForwardedCredential("t")):
+        out = await _key(keyed, runs, (runs,))
+    assert origin.raced and origin.compensations                    # the first run was withdrawn
+    token = out["issued"]["token_hash"]
+    assert _stored(keyed, out["id"])["token_hash"] == on_create.token_hash(token)

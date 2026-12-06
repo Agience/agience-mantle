@@ -86,7 +86,7 @@ def _descendants(db, la, rid):
 
     `gated_collections` puts collection ids in a set, so expanding a grant to its member artifacts
     adds nothing it can use and costs everything. Measured 2026-08-25 on 71/home: a grant on
-    `stage.0.lexicon` sent `list_origin_descendants` through **1,846,819** containment edges to
+    `stage.0.lexicon` sent `list_cone_descendants` through **1,846,819** containment edges to
     discover which of **70** collections were gated, and raised `EdgesTruncated` above the
     1,000,000-edge cap before returning any of them. That failure reached
     `consolidate_colimit` -> `is_public`, so consolidation could not run at all on a store whose
@@ -180,27 +180,66 @@ def gated_collections(store) -> Set[str]:
     return gated
 
 
-def reachable_collections(store, principal: Optional[str]) -> Set[str]:
-    """A principal's read light-cone as collection ids: every collection its active readable grants
-    reach, directly and by containment. An artifact is reachable by the principal iff its grounding is
-    in this set. An anonymous caller (`principal` falsy) reaches nothing private — only the public top,
-    which needs no grant and is handled by `is_public`."""
+def _resolver(store):
+    """The light cone over `store`: `search.mantle.lightcone.LightConeResolver`, whose one walk is
+    `search.mantle.diamond`. The same answer `services.dependencies.check_access` gives, from the
+    same seeds and the same edges, so no second reading of reach lives here."""
+    from mantle.db.lattice_api import LatticeDatabase
+    from mantle.search.mantle.lightcone import LightConeResolver
+    return LightConeResolver(store if isinstance(store, LatticeDatabase) else _DB(store))
+
+
+def _collection_ids(db) -> List[str]:
+    """Every collection id in the store, read off the vertex table in one indexed statement: the
+    candidates a principal's reach is asked at. Empty when the store has no SQL handle."""
+    try:
+        conn = db.artifacts.db.read()
+        rows = conn.execute("SELECT id FROM vertex WHERE ct = ?",
+                            ("application/vnd.agience.collection+json",))
+        return [str(r[0]) for r in rows]
+    except Exception:                          # noqa: BLE001 — no SQL handle: no candidates
+        return []
+
+
+def reachable_collections(store, principal: Optional[str], *,
+                          principal_type: str = "user") -> Set[str]:
+    """A principal's read light cone at the collections, and at the resources its read grants sit
+    on: every collection the cone holds, and each granted artifact (a one-artifact share). An
+    artifact is reachable by the principal iff its grounding or its own id is in this set.
+
+    Asked of the light cone at those candidates (`LightConeResolver.visible_of`), so a deny above a
+    collection, and a link that does not conduct read, take it out exactly as `check_access`
+    refuses it. An anonymous caller (`principal` falsy) reaches nothing private: only the public
+    top, which needs no grant and is `is_public`'s."""
     if not principal:
         return set()
-    la, db = _api(), _DB(store)
-    out: Set[str] = set()
-    for rid in la.get_active_collection_ids_for_user(db, str(principal)):
-        out.add(str(rid))
-        for did in _descendants(db, la, rid):
-            out.add(str(did))
-    return out
+    r = _resolver(store)
+    allow, _deny = r.seeds(str(principal), principal_type, _READ)
+    if not allow:
+        return set()
+    candidates = set(allow) | set(_collection_ids(_DB(store)))
+    return r.visible_of(str(principal), candidates, _READ, principal_type=principal_type)
+
+
+def granted_resources(store, principal: Optional[str], *,
+                      principal_type: str = "user") -> List[str]:
+    """The resources a principal's read grants sit on that its light cone holds, in id order: what
+    it was granted directly, less what a deny takes away anywhere above. Sorted, so a caller that
+    walks them in turn walks them the same way on every call."""
+    if not principal:
+        return []
+    r = _resolver(store)
+    allow, _deny = r.seeds(str(principal), principal_type, _READ)
+    if not allow:
+        return []
+    return sorted(r.visible_of(str(principal), allow, _READ, principal_type=principal_type))
 
 
 def gated_owner_map(store) -> Dict[str, str]:
     """`{gated_collection_id -> owner principal}`. The owner is the grantee of the collection's Read
     grant (the raw principal — e.g. `private.<p>` → `<p>`), derived from grants alone: never a stored
-    `owner` field and never the `private.` name. Descendants inherit the root's owner. This is what
-    `curate` reports as who holds a private collection; its keys are exactly `gated_collections`.
+    `owner` field and never the `private.` name. Descendants inherit the root's owner. Its keys are
+    exactly `gated_collections`.
 
     Two passes, allow-effect first. The key set has to stay exactly `gated_collections`' — a
     gated collection with no owner would report as unheld — and that set is deliberately
@@ -330,55 +369,25 @@ def backfill_grants_from_flags(store, *, cap: int = 200000) -> Dict[str, int]:
 _INVOKE = "invoke"
 
 
-def invokable_resources(store, principal: Optional[str]) -> Set[str]:
-    """The principal's invoke light-cone: every resource an active, unexpired `can_invoke` grant
-    reaches, directly and by containment — so granting Invoke on a crystal/bundle propagates to the
-    organons it contains (grants propagate; a per-organon ACL would be the pipeline shape).
-
-    Returns the empty set for an anonymous principal, and that is the honest answer: unlike Read there
-    is no public top to fall back on.
-
-    Effect is decided by the one operator, and this one is `allows` — not `carries`. Unlike
-    `gated_collections`, where deny-blindness errs closed, this set IS the authorization: it is
-    what `may_invoke` and `DischargeAuthority.may_discharge` answer from, and actuation fires
-    the world. `d.get("can_invoke")` asked only whether the bit was set, so a `deny`-effect
-    grant carrying `can_invoke` — the exact shape written to say "this principal must never
-    fire this" — authorised discharge. That was 's sharpest sibling, and it failed OPEN.
-
-    Deny is then subtracted rather than merely skipped, so this agrees with `check_access`,
-    where deny is tested first and wins over any allow at any level of the walk. Subtraction
-    only ever removes, so it cannot itself widen: an allow grant on a crystal plus a deny grant
-    on one organon inside it fires everything but that organon."""
-    if not principal:
-        return set()
-    la, db = _api(), _DB(store)
-    out: Set[str] = set()
-    denied: Set[str] = set()
-    for d in la._grant_docs(db, state="active"):
-        rid = d.get("resource_id")
-        if (d.get("grantee_id") != str(principal)
-                or d.get("grantee_type") != "user"
-                or not rid
-                or not la._unexpired(d)):
-            continue
-        mask = _grant_mask(d)
-        if not mask.carries(_INVOKE):
-            continue
-        # `carries` selected the ones that SPEAK about invoke; `is_allow` sorts them into the
-        # two piles. A deny grant's bits name the actions it denies, which is why the bit test
-        # comes first and the effect decides the pile rather than the membership.
-        sink = out if mask.is_allow else denied
-        sink.add(str(rid))
-        for did in _descendants(db, la, rid):
-            sink.add(str(did))
-    return out - denied
-
-
-def may_invoke(store, resource_id: Optional[str], principal: Optional[str]) -> bool:
-    """Closed by default — no grant means no, never "public". The one decision for actuation."""
+def may_invoke(store, resource_id: Optional[str], principal: Optional[str], *,
+               principal_type: str = "user") -> bool:
+    """Whether the principal's invoke light cone holds `resource_id`: an allow carrying invoke on
+    it or on a container whose edges conduct invoke down to it, and no deny carrying invoke on it
+    or above it. Closed by default: no grant means no, never "public". The one decision for
+    actuation, asked of the light cone (`LightConeResolver.visible_of`) as `check_access` asks it."""
     if not principal or not resource_id:
         return False
-    return str(resource_id) in invokable_resources(store, principal)
+    return str(resource_id) in _resolver(store).visible_of(
+        str(principal), [str(resource_id)], _INVOKE, principal_type=principal_type)
+
+
+def invokable_resources(store, principal: Optional[str], *,
+                        principal_type: str = "user") -> Set[str]:
+    """Everything the principal's invoke light cone holds (`LightConeResolver.walk`): what
+    `may_invoke` answers yes for. Closed by default: no principal or no invoke grant is empty."""
+    if not principal:
+        return set()
+    return _resolver(store).walk(str(principal), _INVOKE, principal_type=principal_type)
 
 
 def grant_invoke(store, resource_id: str, grantee: str, granted_by: str) -> None:
@@ -406,10 +415,10 @@ class DischargeAuthority:
 
     def may_discharge(self, principal: Optional[str], organon: str,
                       crystal_sha: Optional[str] = None) -> bool:
-        reach = invokable_resources(self._store, principal)
-        if not reach:
+        if not principal:
             return False
-        return (crystal_sha is not None and str(crystal_sha) in reach) or str(organon) in reach
+        wanted = [str(organon)] + ([str(crystal_sha)] if crystal_sha is not None else [])
+        return bool(_resolver(self._store).visible_of(str(principal), wanted, _INVOKE))
 
 
 def grant_read(store, resource_id: str, grantee: str, granted_by: str) -> None:

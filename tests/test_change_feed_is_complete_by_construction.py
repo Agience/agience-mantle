@@ -66,7 +66,7 @@ _EMITTERS = {"emit_artifact_change", "emit_artifact_event_sync", "publish_event_
 #: Emits at the write itself, through `doc_boundary.emit_artifact_change`. This is the "by
 #: construction" half — the write and the announcement are the same few lines. Usually
 #: `artifact.created` / `artifact.updated`; a site that still holds the container while it writes
-#: (a soft delete, a curation move) announces its own delete here too, because the reason deletes
+#: (a soft delete) announces its own delete here too, because the reason deletes
 #: normally move up a layer — the container is unreadable from a bare id — does not apply to it.
 BOUNDARY = "boundary"
 #: Silent here on purpose; the emit belongs to the caller, which holds context this layer lost.
@@ -92,8 +92,8 @@ WRITE_SITES: dict[tuple[str, str], tuple[str, str]] = {
         BOUNDARY, "the artifact update. Emits artifact.updated."),
     ("services/on_create.py", "_write_provider"): (
         BOUNDARY, "a number provider's `last`, written inside the create's transaction. Emits "
-                  "artifact.updated through db.conn.after_commit, so a rolled-back create "
-                  "announces nothing."),
+                  "artifact.updated in that transaction, so a rolled-back create announces "
+                  "nothing."),
     ("db/lattice_api.py", "create_collection"): (
         BOUNDARY, "a container create IS an artifact create — same chokepoint, same event."),
     ("db/lattice_api.py", "update_collection"): (
@@ -114,18 +114,12 @@ WRITE_SITES: dict[tuple[str, str], tuple[str, str]] = {
     ("db/lattice_api.py", "delete_artifacts_by_root"): (
         SERVICE, "whole-lineage delete behind remove; the service emits one "
                  "artifact.deleted for the root rather than one per version."),
-    ("services/workspace_service.py", "delete_artifact"): (
-        SERVICE, "emits artifact.deleted with the container the db layer no longer has."),
-    ("services/workspace_service.py", "delete_workspace"): (
-        SERVICE, "emits one artifact.deleted per root and then one for the workspace itself. Per "
-                 "root and not just for the container, because a subscriber told only that the "
-                 "container went cannot name the artifact ids it must drop."),
-    ("services/workspace_service.py", "_delete_or_detach_members"): (
-        SERVICE, "shared by delete_workspace and delete_artifact for what happens to a "
-                 "container's members: the cascade=True branch's hard-delete of a member with "
-                 "nowhere else to be reached from. Emits artifact.deleted per member either way "
-                 "-- destroyed under cascade, merely detached by default -- because a watcher of "
-                 "the container sees the same thing: the artifact is no longer in it."),
+    ("db/lattice_api.py", "erase_versions"): (
+        SERVICE, "the row half of services/artifact_erasure.erase_artifact, the one per-artifact "
+                 "erase every delete runs (DELETE, a cascade, a container, a person's erasure). "
+                 "Its callers emit artifact.deleted -- workspace_service with the container the "
+                 "db layer no longer has, shard/erasure.erase with an id and a verb and nothing "
+                 "off the erased doc."),
 
     # ── typed side planes: their own vocabulary, not the artifact feed ─────────────────────
     ("db/lattice_api.py", "create_grant"): (
@@ -210,26 +204,14 @@ WRITE_SITES: dict[tuple[str, str], tuple[str, str]] = {
         OFF_FEED, "bulk shard import into a store handed in by the caller. An offline load, not a "
                   "live change; a feed event per row would be an unbounded burst nobody asked "
                   "for."),
+    ("scripts/bench_whitepaper.py", "_run"): (
+        OFF_FEED, "a benchmark seeding a lattice of its own in a temporary directory, removed "
+                  "when it ends. No live store is touched and no one subscribes to it."),
     ("shard/content_tier.py", "promote_local_content"): (
         OFF_FEED, "rewrites content refs after promotion to the durable tier. The bytes behind "
                   "the ref are unchanged, so nothing a subscriber models has changed."),
 
     # ── out-of-band tooling on the live store: announced anyway ────────────────────────────
-    #
-    # Curation has no caller inside the service layer, so it is genuinely out-of-band. It still
-    # emits, because "out-of-band" describes who invokes it, not what it writes: the rows are
-    # ordinary artifacts in the live store, and a subscriber cannot tell which layer moved one.
-    ("shard/curate.py", "file_into"): (
-        BOUNDARY, "operator curation writing artifact docs directly. Emits artifact.created "
-                  "against the collection the artifact arrived in — to a watcher of that "
-                  "container, it is new there."),
-    ("shard/curate.py", "unfile"): (
-        BOUNDARY, "curation detach. Emits artifact.deleted against the collection it left: the "
-                  "artifact survives, but leaving is the whole of what that container models."),
-    ("shard/curate.py", "move"): (
-        BOUNDARY, "curation move — two events for one write, artifact.deleted against the old "
-                  "container and artifact.created against the new, because a watcher of either "
-                  "one learns only about its own side."),
     ("system/manage_state_collapse.py", "apply"): (
         BOUNDARY, "the state-collapse migration writing stored docs directly. Emits one "
                   "artifact.updated per lineage it settles, for the version now current — a "
@@ -237,6 +219,10 @@ WRITE_SITES: dict[tuple[str, str], tuple[str, str]] = {
                   "are superseded versions of that root, as `vertex._snapshot_prior` writes them, "
                   "and the bulk relabel of `committed` to `live` changes no value any reader "
                   "returns."),
+    ("services/schedules.py", "_fire"): (
+        BOUNDARY, "a schedule's firing: the work item it creates in the schedule's collection and "
+                  "the schedule's own last_fired_at and count. Emits artifact.created for the item "
+                  "and artifact.updated for the schedule."),
     ("services/held_reach.py", "accept"): (
         OFF_FEED, "writes a grant a peer sent, held until a person here accepted it. A grant is "
                   "not an artifact a subscriber follows; the write is journaled to Origin like any "
@@ -293,11 +279,6 @@ WRITE_SITES: dict[tuple[str, str], tuple[str, str]] = {
                   "before Mantle starts (`platform_release` migrates a service, then starts it), so "
                   "no subscriber is connected to be told, and every client reads the typed rows "
                   "when it next loads."),
-    ("shard/erasure.py", "erase"): (
-        BOUNDARY, "the erasure path. Emits artifact.deleted per erased id, carrying an id and a "
-                  "verb and nothing off the erased doc — a subscriber holding derived state is "
-                  "the one place erased data survives an erasure, and an announcement naming "
-                  "what it erased would put that data back on a feed."),
 }
 
 
@@ -369,7 +350,7 @@ def _emitters_in(path: pathlib.Path, function: str) -> set[str]:
     """The emit helpers reachable from *function*, following calls to helpers in the same module.
 
     Reachability rather than a literal match, because announcing through a small named helper —
-    `curate._announce`, `erasure._announce_erased`, `workspace_service._emit_event` — is the shape
+    `erasure._announce_erased`, `workspace_service._emit_event` — is the shape
     a site with several emit points naturally takes. A checker that only saw the literal call would
     read those as silent and push every one of them toward an inlined copy of the same four lines,
     which is how the emit and the write drift apart in the first place.
@@ -855,87 +836,6 @@ async def test_deleting_a_workspace_announces_every_root_and_then_itself(bus):
     assert [e.artifact_id for e in events] == ["r-shared", "r-mine", "ws-1"], \
         ("each root must be named — a subscriber told only that the container went cannot know "
          "which ids to drop — and the container itself must come last")
-    assert queue.empty()
-
-
-# ── curation ──────────────────────────────────────────────────────────────────────────────────
-
-@pytest.fixture
-def curated(store, bus):
-    """One artifact whose owner may curate it: authored by `u-1`, not cited, not a registry type."""
-    from mantle.entities.artifact import Artifact
-    from mantle.db import lattice_api
-    lattice_api.create_artifact(store, Artifact(
-        id="c-1", root_id="c-1", collection_id="home", name="mine", content="",
-        content_type="text/markdown", created_by="u-1"))
-    return "c-1"
-
-
-@pytest.mark.asyncio
-async def test_filing_into_a_collection_announces_it_there(store, bus, curated):
-    from mantle.shard import curate
-
-    queue = await bus.subscribe_filtered(bus.EventFilter(event_names=["artifact.*"]))
-    await _drain(queue, expect=1)                     # the fixture's create
-
-    result = curate.file_into(store, curated, "col-x", person="u-1", apply=True)
-    assert result["ok"] and result["applied"]
-
-    (event,) = await _drain(queue, expect=1)
-    assert event.name == "artifact.created"
-    assert event.artifact_id == curated
-    assert event.container_id == "col-x", \
-        "addressed to the artifact's home, not the collection whose watcher this concerns"
-    assert queue.empty()
-
-
-@pytest.mark.asyncio
-async def test_a_curation_dry_run_announces_nothing(store, bus, curated):
-    """The control. A dry run writes nothing, so it must announce nothing — an event for a change
-    that did not happen is worse than a missing one, because a subscriber cannot detect it."""
-    from mantle.shard import curate
-
-    queue = await bus.subscribe_filtered(bus.EventFilter(event_names=["artifact.*"]))
-    await _drain(queue, expect=1)
-
-    curate.file_into(store, curated, "col-x", person="u-1")
-    curate.move(store, curated, "col-y", person="u-1")
-    await asyncio.sleep(0)
-    assert queue.empty()
-
-
-@pytest.mark.asyncio
-async def test_unfiling_announces_the_artifact_left(store, bus, curated):
-    from mantle.shard import curate
-
-    queue = await bus.subscribe_filtered(bus.EventFilter(event_names=["artifact.*"]))
-    await _drain(queue, expect=1)
-    curate.file_into(store, curated, "col-x", person="u-1", apply=True)
-    await _drain(queue, expect=1)
-
-    assert curate.unfile(store, curated, "col-x", person="u-1", apply=True)["applied"]
-
-    (event,) = await _drain(queue, expect=1)
-    assert event.name == "artifact.deleted"
-    assert event.artifact_id == curated
-    assert event.container_id == "col-x"
-    assert queue.empty()
-
-
-@pytest.mark.asyncio
-async def test_a_curation_move_announces_both_containers(store, bus, curated):
-    """One write, two events — a watcher of either container learns only about its own side."""
-    from mantle.shard import curate
-
-    queue = await bus.subscribe_filtered(bus.EventFilter(event_names=["artifact.*"]))
-    await _drain(queue, expect=1)
-
-    assert curate.move(store, curated, "col-new", person="u-1", apply=True)["applied"]
-
-    left, arrived = await _drain(queue, expect=2)
-    assert (left.name, left.container_id) == ("artifact.deleted", "home")
-    assert (arrived.name, arrived.container_id) == ("artifact.created", "col-new")
-    assert left.artifact_id == arrived.artifact_id == curated
     assert queue.empty()
 
 

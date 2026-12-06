@@ -4,7 +4,7 @@
 
 `collection_id` on the document is what a listing filters on (`list_artifacts(collection_id=…)`).
 The `contains` edge is what authorization walks: `LightConeResolver.resolve` seeds from a
-principal's grants and expands through `list_origin_descendants`, a BFS over exactly those edges.
+principal's grants and expands through `list_cone_descendants`, a BFS over exactly those edges.
 
 Writing them from different code paths lets them disagree, and each side stays self-consistent while
 they do — an ingest counts its own members with `list_artifacts(collection_id=…)` — so nothing
@@ -19,7 +19,7 @@ An artifact and its membership commit or roll back together.
 ## What each test pins
 
     the edge is written           setting the field IS joining the collection
-    is_origin is set              `list_origin_descendants` skips any edge without it, so its
+    is_origin is set              `list_cone_descendants` skips any edge without it, so its
                                   absence is invisible from the graph and fatal to the light cone
     atomic with the artifact      one savepoint, so there is no window with one and not the other
     the collection must exist     a collection IS an artifact; an edge to a vertex that is not
@@ -60,10 +60,10 @@ def test_setting_the_field_is_joining_the_collection(lattice):
 
 
 def test_the_edge_carries_is_origin(lattice):
-    """`list_origin_descendants` does `if not _eprop(e, "is_origin"): continue`. Without the flag
+    """`list_cone_descendants` does `if not _eprop(e, "is_origin"): continue`. Without the flag
     the edge exists, `edges_of` returns it, and authorization expands through nothing — which is
     why its absence cannot be seen by looking at the graph."""
-    from mantle.db.backend import list_origin_descendants
+    from mantle.db.backend import list_cone_descendants
 
     cid = _collection(lattice)
     lattice.artifacts.put_artifact({"id": "a-1", "collection_id": cid})
@@ -72,7 +72,7 @@ def test_the_edge_carries_is_origin(lattice):
 
     class _Db:
         graph = lattice.graph
-    assert list_origin_descendants(_Db(), [cid], "read") == {"a-1"}
+    assert list_cone_descendants(_Db(), [cid], "read") == {"a-1"}
 
 
 def test_put_many_places_every_document(lattice):

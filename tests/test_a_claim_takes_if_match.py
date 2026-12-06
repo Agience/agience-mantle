@@ -3,7 +3,8 @@
 A read returns the artifact's version as an `ETag`; a PATCH that sends it back as `If-Match`
 writes only if the artifact is still at that version. The check and the write are one store
 transaction (`lattice_api.if_match`), so of two writers holding the same tag exactly one wins;
-the other gets 412 with the current `ETag`, and nothing of its change is stored. `*` matches any
+the other gets 412 with the current `ETag` and the artifact as the winner left it, so it sees the
+first change before anything of its own, and nothing of its change is stored. `*` matches any
 stored artifact, a tag a compressing proxy rewrote names the version it was read at, and a PATCH
 with no `If-Match` is written as before.
 """
@@ -76,6 +77,11 @@ async def _patch(db, artifact_id, if_match=None, **body):
     return response.headers.get("ETag")
 
 
+def _ref(content: str) -> str:
+    """The address a body is stored at; an artifact read, and the 412, carry the body by it."""
+    return "cas/" + hashlib.sha256(content.encode()).hexdigest()
+
+
 async def _new(db):
     a = await _create(db, VICTIM, "user", content="first")
     return a["id"], store.version_tag(db, a["id"])
@@ -91,6 +97,25 @@ async def test_two_writers_at_one_version_one_wins(db):
     assert lost.value.status_code == 412
     assert lost.value.headers["ETag"] == won == store.version_tag(db, aid)
     assert store.version_tag(db, aid) == won, "the loser wrote nothing"
+    assert lost.value.detail["current"]["content_ref"] == _ref("claimed by a")
+
+
+async def test_two_concurrent_editors_first_wins_and_the_second_is_shown_it(db):
+    """Two editors read one version and save at once: the first write through the lock is kept,
+    and the other is refused with that write in hand, whichever of the two it was."""
+    import asyncio
+    aid, tag = await _new(db)
+    out = await asyncio.gather(_patch(db, aid, if_match=tag, content="from a"),
+                               _patch(db, aid, if_match=tag, content="from b"),
+                               return_exceptions=True)
+    won = [o for o in out if isinstance(o, str)]
+    lost = [o for o in out if isinstance(o, HTTPException)]
+    assert len(won) == 1 and len(lost) == 1, out
+    assert lost[0].status_code == 412 and lost[0].headers["ETag"] == won[0]
+    kept = lost[0].detail["current"]["content_ref"]
+    assert kept in (_ref("from a"), _ref("from b"))
+    assert store.version_tag(db, aid) == won[0]
+    assert artifacts._find_artifact(db, aid)["content_ref"] == kept, "the stored write is the one shown"
 
 
 async def test_the_current_tag_and_star_match(db):

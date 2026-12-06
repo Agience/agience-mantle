@@ -1,11 +1,12 @@
-"""Which of a set of artifacts a principal's grants reach, without walking the whole cone.
+"""The light cone of a principal, and which of a set of artifacts it holds without walking it all.
 
-The light cone of a principal is what its allow grants reach down origin containment, less what
-its deny grants reach the same way (`LightConeResolver.resolve_uncached`). A list query that
+The light cone of a principal is what its allow grants reach down `contains` edges that carry the
+action, the creation edge or a link, less what its deny grants reach down those and every creation
+edge. This module is the one place it is walked: `cone` walks it whole, for the cone
+`lightcone.LightConeResolver` holds, and `Visible` answers it at chosen artifacts. A list query that
 already names its candidates (a typed listing, say) only needs the cone at those candidates.
 `Reach` answers that from two ends: a walk down from the grant seeds and a walk up from the
-candidates, each over the same edges the cone reads (origin containment whose `propagate` mask
-carries the action), and each step taken on the smaller frontier. The walk that closes first
+candidates, each over the same edges the cone reads (`lattice_api.cone_neighbours`), and each step taken on the smaller frontier. The walk that closes first
 settles the answer:
 
 - the down walk closes: a candidate is reached when the down walk holds it;
@@ -18,26 +19,33 @@ each candidate instead of the read of every member. A down level too wide to rea
 calls on the same `Reach` reuse them.
 
 `Visible` is the cone itself at the candidates: reached by an allow seed and not by a deny seed.
+`cone` is the same rule over everything: each side's down walk run to its end.
 """
 
 from __future__ import annotations
 
-from typing import Dict, Iterable, List, Set
+from typing import Dict, FrozenSet, Iterable, List, Set, Tuple
 
 from mantle.db import backend as db_store
 from mantle.db.edge import EdgesTruncated
 
 
 class Reach:
-    """What *seeds* reach for *action*: the seeds and every node a chain of origin containment
-    edges, each carrying *action*, runs to from one of them."""
+    """What *seeds* reach for *action*: the seeds and every node a chain of `contains` edges, each
+    carrying *action*, runs to from one of them; with `deny`, each a creation edge or carrying
+    *action* (`lattice_api.cone_neighbours`)."""
 
-    def __init__(self, db, seeds: Iterable[str], action: str) -> None:
+    def __init__(self, db, seeds: Iterable[str], action: str, *, deny: bool = False,
+                 edge_memo=None) -> None:
         self._db = db
+        self._edge_memo = edge_memo
         self._action = action
+        self._deny = deny
         self._known: Dict[str, bool] = {}
         self._down: Set[str] = {s for s in seeds if s}
-        self._front: List[str] = sorted(self._down)
+        # Ordered only when a down step reads it: a principal's seeds run to tens of thousands,
+        # and most answers close on the up walk without one.
+        self._front: List[str] = list(self._down)
         self._closed = not self._front
         self._stuck = False
 
@@ -76,10 +84,25 @@ class Reach:
         reached = self._settle(up, parents)
         return out | (pending & reached)
 
+    def closure(self) -> FrozenSet[str]:
+        """Everything the seeds reach: the seeds and the down walk run to its end, from the
+        frontier this `Reach` has walked to (`lattice_api.list_cone_descendants`, the same edges a
+        level at a time). A level too wide to read raises `EdgesTruncated`, since an answer past it
+        would not be the graph's."""
+        if not self._closed:
+            kw = {"deny": True} if self._deny else {}
+            self._down.update(db_store.list_cone_descendants(self._db, self._front, self._action,
+                                                             **kw))
+            self._front, self._closed = [], True
+        return frozenset(self._down)
+
+    def _memo_kw(self) -> dict:
+        return {"edge_memo": self._edge_memo} if self._edge_memo is not None else {}
+
     def _step_down(self) -> None:
         try:
-            level = db_store.origin_neighbours(self._db, self._front, self._action,
-                                               direction="out")
+            level = db_store.cone_neighbours(self._db, sorted(self._front), self._action,
+                                             direction="out", deny=self._deny, **self._memo_kw())
         except EdgesTruncated:
             self._stuck = True
             return
@@ -96,7 +119,8 @@ class Reach:
                  parents: Dict[str, List[str]]) -> List[str]:
         """One level up from *front*; the nodes above it still to read. A node the down walk holds
         or whose verdict is known ends a path: its own verdict is the answer along it."""
-        level = db_store.origin_neighbours(self._db, front, self._action, direction="in")
+        level = db_store.cone_neighbours(self._db, front, self._action, direction="in",
+                                         deny=self._deny, **self._memo_kw())
         nxt: List[str] = []
         for node, above in level.items():
             parents[node] = above
@@ -130,15 +154,41 @@ class Reach:
 
 class Visible:
     """The light cone of a principal at chosen artifacts: reached by *allow* and not by *deny*,
-    for *action*, by the rules `LightConeResolver.resolve_uncached` walks."""
+    for *action*, by the rules `cone` walks. A deny reaches down every
+    creation edge whatever it conducts, and down every link that carries *action*, and beats every
+    allow however that allow reaches."""
 
-    def __init__(self, db, allow: Iterable[str], deny: Iterable[str], action: str) -> None:
-        self._allow = Reach(db, allow, action)
+    def __init__(self, db, allow: Iterable[str], deny: Iterable[str], action: str, *,
+                 edge_memo=None) -> None:
+        """`edge_memo` is one request's edge reads, shared with its other cones
+        (`lattice_api.cone_neighbours`)."""
+        self._allow = Reach(db, allow, action, edge_memo=edge_memo)
         deny = [d for d in deny if d]
-        self._deny = Reach(db, deny, action) if deny else None
+        self._deny = Reach(db, deny, action, deny=True, edge_memo=edge_memo) if deny else None
 
     def of(self, targets: Iterable[str]) -> Set[str]:
         reached = self._allow.of(targets)
         if self._deny is None or not reached:
             return reached
         return reached - self._deny.of(reached)
+
+    def denied(self, targets: Iterable[str]) -> Set[str]:
+        """The members of *targets* a deny seed reaches, whatever the allows reach."""
+        if self._deny is None:
+            return set()
+        return self._deny.of(targets)
+
+
+def cone(db, allow: Iterable[str], deny: Iterable[str],
+         action: str) -> Tuple[FrozenSet[str], FrozenSet[str]]:
+    """The whole light cone for *action* from these seeds, and what the deny side reached: every
+    node an allow seed reaches, less every node a deny seed reaches. A deny reaches down every
+    creation edge whatever it conducts, and beats every allow however that allow reaches. A level
+    too wide to read raises `EdgesTruncated`."""
+    allow = [a for a in allow if a]
+    if not allow:
+        return frozenset(), frozenset()
+    granted = Reach(db, allow, action).closure()
+    deny = [d for d in deny if d]
+    denied = Reach(db, deny, action, deny=True).closure() if deny else frozenset()
+    return granted - denied, denied

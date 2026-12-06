@@ -34,8 +34,9 @@ def put_blob(root: Path, data: bytes) -> str:
 
 
 def make_layout(root: Path, *, ref_name: str = "edge",
-                layers: int = 2) -> Tuple[Path, str]:
-    """A minimal but structurally real single-platform layout. Returns (root, manifest digest)."""
+                layers: int = 2, layer_bytes: int = 200) -> Tuple[Path, str]:
+    """A minimal but structurally real single-platform layout. Returns (root, manifest digest).
+    Each layer is a short tag followed by `layer_bytes` zero bytes."""
     root.mkdir(parents=True, exist_ok=True)
     (root / "oci-layout").write_text(json.dumps({"imageLayoutVersion": "1.0.0"}), encoding="utf-8")
 
@@ -43,7 +44,7 @@ def make_layout(root: Path, *, ref_name: str = "edge",
     cfg_digest = put_blob(root, config)
     layer_items = []
     for i in range(layers):
-        body = b"layer-%d-" % i + bytes(200)
+        body = b"layer-%d-" % i + bytes(layer_bytes)
         d = put_blob(root, body)
         layer_items.append({"digest": d, "size": len(body),
                             "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip"})

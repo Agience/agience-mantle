@@ -340,7 +340,7 @@ class AnchorSet:
     #
     # ONE serialisation. This single-file JSON form is what a canonical AnchorSet travels as
     # (`agience-ember`'s `ember ingest --anchors PATH` reads exactly this), what
-    # `mantle.system.manage_anchors --action load` admits into the store, and what
+    # `mantle-anchors load` admits into the store, and what
     # `shard.store.save_anchors` caches. There is no second shape and no lenient reader.
     def save(self, path: str | Path) -> None:
         """JSON dump (commons-aligned-ish). Embeddings as float lists.

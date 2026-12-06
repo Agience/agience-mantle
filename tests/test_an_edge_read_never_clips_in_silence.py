@@ -7,7 +7,7 @@ Eight in-tree callers wanted every edge of a node.
 
 Three consequences of a silent clip:
 
-  * `lattice_api.list_origin_descendants` walks containment to build the **authorization light
+  * `lattice_api.list_cone_descendants` walks containment to build the **authorization light
     cone**, so past 1000 edges the cone was silently and non-deterministically incomplete — and
     that set is handed to `OracleService` to decide key custody.
   * `count_children` returned exactly 1000 for every container larger than that.
@@ -144,7 +144,7 @@ def test_removing_a_member_past_the_old_cap_actually_removes_it(tmp_path):
 
 
 def test_the_light_cone_refuses_rather_than_under_reaching(tmp_path):
-    """`list_origin_descendants` does not swallow truncation.
+    """`list_cone_descendants` does not swallow truncation.
 
     Its `except Exception: continue` suits an unreadable edge row, where dropping a node
     under-reaches and is fail-closed. Truncation is a different fact — the edges are readable and
@@ -159,7 +159,7 @@ def test_the_light_cone_refuses_rather_than_under_reaching(tmp_path):
     L = _fresh(tmp_path)
     db = _DB(L)
     _members(L, "col-1", 3)
-    assert lattice_api.list_origin_descendants(db, ["col-1"], "read")
+    assert lattice_api.list_cone_descendants(db, ["col-1"], "read")
 
     class _Truncating:
         def __getattr__(self, name):
@@ -173,7 +173,7 @@ def test_the_light_cone_refuses_rather_than_under_reaching(tmp_path):
 
     db.graph = _Truncating()
     with pytest.raises(EdgesTruncated):
-        lattice_api.list_origin_descendants(db, ["col-1"], "read")
+        lattice_api.list_cone_descendants(db, ["col-1"], "read")
 
 
 @pytest.mark.parametrize("fn_name,args", [

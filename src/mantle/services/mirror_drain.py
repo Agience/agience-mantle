@@ -146,12 +146,6 @@ def mirror_task_id(content_key: str) -> str:
 # this node) cannot become true by being asked again.
 _DONE, _RETRY, _DEAD = "done", "pending", "dead"
 
-#: Task ids this PROCESS is attempting right now. Read only by `_reclaim_own`, which must not
-#: mistake a live attempt for the leftovers of a dead one. A plain `set` is enough: every mutation
-#: is a single add or discard, which the GIL makes atomic, and the only reader tolerates either
-#: answer being one moment stale (it reclaims on the next pass instead).
-_in_flight: set = set()
-
 
 class _Permanent(Exception):
     """An obligation that is false, not merely unmet. Dead-letters on the first attempt.
@@ -458,13 +452,13 @@ def drain_mirror_pending(store_db, *, worker_id: Optional[str] = None,
     me = worker_id or _worker_id(store_db)
     when = _now()
     # Before anything is read under this operator's own content type: rows written under the
-    # shared one, which nothing else will ever discharge. Ordered ahead of `_reclaim_own` so a
-    # row that was claimed when a previous incarnation died is reclaimable in the same pass it
-    # is adopted in.
+    # shared one, which nothing else will ever discharge. Ordered ahead of the lease sweep so a
+    # row that was claimed when a previous incarnation died is returned in the same pass it is
+    # adopted in.
     adopted = adopt_shared_pool_tasks(store_db)
     out: Dict[str, Any] = {"claimed": 0, _DONE: 0, _RETRY: 0, _DEAD: 0, "lost": 0,
                            "worker": me, "adopted": adopted,
-                           "reclaimed": _reclaim_own(tasks, me)}
+                           "reclaimed": _reclaim_lapsed(store_db)}
     window_kwargs: Dict[str, Any] = {"now_iso": _iso(when), "operator": MIRROR_OPERATOR}
     if limit is not None:
         window_kwargs["limit"] = int(limit)
@@ -479,11 +473,7 @@ def drain_mirror_pending(store_db, *, worker_id: Optional[str] = None,
         if not tid or not tasks.try_claim(tid, worker_id=me, now_iso=_iso(when)):
             continue                       # another drain won it; `try_claim` is the compare-and-set
         out["claimed"] += 1
-        _in_flight.add(tid)
-        try:
-            _one(store_db, tasks, tid, me, out)
-        finally:
-            _in_flight.discard(tid)
+        _one(store_db, tasks, tid, me, out)
 
     out["next_eligible"] = _earliest_retry(tasks)
     return out
@@ -492,8 +482,8 @@ def drain_mirror_pending(store_db, *, worker_id: Optional[str] = None,
 def _one(store_db, tasks, tid: str, me: str, out: Dict[str, Any]) -> None:
     """One task this caller has already won: run it, settle it, count it.
 
-    Split from the loop so the `_in_flight` bookkeeping around it has a single exit, and so the
-    claim is accounted for on every path including the ones that raise.
+    Split from the loop so the claim is accounted for on every path, including the ones that
+    raise.
     """
     task = tasks.get_artifact(tid)
     if task is None:
@@ -536,8 +526,8 @@ def adopt_shared_pool_tasks(store_db) -> int:
     swaps `c_task_status(old, status) -> c_task_status(new, status)` and rewrites `task.ct`, all
     in the one transaction the put already opens. Nothing else changes — same id, same
     `task_key`, same `status`, same `attempts`, same `next_retry_at`, same claim. A row claimed
-    when the process died is still claimed after the move, which is what leaves it visible to
-    :func:`_reclaim_own`.
+    when the process died is still claimed after the move, which is what leaves it to the lease
+    sweep (:func:`_reclaim_lapsed`).
 
     **LIVE means `pending` or `claimed`, and the two accessors used to find them are the two this
     drain already uses.** `pending_window` and `claimed` are index seeks into one `(ct, status)`
@@ -597,44 +587,24 @@ def adopt_shared_pool_tasks(store_db) -> int:
     return moved
 
 
-def _reclaim_own(tasks, me: str) -> int:
-    """Return to `pending` any mirror task still claimed under THIS worker's own id.
+def _reclaim_lapsed(store_db) -> int:
+    """Return to `pending` every mirror task whose lease has lapsed. Returns how many.
 
-    A claim only outlives the attempt that made it if the attempt did not finish — the process was
-    killed, or shut down, mid-write. Nothing else in mantle reclaims a stale lease (ember's
-    `reclaim_stale` runs only where an ember pool runs), so without this a node that restarts while
-    a mirror write is in flight strands that obligation in `claimed` forever: `pending_window` does
-    not see it, and only a fresh failed upload for the same key would ever rewrite it.
+    A claim outlives the attempt that made it only when the attempt did not finish — the process
+    was killed, or shut down, mid-write — and without this a node that restarts while a mirror
+    write is in flight strands that obligation in `claimed`: `pending_window` does not see it, and
+    only a fresh failed upload for the same key would rewrite it. The store's one lease sweep
+    (`work_queue.sweep`) returns it once its lease (`vertex.lease_seconds`) has run out.
 
-    Scoped to `claimed_by == me` — `<origin>:<pid>` — because that is the one claim this process
-    can prove is not live: it is the id THIS process will use, and no other live process on this
-    node can hold it. A broader sweep would be this drain reclaiming a sibling worker's in-flight
-    lease, which is the fleet-wide policy decision `release` exists for and this is not.
-
-    `_in_flight` subtracts the claims this process is holding RIGHT NOW, which is what keeps the
-    proof true when two passes overlap inside one process (a manual call alongside the runner's
-    loop). Without it the newer pass would reclaim the older one's live lease — recoverable,
-    because the put is idempotent by key and the loser's `settle` reports `False`, but it would
-    be this function creating exactly the race it exists to clean up after.
+    The drain does not renew its claims, so an attempt that runs longer than a lease can be
+    returned while it is still writing. That costs a second put of the same bytes under the same
+    key, which is idempotent, and the first attempt's `settle` reports `False` and writes nothing.
     """
-    reclaimed = 0
-    try:
-        rows = tasks.claimed(MIRROR_TASK_CT)
-    except Exception:
-        return 0
-    for r in rows:
-        if r.get("id") in _in_flight:
-            continue
-        if r.get("claimed_by") == me and r.get("operator") == MIRROR_OPERATOR:
-            try:
-                if tasks.release(r["id"], to_status=_RETRY):
-                    reclaimed += 1
-            except Exception:
-                logger.debug("could not reclaim %s", r.get("id"), exc_info=True)
-    if reclaimed:
-        logger.info("mirror drain reclaimed %d task(s) left claimed by a previous incarnation of "
-                    "%s", reclaimed, me)
-    return reclaimed
+    from mantle.services import work_queue
+    lapsed = work_queue.sweep(store_db, content_type=MIRROR_TASK_CT)
+    if lapsed:
+        logger.info("mirror drain returned %d task(s) whose lease lapsed", len(lapsed))
+    return len(lapsed)
 
 
 def _earliest_retry(tasks) -> Optional[str]:

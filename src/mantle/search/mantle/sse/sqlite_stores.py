@@ -37,12 +37,16 @@ the corpus, and would make `reshard`'s leaf arithmetic share a file with data th
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
 import threading
+import weakref
 from contextlib import contextmanager
-from typing import Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
+
+from mantle.db.seq import HeldConnection
 
 logger = logging.getLogger(__name__)
 
@@ -151,10 +155,12 @@ class SqlitePostingStore:
         if parent:
             os.makedirs(parent, exist_ok=True)
         self._local = threading.local()
-        # Every connection any thread opened, so `close` can release the file: a store shared for
-        # the life of the process is reached from many worker threads.
-        self._conns: List[sqlite3.Connection] = []
-        self._conns_lock = threading.Lock()
+        # Every connection this store has open, in any thread, so `close` can release them all.
+        # A thread's connection opened before the last `close` belongs to an older epoch and is
+        # replaced on its next use.
+        self._opened: "weakref.WeakSet[HeldConnection]" = weakref.WeakSet()
+        self._epoch = 0
+        self._open_lock = threading.Lock()
         # Serializes writers within THIS process so they queue on a cheap mutex rather than on
         # SQLITE_BUSY retries. Cross-process writers contend at the file lock, which
         # `busy_timeout` covers — and unlike the file store, contending is now *correct* rather
@@ -170,20 +176,23 @@ class SqlitePostingStore:
 
     def _conn(self) -> sqlite3.Connection:
         c = getattr(self._local, "c", None)
-        if c is None:
+        if c is None or getattr(self._local, "epoch", None) != self._epoch:
             # `isolation_level=None` — autocommit, so transactions are ours to demarcate. The
             # stdlib's implicit BEGIN opens DEFERRED and upgrades to a write lock mid-statement,
             # which is how a statement that already did half its work gets SQLITE_BUSY.
-            # `check_same_thread=False` only so `close` may close it from another thread; each
-            # thread still uses its own connection.
+            # `check_same_thread=False` lets `close` release it from whichever thread calls it;
+            # it is still used only by the thread that opened it.
             c = sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT_MS / 1000.0,
                                 isolation_level=None, check_same_thread=False)
             c.row_factory = sqlite3.Row
             for p in _PRAGMAS:
                 c.execute(p)
             c.execute("PRAGMA busy_timeout=%d" % _BUSY_TIMEOUT_MS)
-            with self._conns_lock:
-                self._conns.append(c)
+            held = HeldConnection(c)
+            with self._open_lock:
+                self._opened.add(held)
+                self._local.epoch = self._epoch
+            self._local.held = held
             self._local.c = c
             self._local.depth = 0
         return c
@@ -232,20 +241,20 @@ class SqlitePostingStore:
                 self._local.depth = 0
 
     def close(self) -> None:
-        """Close every connection this store opened, on every thread, and release the file.
+        """Close this store's connections in every thread, so its file is released.
 
-        For whoever is finished with the store: tests and tools, and the process-wide store cache
-        when it drops one. On Windows an open handle prevents the deletion of a temporary
-        directory. A thread that uses the store again afterwards opens a new connection.
+        For tests and tools that open a store and finish with it. A server's worker threads outlive
+        any one request, so closing only the calling thread's connection would leave the others
+        open for the life of the process. A thread that uses the store again opens a new connection.
         """
-        with self._conns_lock:
-            conns, self._conns = self._conns, []
-            self._local = threading.local()
-        for c in conns:
-            try:
-                c.close()
-            except sqlite3.Error:
-                logger.debug("close failed on %s", self.path, exc_info=True)
+        with self._open_lock:
+            opened = list(self._opened)
+            self._opened = weakref.WeakSet()
+            self._epoch += 1
+        for held in opened:
+            held.close()
+        self._local.c = None
+        self._local.held = None
 
     # ------------------------------------------------------------------
     # PostingStore Protocol — entries (the write path)
@@ -286,6 +295,57 @@ class SqlitePostingStore:
             (principal_id, blind_token)).fetchall()
         return [(r["artifact_id"], r["collection_id"], bytes(r["blob"])) for r in rows]
 
+    def get_entries_many(self, principal_id: str, blind_tokens) -> Dict[str, List[Tuple[str, str, bytes]]]:
+        """`get_entries` for many tokens of one owner, in a few statements: `{token: entries}`,
+        with a token that has none left out. A query over thousands of collections asks for a
+        token per collection, field and term; one statement each held a search for minutes."""
+        out: Dict[str, List[Tuple[str, str, bytes]]] = {}
+        for r in self._across("posting_entry", "artifact_id, collection_id, blob",
+                              ((principal_id, t) for t in blind_tokens)):
+            out.setdefault(r["blind_token"], []).append(
+                (r["artifact_id"], r["collection_id"], bytes(r["blob"])))
+        return out
+
+    def get_postings_many(self, principal_id: str, blind_tokens) -> Dict[str, bytes]:
+        """`get_posting` for many tokens of one owner: `{token: blob}` for those that have one."""
+        return {r["blind_token"]: bytes(r["blob"])
+                for r in self._across("posting", "blob", ((principal_id, t) for t in blind_tokens))}
+
+    def _across(self, table: str, cols: str, pairs) -> List[sqlite3.Row]:
+        """The rows of *table* for many `(principal_id, blind_token)` pairs, over any number of
+        owners and tokens, in one statement: `principal_id`, `blind_token` and *cols* of each.
+
+        The pairs are bound as one JSON array and walked with `json_each`, so the statement binds
+        one parameter however many pairs there are; one parameter per pair overruns SQLite's limit
+        on bound variables once a reader asks for enough tokens. The `CROSS JOIN` keeps the pairs
+        as the outer loop, so each is one keyed probe of the primary key's first two columns and
+        the statement visits exactly the slots asked for."""
+        want = list(dict.fromkeys((str(p), str(t)) for p, t in pairs))
+        if not want:
+            return []
+        picked = ", ".join("t." + col.strip() for col in cols.split(","))
+        return self._conn().execute(
+            "SELECT t.principal_id, t.blind_token, %s FROM json_each(?) AS w "
+            "CROSS JOIN %s AS t ON t.principal_id = json_extract(w.value, '$[0]') "
+            "AND t.blind_token = json_extract(w.value, '$[1]')" % (picked, table),
+            (json.dumps(want),)).fetchall()
+
+    def get_entries_across(self, pairs) -> Dict[Tuple[str, str], List[Tuple[str, str, bytes]]]:
+        """`get_entries` for many `(principal_id, blind_token)` pairs over many owners:
+        `{(principal_id, token): entries}`, a pair with none left out. A reader of thousands of
+        collections, each its own owner, asked one statement per owner (two with the layout read
+        before entries) on every search; a process that had just started paid each one cold."""
+        out: Dict[Tuple[str, str], List[Tuple[str, str, bytes]]] = {}
+        for r in self._across("posting_entry", "artifact_id, collection_id, blob", pairs):
+            out.setdefault((r["principal_id"], r["blind_token"]), []).append(
+                (r["artifact_id"], r["collection_id"], bytes(r["blob"])))
+        return out
+
+    def get_postings_across(self, pairs) -> Dict[Tuple[str, str], bytes]:
+        """`get_posting` for many `(principal_id, blind_token)` pairs over many owners."""
+        return {(r["principal_id"], r["blind_token"]): bytes(r["blob"])
+                for r in self._across("posting", "blob", pairs)}
+
     def delete_entries_for_artifact(self, principal_id: str, blind_token: str,
                                     artifact_id: str) -> int:
         """One `DELETE` over the key's first three columns. The deletion path knows the artifact and
@@ -310,6 +370,12 @@ class SqlitePostingStore:
     # ------------------------------------------------------------------
     # PostingStore Protocol — the legacy whole-slot blob, read-only
     # ------------------------------------------------------------------
+
+    def has_legacy_postings(self, principal_id: str) -> bool:
+        """Whether any legacy whole-slot blob of ``principal_id`` remains to convert."""
+        return self._conn().execute(
+            "SELECT 1 FROM posting WHERE principal_id = ? LIMIT 1", (principal_id,)
+        ).fetchone() is not None
 
     def get_posting(self, principal_id: str, blind_token: str) -> Optional[bytes]:
         row = self._conn().execute(

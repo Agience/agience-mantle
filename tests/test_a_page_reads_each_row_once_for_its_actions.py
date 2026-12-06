@@ -41,19 +41,33 @@ def _board(tmp_path):
 
 
 def _counting(monkeypatch):
+    """Each id a read asks for, alone or in a batch: a page may read a row in either way, once."""
     seen = {"edges": [], "docs": []}
-    real_edges, real_doc = LatticeGraphStore.edges_of, backend.get_raw_artifact
+    real_edges, real_edges_many = LatticeGraphStore.edges_of, LatticeGraphStore.edges_of_many
+    real_doc, real_docs = backend.get_raw_artifact, backend.get_raw_artifacts
 
     def edges_of(self, node, *a, **kw):
         seen["edges"].append(node)
         return real_edges(self, node, *a, **kw)
 
+    def edges_of_many(self, nodes, *a, **kw):
+        nodes = list(nodes)
+        seen["edges"].extend(nodes)
+        return real_edges_many(self, nodes, *a, **kw)
+
     def get_raw_artifact(db, aid, *a, **kw):
         seen["docs"].append(aid)
         return real_doc(db, aid, *a, **kw)
 
+    def get_raw_artifacts(db, aids, *a, **kw):
+        aids = list(aids)
+        seen["docs"].extend(aids)
+        return real_docs(db, aids, *a, **kw)
+
     monkeypatch.setattr(LatticeGraphStore, "edges_of", edges_of)
+    monkeypatch.setattr(LatticeGraphStore, "edges_of_many", edges_of_many)
     monkeypatch.setattr(backend, "get_raw_artifact", get_raw_artifact)
+    monkeypatch.setattr(backend, "get_raw_artifacts", get_raw_artifacts)
     return seen
 
 

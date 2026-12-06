@@ -37,8 +37,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import tempfile
 from typing import List, Optional
+
+from mantle.atomic_file import write_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -143,20 +144,9 @@ def _shard(encoded: str) -> tuple[str, str]:
 
 
 def _atomic_write(path: str, blob: bytes) -> None:
-    """Publish ``blob`` at ``path`` atomically — a reader never observes a partial blob."""
-    directory = os.path.dirname(path)
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(blob)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    """Publish ``blob`` at ``path`` atomically and durably — a reader never observes a partial
+    blob, and a published blob survives a power cut."""
+    write_atomic(path, blob)
 
 
 def _read(path: str) -> Optional[bytes]:

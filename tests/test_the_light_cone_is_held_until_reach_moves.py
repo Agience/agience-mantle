@@ -46,13 +46,13 @@ def store(tmp_path):
 def reads(monkeypatch):
     """Counts the walks a resolve makes: one per cone walked, none per cone held or carried."""
     n = {"walks": 0}
-    real = LightConeResolver.resolve_uncached
+    real = LightConeResolver.walk
 
     def counted(self, *a, **kw):
         n["walks"] += 1
         return real(self, *a, **kw)
 
-    monkeypatch.setattr(LightConeResolver, "resolve_uncached", counted)
+    monkeypatch.setattr(LightConeResolver, "walk", counted)
     return n
 
 
@@ -229,9 +229,11 @@ def test_an_edge_added_under_the_cone_extends_it_with_the_child_s_members(store,
     la.add_artifact_to_collection(store, "ws", "seen", origin=False, propagate=None)
     la.add_artifact_to_collection(store, "ws", "edit-only", origin=True, propagate=["update"])
 
-    assert r.resolve("alice", "read") == {"ws", "folder", "inner", "leaf"}
+    # A conducting link extends the cone as a creation edge does; one that does not carry read
+    # (`edit-only`) does not.
+    assert r.resolve("alice", "read") == {"ws", "folder", "inner", "leaf", "seen"}
     assert reads["walks"] == 1, "an edge added under the cone walked it again"
-    assert r.resolve("alice", "read") == r.resolve_uncached("alice", "read")
+    assert r.resolve("alice", "read") == r.walk("alice", "read")
 
 
 def test_a_removal_under_the_cone_walks_it_again(store, reads) -> None:
@@ -301,7 +303,7 @@ def test_a_carried_cone_is_the_walked_cone_over_any_writes(store) -> None:
         else:
             _deny(store, a, grantee=rnd.choice(["alice", "bob"]))
         for who in ("alice", "bob"):
-            assert r.resolve(who, "read") == r.resolve_uncached(who, "read"), (step, who)
+            assert r.resolve(who, "read") == r.walk(who, "read"), (step, who)
 
 
 def test_each_read_says_whether_the_cone_was_held_or_rebuilt_and_at_which_generation(store) -> None:
@@ -340,7 +342,7 @@ def test_a_grant_to_the_principal_on_a_new_resource_carries_the_cone(store, read
     assert r.resolve("alice", "read") == {"ws", "new", "inside"}
     assert r.read_of("alice") == ("carried", gen), "a new grant to the principal walked the cone"
     assert reads["walks"] == 1
-    assert r.resolve("alice", "read") == r.resolve_uncached("alice", "read")
+    assert r.resolve("alice", "read") == r.walk("alice", "read")
 
 
 def test_a_context_edge_under_the_cone_keeps_it(store, reads) -> None:
@@ -357,7 +359,7 @@ def test_a_context_edge_under_the_cone_keeps_it(store, reads) -> None:
 
     assert r.resolve("alice", "read") == {"ws", "doc"}
     assert reads["walks"] == 1, "a context edge walked the cone again"
-    assert r.resolve("alice", "read") == r.resolve_uncached("alice", "read")
+    assert r.resolve("alice", "read") == r.walk("alice", "read")
 
 
 def test_a_revoked_grant_or_a_new_deny_walks_the_cone_again(store, reads) -> None:
@@ -469,7 +471,7 @@ def test_a_cone_held_at_a_later_generation_answers_an_earlier_reader(store, read
     r = LightConeResolver(store)
     r.resolve("alice", "read")
     early = reach_generation(store)
-    key = ("alice", "user", "read")
+    key = ("alice", "user", "read", ())
     with lightcone._cones_lock:
         stale = lightcone._cones[store.conn][key]
     la.add_artifact_to_collection(store, "ws", "doc", origin=True, propagate=None)
@@ -518,7 +520,7 @@ def test_a_carried_cone_is_the_walked_cone_over_every_kind_of_write(store) -> No
         else:
             store.artifacts.relabel_state("draft")
         for who in ("alice", "bob"):
-            assert r.resolve(who, "read") == r.resolve_uncached(who, "read"), (step, who)
+            assert r.resolve(who, "read") == r.walk(who, "read"), (step, who)
 
 
 @pytest.fixture()
@@ -527,13 +529,14 @@ def rereads(monkeypatch):
     from mantle.db import lattice_api as la
 
     n = {"rereads": 0}
-    real = la.get_active_grants_for_grantee
+    for name in ("get_active_grants_for_grantee", "active_reach_grants"):
+        real = getattr(la, name)
 
-    def counted(*a, **kw):
-        n["rereads"] += 1
-        return real(*a, **kw)
+        def counted(*a, _real=real, **kw):
+            n["rereads"] += 1
+            return _real(*a, **kw)
 
-    monkeypatch.setattr(la, "get_active_grants_for_grantee", counted)
+        monkeypatch.setattr(la, name, counted)
     return n
 
 
@@ -555,7 +558,7 @@ def test_a_new_grant_to_the_principal_is_read_alone(store, reads, rereads) -> No
     assert r.read_of("alice") == ("carried", gen)
     assert {"new0", "inside", "new1"} <= got and "theirs" not in got
     assert reads["walks"] == 1 and rereads["rereads"] == base, "a new grant reread every grant"
-    assert got == r.resolve_uncached("alice", "read")
+    assert got == r.walk("alice", "read")
 
 
 def test_a_new_grant_that_seeds_nothing_carries_the_cone_unchanged(store, reads, rereads) -> None:
@@ -570,10 +573,11 @@ def test_a_new_grant_that_seeds_nothing_carries_the_cone_unchanged(store, reads,
     _grant(store, "keyed", grantee_type="grant_key")
     assert r.resolve("alice", "read") == {"ws"}
     assert reads["walks"] == 1 and rereads["rereads"] == base
-    assert r.resolve("alice", "read") == r.resolve_uncached("alice", "read")
+    assert r.resolve("alice", "read") == r.walk("alice", "read")
 
 
-def test_a_new_deny_or_a_changed_grant_rereads_every_grant(store, reads, rereads) -> None:
+def test_a_new_deny_or_a_changed_grant_is_read_again(store, reads, rereads, monkeypatch) -> None:
+    """The grant written is read again by its id (`reach_grants_by_id`), not every grant."""
     from mantle.db import lattice_api as la
 
     g = _grant(store, "ws")
@@ -581,15 +585,20 @@ def test_a_new_deny_or_a_changed_grant_rereads_every_grant(store, reads, rereads
     r = LightConeResolver(store)
     assert r.resolve("alice", "read") == {"ws", "doc"}
     base = rereads["rereads"]
+    by_id = []
+    real = la.reach_grants_by_id
+    monkeypatch.setattr(la, "reach_grants_by_id",
+                        lambda db, ids, *a, **k: by_id.append(set(ids)) or real(db, ids, *a, **k))
 
     g.expires_at = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
     la.update_grant(store, g)
     assert r.resolve("alice", "read") == {"ws", "doc"}
-    assert rereads["rereads"] > base, "a grant changed in place was not reread"
+    assert {g.id} in by_id, "a grant changed in place was not read again"
+    assert rereads["rereads"] == base
 
     _deny(store, "doc")
     assert r.resolve("alice", "read") == {"ws"}
-    assert r.resolve("alice", "read") == r.resolve_uncached("alice", "read")
+    assert r.resolve("alice", "read") == r.walk("alice", "read")
 
 
 def test_a_grant_moved_to_the_principal_carries_the_cone_and_one_moved_away_does_not(
@@ -607,8 +616,8 @@ def test_a_grant_moved_to_the_principal_carries_the_cone_and_one_moved_away_does
     assert r.resolve("alice", "read") == {"ws", "theirs"}
     assert r.read_of("alice")[0] == "carried"
     assert r.resolve("bob", "read") == set()
-    assert r.resolve("alice", "read") == r.resolve_uncached("alice", "read")
-    assert r.resolve("bob", "read") == r.resolve_uncached("bob", "read")
+    assert r.resolve("alice", "read") == r.walk("alice", "read")
+    assert r.resolve("bob", "read") == r.walk("bob", "read")
 
 
 def test_a_grant_step_names_the_grant(store) -> None:

@@ -50,7 +50,7 @@ async def test_a_vector_recall_is_refused_and_the_message_names_both_ways_out(cl
     assert "no AnchorSet" in detail
     assert "hf:BAAI/bge-m3@1.0" in detail
     # Seed the set, or send it as a text query. The caller cannot pick without being told both.
-    assert "manage_anchors --action load" in detail
+    assert "mantle-anchors load" in detail
     assert "without `vector`" in detail
 
 

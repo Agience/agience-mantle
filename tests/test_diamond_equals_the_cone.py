@@ -1,5 +1,5 @@
 """`visible_of` is the light cone at the targets: for every world, grant set, action and target
-set below, `visible_of(T)` equals `resolve_uncached() & T`, walked from both ends without the
+set below, `visible_of(T)` equals `walk() & T`, walked from both ends without the
 whole cone. A down walk too wide to read leaves the up walk to settle it, with the same answer."""
 from __future__ import annotations
 
@@ -49,13 +49,31 @@ def _world(tmp_path, seed):
     return db, nodes
 
 
+def _patched(db):
+    """The grants are patched rather than written, so the reach generation does not move: the
+    grants held at it (`lightcone._grants_held`) are dropped before each patched read."""
+    from mantle.search.mantle import lightcone
+    lightcone._grants_held.pop(db.conn, None)
+
+
 def _cone(db, grants, action):
-    with patch.object(db_store, "get_active_grants_for_grantee", return_value=grants):
-        return LightConeResolver(db).resolve_uncached("u-1", action)
+    _patched(db)
+    with patch.object(db_store, "get_active_grants_for_grantee", return_value=grants), \
+            patch.object(db_store, "active_reach_grants", return_value=grants):
+        return LightConeResolver(db).walk("u-1", action)
+
+
+def _on(grants):
+    """`lattice_api.active_reach_grants_on` over `grants`: those on the resources asked."""
+    return lambda _db, _who, resource_ids, *_a, **_k: [
+        g for g in grants if g.resource_id in set(resource_ids)]
 
 
 def _visible(db, grants, targets, action):
-    with patch.object(db_store, "get_active_grants_for_grantee", return_value=grants):
+    _patched(db)
+    with patch.object(db_store, "get_active_grants_for_grantee", return_value=grants), \
+            patch.object(db_store, "active_reach_grants", return_value=grants), \
+            patch.object(lattice_api, "active_reach_grants_on", side_effect=_on(grants)):
         return LightConeResolver(db).visible_of("u-1", targets, action)
 
 
@@ -79,7 +97,7 @@ def test_one_reach_answers_many_calls_alike(tmp_path, seed):
     db, nodes = _world(tmp_path, seed)
     rng = random.Random(200 + seed)
     allow = rng.sample(nodes, 2)
-    want = set(allow) | lattice_api.list_origin_descendants(db, allow, "read")
+    want = set(allow) | lattice_api.list_cone_descendants(db, allow, "read")
     reach = Reach(db, allow, "read")
     for _ in range(10):
         targets = set(rng.sample(nodes, rng.randint(1, 8)))
@@ -92,14 +110,14 @@ def test_a_down_walk_too_wide_to_read_is_settled_from_above(tmp_path, seed):
     rng = random.Random(300 + seed)
     grants = [_grant(n) for n in rng.sample(nodes, 2)] + [_grant(rng.choice(nodes), "deny")]
     cone = _cone(db, grants, "read")
-    real = db_store.origin_neighbours
+    real = db_store.cone_neighbours
 
-    def no_down(d, nodes_, action, *, direction="out"):
+    def no_down(d, nodes_, action, *, direction="out", deny=False):
         if direction == "out":
             raise EdgesTruncated("too wide")
-        return real(d, nodes_, action, direction=direction)
+        return real(d, nodes_, action, direction=direction, deny=deny)
 
-    with patch.object(db_store, "origin_neighbours", side_effect=no_down):
+    with patch.object(db_store, "cone_neighbours", side_effect=no_down):
         assert _visible(db, grants, set(nodes), "read") == cone & set(nodes)
 
 
@@ -133,14 +151,14 @@ def test_a_large_collection_is_not_read_member_by_member(tmp_path):
             _art(db, "%s-%d" % (sub, j))
             lattice_api.add_artifact_to_collection(db, sub, "%s-%d" % (sub, j), origin=True)
     read_down = []
-    real = db_store.origin_neighbours
+    real = db_store.cone_neighbours
 
-    def counted(d, nodes_, action, *, direction="out"):
+    def counted(d, nodes_, action, *, direction="out", deny=False):
         if direction == "out":
             read_down.extend(nodes_)
-        return real(d, nodes_, action, direction=direction)
+        return real(d, nodes_, action, direction=direction, deny=deny)
 
-    with patch.object(db_store, "origin_neighbours", side_effect=counted):
+    with patch.object(db_store, "cone_neighbours", side_effect=counted):
         assert Visible(db, ["big"], [], "read").of({"sub-17-2", "stray"}) == {"sub-17-2"}
     assert read_down == ["big"]
 
@@ -148,10 +166,11 @@ def test_a_large_collection_is_not_read_member_by_member(tmp_path):
 def test_a_held_cone_answers_without_a_walk(tmp_path):
     db, nodes = _world(tmp_path, 7)
     grants = [_grant(nodes[0]), _grant(nodes[5])]
-    with patch.object(db_store, "get_active_grants_for_grantee", return_value=grants):
+    with patch.object(db_store, "get_active_grants_for_grantee", return_value=grants), \
+            patch.object(db_store, "active_reach_grants", return_value=grants):
         r = LightConeResolver(db)
         cone = r.resolve("u-1", "read")
-        with patch.object(db_store, "origin_neighbours", side_effect=AssertionError("walked")):
+        with patch.object(db_store, "cone_neighbours", side_effect=AssertionError("walked")):
             assert r.visible_of("u-1", set(nodes), "read") == cone & set(nodes)
 
 

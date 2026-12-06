@@ -61,6 +61,17 @@ class MeshCellStore:
     def delete(self, principal_id: str, collection_id: str, cluster_id: str = "") -> None:
         raise PermissionError("a mesh cell store is read-only; cells arrive by a verified pull")
 
+    def get_record(self, principal_id: str, collection_id: str, record_id: str) -> Optional[bytes]:
+        """None: a pull carries cells, not records, so a reader here opens every cell."""
+        return None
+
+    def put_record(self, principal_id: str, collection_id: str, record_id: str,
+                   blob: bytes) -> None:
+        raise PermissionError("a mesh cell store is read-only; cells arrive by a verified pull")
+
+    def delete_record(self, principal_id: str, collection_id: str, record_id: str) -> None:
+        raise PermissionError("a mesh cell store is read-only; cells arrive by a verified pull")
+
     def list_cells(self, principal_id: str) -> List[str]:
         return sorted({r.split("/")[1] for r in self._node.regions()
                        if r.count("/") == 2 and r.split("/")[0] == principal_id})
@@ -71,14 +82,15 @@ class MeshCellStore:
 
 
 def routed_regions(query_embedding: Sequence[float], contexts: Iterable[Tuple[str, str]], *,
-                   nprobe: int, secret=None, legacy_read: bool = True) -> List[str]:
+                   nprobe: int, secret=None, legacy_read: bool = True,
+                   space_id: Optional[str] = None) -> List[str]:
     """The regions one request names: its routed cells in each context of the light cone,
     nearest anchor first, each once. Routing reads the live AnchorSet, as the engine does."""
     from mantle.search.anchors.store import require_live_anchorset
 
     q = np.asarray(query_embedding, dtype=np.float32)
     q = q / float(np.linalg.norm(q))
-    anchorset = require_live_anchorset()
+    anchorset = require_live_anchorset(space_id)
     out: List[str] = []
     seen = set()
     for principal_id, collection_id in contexts:
@@ -117,25 +129,29 @@ class MeshProjection:
         self.last_pull: Dict[str, Optional[str]] = {}
 
     def pull(self, query_embedding: Sequence[float],
-             contexts: Iterable[Tuple[str, str]]) -> Dict[str, Optional[str]]:
-        """Fetch the request's routed regions; returns region -> the peer that served it."""
+             contexts: Iterable[Tuple[str, str]], *,
+             space_id: Optional[str] = None) -> Dict[str, Optional[str]]:
+        """Fetch the request's routed regions, routed in the query's space; returns region -> the
+        peer that served it."""
         regions = routed_regions(query_embedding, contexts, nprobe=self._nprobe,
-                                 secret=self._secret, legacy_read=self._legacy_read)
+                                 secret=self._secret, legacy_read=self._legacy_read,
+                                 space_id=space_id)
         self.last_pull = pull_regions(self.directory, regions, self.node, self._authority_pub,
                                       self._get_shard)
         return self.last_pull
 
     def search(self, query_embedding: Sequence[float], authorized_contexts: Iterable[Tuple[str, str]],
-               request, *, authorized_artifacts: Optional[AbstractSet[str]] = None):
+               request, *, authorized_artifacts: Optional[AbstractSet[str]] = None,
+               space_id: Optional[str] = None):
         contexts = list(authorized_contexts)
         q = np.asarray(query_embedding, dtype=np.float32)
         readable = q.ndim == 1 and q.size and float(np.linalg.norm(q)) > 0
         # A request the engine refuses, or one the cone confines to nothing, pulls nothing.
         if readable and contexts and not (authorized_artifacts is not None
                                           and not authorized_artifacts):
-            self.pull(q, contexts)
+            self.pull(q, contexts, space_id=space_id)
         return self.engine.search(query_embedding, contexts, request,
-                                  authorized_artifacts=authorized_artifacts)
+                                  authorized_artifacts=authorized_artifacts, space_id=space_id)
 
 
 __all__ = ["MeshCellStore", "MeshProjection", "routed_regions"]

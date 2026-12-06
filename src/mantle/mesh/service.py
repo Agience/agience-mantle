@@ -144,7 +144,8 @@ def pull_from(base_url: str, node: MeshNode, authority_pub: Ed25519PublicKey) ->
             manifest, items = fetch_shard(base_url, pm.region_id)
             if manifest is None:
                 continue
-            node.import_shard(manifest, items, authority_pub)   # raises on tamper/forgery
+            node.import_shard(manifest, items, authority_pub,
+                              region=pm.region_id)   # raises on tamper/forgery
             synced.append(pm.region_id)
     return synced
 

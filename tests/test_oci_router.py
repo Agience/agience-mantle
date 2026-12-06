@@ -21,6 +21,8 @@ from fastapi.testclient import TestClient
 from mantle.main import app
 from mantle.routers import oci_router as mod
 
+from ._routes import paths
+
 client = TestClient(app)
 
 BODY = b'{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}'
@@ -147,8 +149,7 @@ def test_the_router_offers_no_write_surface():
     and it is where "authorization is the encryption" has to earn its keep, because a push is a
     grant. Asserted against the app's own route table so adding one is a deliberate, visible change.
     """
-    writes = {(m, r.path) for r in app.routes
-              for m in (getattr(r, "methods", None) or ())
-              if str(getattr(r, "path", "")).startswith("/v2")
+    writes = {(m, p) for m, p in paths(app)
+              if p.startswith("/v2")
               and m in {"PUT", "POST", "PATCH", "DELETE"}}
     assert not writes, "the /v2 surface has acquired write routes: %s" % sorted(writes)

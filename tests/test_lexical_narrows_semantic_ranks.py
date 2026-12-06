@@ -17,7 +17,7 @@ What this file pins that its neighbours do not:
 - The text-only path: a recall that narrowed to a real set with nothing to rank it. It is an
   ordinary request — a shell script or a webhook that cannot embed still searches — so it
   returns the set most-recently-updated first rather than a 400 or an arbitrary order.
-- The beacon cut is still the cut, and it is still taken inside the arm that holds a vector
+- The Entroptics cut is still the cut, and it is still taken inside the arm that holds a vector
   per candidate.
 
 The stack is the production one. Only the lattice and the light cone are doubles; both
@@ -26,8 +26,8 @@ doing the selecting — one query direction, near-identical document vectors —
 narrowing seen here is the terms' doing.
 
 The one deliberate exception is `TestTheBeaconCutIsStillTheCut`, which needs BOTH geometries.
-Identical document vectors make a tied plateau, and since 2026-08-23 `beacon.cut._tie_tol()`
-declines to break a plateau — correctly: the drop it would cut at is round-off. So the cut is
+Identical document vectors make a tied plateau, and the lock's tie tolerance
+(`entroptics_context.lock._tie_tol`) declines to break a plateau — correctly: the drop it would cut at is round-off. So the cut is
 watched on the plateau (kept whole, still bounded by the narrowing) and again on a corpus with
 a genuine break (`_graded_doc_vecs`), where it must land on that break.
 """
@@ -227,7 +227,7 @@ def _graded_doc_vecs() -> dict:
     `_DOC_VECS` above is deliberately the opposite — every document is the same vector, so the
     salience spectrum the cut reads is a tied plateau. That is the right corpus for every
     narrowing test in this file (similarity cannot be doing the selecting if similarity is
-    constant), and it is exactly the corpus on which `beacon.cut._tie_tol` now declines to cut.
+    constant), and it is exactly the corpus on which the lock's tie tolerance declines to cut.
     A test that wants to watch the cut DECIDE therefore has to hand it a spectrum with
     something to decide about; this is that corpus.
 
@@ -550,7 +550,7 @@ class TestTheBeaconCutIsStillTheCut:
     """Where a ranked result set stops is still read off its own spectrum, inside the one arm
     that holds a vector per candidate.
 
-    It could not move: `beacon.cut.select` reads `(item_embs, query_emb)`, and the narrowing
+    It could not move: `entroptics_context.cut.select` reads `(item_embs, query_emb)`, and the narrowing
     has no vectors at all — it has a set. Removing fusion removed the thing the cut was not
     allowed to be pointed at (an RRF spectrum, whose gaps are manufactured by `k`), and left
     the cut exactly where it was.
@@ -558,14 +558,14 @@ class TestTheBeaconCutIsStillTheCut:
 
     def test_the_cut_runs_on_a_ranked_recall(self, stack):
         # Resolved through `sys.modules`, the way `_beacon_cut`'s own `from ... import select`
-        # resolves it, and NOT with `import mantle.search.beacon.cut as cut_mod`. The two can
-        # be different objects: `tests/test_beacon_is_the_cut.py` deletes the beacon modules
-        # from `sys.modules` to prove they re-import cleanly, and the parent package keeps an
+        # resolves it, and NOT with `import entroptics_context.cut as cut_mod`. The two can be
+        # different objects: `tests/test_beacon_is_the_cut.py` deletes the entroptics modules
+        # from `sys.modules` to prove they import without prism, and the parent package keeps an
         # attribute bound to the replacement. Patching the wrong one of the two silently spies
         # on a function nobody calls.
         import importlib
 
-        cut_mod = importlib.import_module("mantle.search.beacon.cut")
+        cut_mod = importlib.import_module("entroptics_context.cut")
 
         with patch.object(cut_mod, "select", wraps=cut_mod.select) as spy:
             result = _accessor(stack).search(_query(TERM))
@@ -577,19 +577,18 @@ class TestTheBeaconCutIsStillTheCut:
         vector spectrum HAS a break. `MANTLE_SEARCH_CUT=none` returns the whole scored
         horizon; a difference proves the cut, and not the horizon, decided membership.
 
-        The premise changed 2026-08-23, deliberately, and this is the whole of the change. Over
-        `stack` — the file's default corpus, where every document is the same vector — the old
-        premise was "over three near-identical vectors the cut legitimately stops early", which
-        is false by design: `beacon.cut._tie_tol()` derives the round-off width of the
+        Over `stack` — the file's default corpus, where every document is the same vector —
+        "over three near-identical vectors the cut legitimately stops early" is false by design:
+        the lock's tie tolerance (`entroptics_context.lock._tie_tol`) derives the round-off width of the
         arithmetic that produced the salience values (`2 · n · eps`, off the array's own dtype)
         and treats any consecutive ratio inside it as no break, so a tied plateau is kept whole.
-        Without `_tie_tol()`, `argmax` over ratios that are all exactly 1 lands on index 0 and
+        Without it, `argmax` over ratios that are all exactly 1 lands on index 0 and
         cuts three identical documents down to one arbitrary member while reporting a gap of
         `1.000` — a cut, and in the same breath the news that nothing was found to cut at.
-        Keeping the plateau is the correct answer, so the corpus moved to this test instead.
+        Keeping the plateau is the correct answer, so this test reads a corpus with a break.
 
-        What is guarded is unchanged: the cut is what bounds the ranked set. So the break is
-        now real — `_graded_doc_vecs` puts one artifact on the query direction and the others
+        What is guarded: the cut is what bounds the ranked set. So the break is
+        real — `_graded_doc_vecs` puts one artifact on the query direction and the others
         off it — and the cut is required to land on it. `test_a_tied_plateau_is_kept_whole_and
         _is_still_bounded` below holds the other half over the plateau corpus, so neither
         answer can quietly become the other.
@@ -617,15 +616,15 @@ class TestTheBeaconCutIsStillTheCut:
         """The other half of the same invariant, over the file's default corpus — every
         document the same vector, so the salience spectrum is a tied plateau.
 
-        `beacon.cut._tie_tol()` (2026-08-23) makes the cut decline to break a plateau: there is
+        The lock's tie tolerance (`entroptics_context.lock._tie_tol`) makes the cut decline to break a plateau: there is
         no drop that clears the round-off of the arithmetic that produced the values, so the
         whole set is kept and the reported gap is `1.0` — the read ran and found no break. That
         is still the cut bounding the set, and the bound is still not the horizon: what comes
         back is exactly what the terms admitted and exactly what the uncut ranking scored, with
         nothing added and no arbitrary member dropped.
 
-        This is the regression that `_tie_tol()` exists for. Before it, this same corpus came
-        back as one artifact of three, chosen by `argsort` order.
+        Without the tolerance, this same corpus would come back as one artifact of three,
+        chosen by `argsort` order.
         """
         uncut = MantleQueryEngine(stack["oracle"], stack["cells"], cut=CUT_NONE)
         with_cut = _accessor(stack).search(_query(TERM))

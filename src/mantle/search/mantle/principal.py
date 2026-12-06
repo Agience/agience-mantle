@@ -58,3 +58,26 @@ def resolve_cell_principal(db, collection_id: str) -> str:
         ) from exc
     # No ancestors is a REAL answer: the collection is its own origin root.
     return root or collection_id
+
+
+def resolve_cell_principals(db, collection_ids) -> dict:
+    """`resolve_cell_principal` for many collections: `{collection_id: principal}`, every origin
+    chain walked a level at a time in batched reads (`get_origin_roots_many`). When the batched
+    walk fails each collection is resolved on its own, so one that cannot be is left out, as the
+    single read leaves it out by raising."""
+    ids = [str(c) for c in dict.fromkeys(collection_ids) if c]
+    many = getattr(db_store, "get_origin_roots_many", None)
+    if many is not None:
+        try:
+            roots = many(db, ids)
+            return {c: (roots.get(c) or c) for c in ids}
+        except Exception:  # noqa: BLE001 — read them one at a time, with that read's rules
+            logger.debug("batched origin walk failed; resolving cell principals one at a time",
+                         exc_info=True)
+    out = {}
+    for c in ids:
+        try:
+            out[c] = resolve_cell_principal(db, c)
+        except CellPrincipalUnresolved:
+            continue
+    return out

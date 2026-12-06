@@ -31,6 +31,28 @@ from mantle.entities.grant import Grant
 # each test fails on its own assertion.
 
 
+def _reaches_from(grants):
+    """`workspace_service._reaches_for` answered from *grants* on the node itself: a deny for the
+    action refuses, else an allow for it reaches."""
+    from mantle.entities.grant import grant_is_deny
+
+    def reaches(db, user_id, node_id, action):
+        flag = "can_" + action
+        if any(grant_is_deny(g) and getattr(g, flag, False) is True for g in grants):
+            return False
+        return any(not grant_is_deny(g) and getattr(g, flag, False) is True for g in grants)
+    return reaches
+
+
+def _reaches_via(seek):
+    """`_reaches_from` over the grants *seek* gives for the node, a stand-in for the old
+    per-resource grant read."""
+    def reaches(db, user_id, node_id, action):
+        return _reaches_from(list(seek(db, grantee_id=user_id, resource_id=node_id)))(
+            db, user_id, node_id, action)
+    return reaches
+
+
 def _sym(module, name, why):
     import importlib
 
@@ -267,8 +289,8 @@ def test_read_only_grant_cannot_update_or_delete_a_workspace():
     with (
         patch("mantle.services.workspace_service.store.get_collection_by_id", return_value=MagicMock()),
         patch(
-            "mantle.services.workspace_service.store.get_active_grants_for_principal_resource",
-            return_value=[read_only],
+            "mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_from([read_only]),
         ),
     ):
         # POSITIVE CONTROL: reading still works.
@@ -294,8 +316,8 @@ def test_deny_grant_blocks_workspace_access():
     with (
         patch("mantle.services.workspace_service.store.get_collection_by_id", return_value=MagicMock()),
         patch(
-            "mantle.services.workspace_service.store.get_active_grants_for_principal_resource",
-            return_value=[deny],
+            "mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_from([deny]),
         ),
     ):
         with pytest.raises(HTTPException) as exc:
@@ -346,13 +368,15 @@ def test_grant_on_root_id_is_honoured_for_a_version():
 
     from mantle.services import dependencies
 
-    grant = MagicMock(can_read=True, effect="allow")
+    from mantle.entities.grant import Grant as GrantEntity
+
+    grant = GrantEntity("r1", "user", "u1", "owner", can_read=True)
     db = MagicMock()
     db.artifacts.get_artifact.side_effect = (
         lambda aid: {"id": "v2", "root_id": "r1"} if aid == "v2" else None)
 
-    def _grants(_db, grantee_id, resource_id):
-        return [grant] if resource_id == "r1" else []
+    def _grants(_db, grantee_id=None, **_kind):
+        return [grant]
 
     auth = MagicMock(
         principal_type="user", user_id="u1", grants=[],
@@ -360,7 +384,7 @@ def test_grant_on_root_id_is_honoured_for_a_version():
     )
 
     with (
-        patch("mantle.db.backend.get_active_grants_for_principal_resource", side_effect=_grants),
+        patch("mantle.db.backend.get_active_grants_for_grantee", side_effect=_grants),
         patch("mantle.db.backend.get_origin_parent", return_value=None),
     ):
         result = dependencies.check_access(auth, "v2", "read", db)

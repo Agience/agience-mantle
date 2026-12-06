@@ -116,7 +116,7 @@ def _lattice_prop_mask(v):
 
 
 def _lattice_allows(column_value, action: str) -> bool:
-    """Verbatim membership test from `lattice_api.list_origin_descendants` (and, identically,
+    """Verbatim membership test from `lattice_api.list_cone_descendants` (and, identically,
     `services.dependencies.check_access`): ``mask is not None and action not in mask`` prunes,
     so anything else propagates."""
     mask = _lattice_prop_mask(column_value)

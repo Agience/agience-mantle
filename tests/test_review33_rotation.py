@@ -3,7 +3,7 @@
 F2. `rekey_collections --rotate-again <root>` rotates a charged root whose key carries a valid
     mark, onto a fresh key and kcv: the operator's way past a split that stored Origin's share and
     failed its read-back.
-F3. On the production plane the server refuses to start without its lock (elsewhere it logs), and
+F3. The server refuses to start without its lock, on every plane, unless told to share, and
     step 21 holds the lock for the whole rotation, so a server cannot start beside it.
 """
 from __future__ import annotations
@@ -70,7 +70,7 @@ def test_step_21_holds_the_lock_for_the_whole_rotation(charged, tmp_path, monkey
     assert _held_from_another_process(path) is False  # and it is let go after
 
 
-def test_the_server_refuses_to_start_unlocked_on_production(tmp_path, monkeypatch):
+def test_the_server_refuses_to_start_unlocked_on_every_plane(tmp_path, monkeypatch):
     from mantle.services import server_lock
 
     path = str(tmp_path / "server.lock")
@@ -79,11 +79,14 @@ def test_the_server_refuses_to_start_unlocked_on_production(tmp_path, monkeypatc
     other = subprocess.Popen([sys.executable, "-c", code, path], stdout=subprocess.PIPE, text=True)
     try:
         assert other.stdout.readline().strip() == "held"
-        monkeypatch.setenv("AGIENCE_PLANE", "production")
-        with pytest.raises(RuntimeError):
-            server_lock.take_for_server(path)
-        monkeypatch.setenv("AGIENCE_PLANE", "home")
-        assert server_lock.take_for_server(path) is None           # logged, not refused
+        monkeypatch.delenv("MANTLE_SERVER_LOCK", raising=False)
+        monkeypatch.delenv("MANTLE_SERVER_LOCK_PARENT", raising=False)
+        for plane in ("production", "home", "dev", ""):
+            monkeypatch.setenv("AGIENCE_PLANE", plane)
+            with pytest.raises(RuntimeError):
+                server_lock.take_for_server(path)
+        monkeypatch.setenv("MANTLE_SERVER_LOCK", "shared")
+        assert server_lock.take_for_server(path) is None           # told to share: logged
     finally:
         other.kill()
         other.wait()

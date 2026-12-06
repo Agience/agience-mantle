@@ -113,7 +113,7 @@ _LONG_TO_SHORT = {
 # Slot-write atomicity
 # ---------------------------------------------------------------------------
 
-_FALLBACK_LOCKS: Dict[str, threading.Lock] = {}
+_FALLBACK_LOCKS: Dict[str, threading.RLock] = {}
 _FALLBACK_LOCKS_GUARD = threading.Lock()
 
 
@@ -135,8 +135,10 @@ def _atomic_slot_writes(postings: Any, principal_id: str) -> Iterator[None]:
 
     Reached through `getattr` like every other optional method on the protocol: a store without a
     transaction falls back to a process-wide per-principal lock, which is strictly better than
-    nothing and strictly worse than a transaction. `InMemoryPostingStore` is the store that lands
-    here, and it is single-process by construction.
+    nothing and strictly worse than a transaction. `InMemoryPostingStore` is a store that lands
+    here, and it is single-process by construction; the vector arm's cell stores land here too
+    (`MantleIndexer`). The lock is re-entrant, so a section opened inside another on the same thread
+    for the same principal goes on rather than waiting on itself.
     """
     txn = getattr(postings, "transaction", None)
     if txn is not None:
@@ -146,7 +148,7 @@ def _atomic_slot_writes(postings: Any, principal_id: str) -> Iterator[None]:
     with _FALLBACK_LOCKS_GUARD:
         lock = _FALLBACK_LOCKS.get(principal_id)
         if lock is None:
-            lock = _FALLBACK_LOCKS[principal_id] = threading.Lock()
+            lock = _FALLBACK_LOCKS[principal_id] = threading.RLock()
     with lock:
         yield
 
@@ -208,7 +210,7 @@ class SseIndexer:
         request: Any,          # the provider's policy object (oracle.KeyRequest in the platform)
     ) -> int:
         """Index (or re-index) one artifact. Returns the number of distinct
-        blind tokens written / updated.
+        blind tokens it is indexed under.
 
         ``fields`` maps long-form field name to its raw text. Only fields
         in :data:`_LONG_TO_SHORT` are indexed; others are silently ignored
@@ -216,7 +218,8 @@ class SseIndexer:
 
         Re-index path: if a manifest already exists for the artifact, its prior token list is
         read and diffed against the new set. Tokens that were in the prior set but not the new
-        one have the artifact's entry stripped (and the posting list deleted if it goes empty).
+        one have the artifact's entry stripped (and the posting list deleted if it goes empty);
+        tokens only in the new set are written; tokens in both are left as they are.
         """
         if not principal_id:
             raise ValueError("principal_id is required")
@@ -303,14 +306,26 @@ class SseIndexer:
                     aad=manifest_aad(principal_id, artifact_id),
                 ))
 
-            # ---- 3. Diff: drop tokens that left, upsert tokens that stay/arrive
+            # ---- 3. Diff: drop tokens that left, write tokens that arrive -------
+            # A token the manifest already names has its entry already: the entry is keyed by
+            # (token, artifact, collection) and holds nothing else that varies, since the field
+            # is part of the token. So an edit writes only what it changed, and an unchanged
+            # re-index writes nothing.
             for tok in old_tokens - new_tokens:
                 self._strip_entry(
                     principal_id, owner_sse_key, tok, artifact_id, collection_id,
                 )
 
+            # A legacy whole-slot blob converts on the next write of its artifact, kept tokens
+            # included; one read says whether this principal has any left, so a store with none
+            # (every store written since the entry layout) reads no slot per token.
+            legacy = self._has_legacy(principal_id)
             for tok, entry in new_entries.items():
-                self._upsert_into_posting(principal_id, owner_sse_key, tok, entry)
+                if tok not in old_tokens:
+                    self._upsert_into_posting(principal_id, owner_sse_key, tok, entry,
+                                              legacy=legacy)
+                elif legacy:
+                    self._absorb_legacy_slot(principal_id, owner_sse_key, tok)
 
             # ---- 4. Update manifest --------------------------------------
             if new_tokens:
@@ -393,12 +408,20 @@ class SseIndexer:
     # Internals
     # ------------------------------------------------------------------
 
+    def _has_legacy(self, principal_id: str) -> bool:
+        """Whether ``principal_id`` may have a legacy whole-slot blob left: the store's answer, or
+        True for a store that cannot say."""
+        ask = getattr(self._postings, "has_legacy_postings", None)
+        return True if ask is None else bool(ask(principal_id))
+
     def _upsert_into_posting(
         self,
         principal_id: str,
         owner_sse_key: bytes,
         blind_token: str,
         entry: dict,
+        *,
+        legacy: bool = True,
     ) -> None:
         """Seal ONE entry and hand it to the store. No read, no scan, no re-encrypt.
 
@@ -412,7 +435,8 @@ class SseIndexer:
         than the slot AAD could, because a slot held every collection's entries and had no single
         collection to name.
         """
-        self._absorb_legacy_slot(principal_id, owner_sse_key, blind_token)
+        if legacy:
+            self._absorb_legacy_slot(principal_id, owner_sse_key, blind_token)
         self._postings.add_entry(
             principal_id, blind_token,
             str(entry.get("artifact_id") or ""), str(entry.get("collection_id") or ""),

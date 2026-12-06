@@ -69,7 +69,7 @@ def bind(*, match=None, projection=None) -> None:
 #:
 #: `_registered_seam` reads what a host registered with `prism.runner`, and on a node where the
 #: runner shares mantle's process that map is already populated. A standalone mantle node — the
-#: store running on its own port, which is how node 71 runs it — imports no runner, so the map is
+#: store running on its own port, which is how a deployed node runs it — imports no runner, so the map is
 #: empty and every recall answers `ordering: "coverage"`, the correct answer for a node with no
 #: ontology in it. An editor talking to that node over MCP gets the reach-ranked `recall` the
 #: moment the ontology is in the same process.

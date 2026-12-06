@@ -148,15 +148,28 @@ def _type_of(entity: Any) -> str:
     return _content_type(entity, ctx)
 
 
+def _rules_known() -> None:
+    """Refuse (503) while the type definitions are not loaded: no type's rules are known then,
+    and a write checked against none would skip them all."""
+    from mantle.services import type_offers
+    why = type_offers.load_error()
+    if why:
+        raise CreateRefused(503, f"the type definitions are not loaded ({why}), so this write's "
+                                 "type rules cannot be checked; nothing was written. Retry once "
+                                 "the node reports ready.")
+
+
 def rules_for(entity: Any) -> Dict[str, dict]:
     """The ``on_create`` rules of ``entity``'s type; empty for nearly every type."""
     from mantle.services import type_offers
+    _rules_known()
     return type_offers.on_create_rules(_type_of(entity))
 
 
 def stamps_for(entity: Any) -> Dict[str, dict]:
     """The ``on_update`` stamps of ``entity``'s type; empty for nearly every type."""
     from mantle.services import type_offers
+    _rules_known()
     return type_offers.on_update_rules(_type_of(entity))
 
 
@@ -173,17 +186,51 @@ def guarded_fields(rules: Dict[str, dict]) -> List[str]:
     return out
 
 
+#: The stored versions one write has read and opened, by artifact id, while `reading_prior` holds.
+_prior: contextvars.ContextVar[Optional[Dict[str, Tuple[bool, Optional[Dict[str, Any]]]]]] = \
+    contextvars.ContextVar("mantle_write_prior", default=None)
+
+
+@contextlib.contextmanager
+def reading_prior() -> Iterator[None]:
+    """While it holds, each artifact's stored version is read and opened once, however many guards
+    ask for it: one write's checks decide on one version, and the key oracle is asked once. Held
+    only before the write's own put, so nothing after the put sees the version it replaced."""
+    token = _prior.set({})
+    try:
+        yield
+    finally:
+        _prior.reset(token)
+
+
+def opened_prior(db: Any, artifact_id: Optional[str]) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """(exists, the stored version opened, or None when it cannot be opened here). Each caller gets
+    its own copy."""
+    import copy
+
+    from mantle.db import doc_boundary
+    memo, key = _prior.get(), str(artifact_id or "")
+    if memo is not None and key in memo:
+        exists, opened = memo[key]
+    else:
+        prior = db.artifacts.get_artifact(artifact_id) if artifact_id else None
+        exists, opened = bool(prior), None
+        if prior:
+            opened = dict(prior)
+            try:
+                doc_boundary.decrypt_artifact_content(opened, strict=True)
+            except Exception:
+                opened = None
+        if memo is not None:
+            memo[key] = (exists, opened)
+    return exists, (copy.deepcopy(opened) if opened is not None else None)
+
+
 def _stored_context(db: Any, artifact_id: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
     """(exists, plaintext context or None when it cannot be opened here)."""
-    from mantle.db import doc_boundary
-    prior = db.artifacts.get_artifact(artifact_id) if artifact_id else None
-    if not prior:
-        return False, None
-    opened = dict(prior)
-    try:
-        doc_boundary.decrypt_artifact_content(opened, strict=True)
-    except Exception:
-        return True, None
+    exists, opened = opened_prior(db, artifact_id)
+    if opened is None:
+        return exists, None
     ctx, _ = _ctx_of(opened.get("context"))
     return True, ctx
 
@@ -294,15 +341,17 @@ def _last_of(pctx: Dict[str, Any]) -> int:
 
 
 def _write_provider(db: Any, doc: Dict[str, Any], pctx: Dict[str, Any], as_string: bool) -> None:
-    """Write the provider's counter in place and announce it once the write commits. Its context
-    is readable configuration and the counter is not content, so no version is cut. A rolled-back
-    transaction drops the announcement with the write."""
+    """Write the provider's counter in place and announce it in the same write: its log row
+    commits with it and it is delivered once it commits. Its context is readable configuration and
+    the counter is not content, so no version is cut. A rolled-back transaction drops the
+    announcement with the write."""
     from mantle.db import doc_boundary
     out = {k: v for k, v in doc.items() if k not in ("_origin", "_seq")}
     out["context"] = json.dumps(pctx) if as_string else pctx
-    db.artifacts.put_artifact(out, new_version=False)
-    announced = {**doc, "context": dict(pctx)}
-    db.conn.after_commit(lambda: doc_boundary.emit_artifact_change(announced, "artifact.updated"))
+    with db.conn.write():
+        db.artifacts.put_artifact(out, new_version=False)
+        doc_boundary.emit_artifact_change({**doc, "context": dict(pctx)}, doc_boundary.UPDATED,
+                                          conn=db.conn)
 
 
 def _number(db: Any, entity: Any, field: str, rule: dict, provider_id: str,
@@ -606,6 +655,7 @@ def guard_types(db: Any, entity: Any, *, update: bool = False) -> None:
     """Refuse a write its type's declared fields refuse (`type_offers.context_problems`), naming
     each field. On an update an ``immutable`` field left out keeps its stored value."""
     from mantle.services import type_offers
+    _rules_known()
     ct = _type_of(entity)
     if not type_offers.is_typed(ct):
         return
@@ -623,10 +673,9 @@ def guard_types(db: Any, entity: Any, *, update: bool = False) -> None:
 
 
 def _live_type(db: Any, root_id: str) -> str:
-    from mantle.db import lattice_api
-    for doc in reversed(lattice_api._versions(db, root_id) or []):
-        if lattice_api.state_of(doc) != "archived":
-            return str(doc.get("content_type") or "")
+    live = db.artifacts.newest_of_many([root_id], live=True).get(str(root_id))
+    if live is not None:
+        return str(live.get("content_type") or "")
     raw = db.artifacts.get_artifact(root_id) or {}
     return str(raw.get("content_type") or "")
 
@@ -714,7 +763,8 @@ def adopt(db: Any, provider_id: str, collection_id: str, pattern: str, *, field:
     item whose ``field`` is empty gets the number and its key, and with ``strip`` the matched text
     is removed from its title. The provider's ``last`` becomes the highest number. Two items with
     one number refuse the whole run, listing them. ``dry_run`` (the default) writes nothing and
-    returns the changes."""
+    returns the changes. The writes are one transaction, co-signed as one store call
+    (`lattice_api.cosigned_write`)."""
     from mantle.db import lattice_api
     from mantle.services import type_offers
 
@@ -774,8 +824,7 @@ def adopt(db: Any, provider_id: str, collection_id: str, pattern: str, *, field:
     if dry_run:
         return report
 
-    token = _adopting.set(True)
-    try:
+    def write() -> None:
         with db.conn.write():
             for c in changes:
                 entity = lattice_api.get_artifact(db, c["id"])
@@ -791,6 +840,12 @@ def adopt(db: Any, provider_id: str, collection_id: str, pattern: str, *, field:
                 lattice_api.update_artifact(db, entity)
             pctx["last"] = highest
             _write_provider(db, doc, pctx, p_string)
+
+    # One co-signed store call: a change to reach the block makes is asked of Origin with no lock
+    # held, and the block runs again when what it depends on changed meanwhile.
+    token = _adopting.set(True)
+    try:
+        lattice_api.cosigned_write(db, write)
     finally:
         _adopting.reset(token)
     return report

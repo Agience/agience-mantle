@@ -72,6 +72,9 @@ class OriginClient:
         # became a localhost address that nothing answers.
         configured = base_uri if base_uri is not None else getattr(config, "ORIGIN_URI", "")
         self._base = (configured or "").strip().rstrip("/")
+        #: A base handed in names its Origin; the configured one counts only when an operator
+        #: declared an authority (`config.authority_is_declared`), not when it is the default.
+        self._named = base_uri is not None
         self._client = httpx.Client(
             timeout=httpx.Timeout(_REQUEST_TIMEOUT_SECONDS, connect=_CONNECT_TIMEOUT_SECONDS)
         )
@@ -82,8 +85,15 @@ class OriginClient:
 
     @property
     def enabled(self) -> bool:
-        """False when no Origin URI is configured — a standalone node has nothing to call."""
-        return bool(self._base)
+        """False when no Origin is configured: `ORIGIN_URI` empty, or never set by the environment
+        or a stored setting (its default, `http://localhost:8080`, declares nothing). A
+        standalone node has nothing to call."""
+        if not self._base:
+            return False
+        if self._named:
+            return True
+        from mantle import config
+        return config.authority_named()
 
     def _connect_timeout(self) -> float:
         """The connect budget for ONE address, so the probe as a whole costs the budget.

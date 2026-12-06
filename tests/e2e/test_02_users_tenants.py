@@ -20,7 +20,7 @@ def test_first_visible_provisions_and_returns_a_page(user_factory):
     r = u["api"].get("/artifacts/visible", params={"action": "read"})
     assert r.status_code == 200, r.text
     body = r.json()
-    assert set(body) == {"items", "total", "has_more"}, body
+    assert set(body) == {"items", "total", "has_more", "next_cursor"}, body
     assert isinstance(body["items"], list)
 
 

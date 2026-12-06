@@ -50,7 +50,7 @@ def _artifact(description: str, *content_types: str) -> Dict[str, Any]:
 
 
 #: What a step reads or answers from: a note, a file, or a collection or workspace of them. A field
-#: naming no type is offered collections alone (BUG-052, 2026-11-10: a single note could not be
+#: naming no type is offered collections alone (a single note could not be
 #: linked as evidence).
 ITEM_TYPES = ("text/markdown", "text/plain", "application/pdf")
 
@@ -71,8 +71,7 @@ OPERATORS: List[Dict[str, Any]] = [
          "inbox_to": _artifact("Where each difference waits for a person", WORKSPACE_CT, COLLECTION_CT),
          "out_to": _artifact("Where the reconciliation is written (the accounts' collection when left out)",
                              COLLECTION_CT, WORKSPACE_CT)}}},
-    # In a workflow it answers from the items linked to it, which the run's grant lists (John,
-    # 2026-11-10, BUG-052): a grant reaches what it names and never a search across everything, and
+    # In a workflow it answers from the items linked to it, which the run's grant lists: a grant reaches what it names and never a search across everything, and
     # Sage answers in itself, with no second hop. Ask anything still searches every note.
     {"slug": "op-answer-from-my-notes", "title": "Answer from my notes", "public": True,
      "description": "Answer a question with cited extracts from the item it is given.",
@@ -91,7 +90,7 @@ OPERATORS: List[Dict[str, Any]] = [
          "title": {"type": "string"},
          "reason": {"type": "string", "description": "Why it needs a person"},
          "source_id": _artifact("What raised it (optional)")}}},
-    # A server artifact's tool as a step (John, 2026-11-12, pilot check 5): the server is an input
+    # A server artifact's tool as a step (pilot check 5): the server is an input
     # artifact, so the step links it and the run's grant reaches it; Iris sends one tools/call with
     # the server's own key, never the caller's credential.
     {"slug": "op-use-a-server-tool", "title": "Use a server tool", "public": True,
@@ -108,7 +107,7 @@ OPERATORS: List[Dict[str, Any]] = [
      "server": "sage", "tool": "browse_collections",
      "input_schema": {"type": "object", "properties": {"limit": {"type": "integer"}}}},
     # One item, named by a link: what a timer's grant reaches, so a scheduled workflow can read with
-    # Sage (2026-11-10, BUG-051: Sage's only operator listed everything, which no timer reaches).
+    # Sage, whose only operator would otherwise list everything, which no timer reaches.
     {"slug": "op-read-an-item", "title": "Read an item", "public": True,
      "description": "Read one item you can reach: its title, type and what it holds.",
      "server": "sage", "tool": "get_artifact",
@@ -154,7 +153,7 @@ def platform_search_id() -> str:
 def catalog_title(artifact_id: str) -> str:
     """The title of the platform operator (or the operators' collection) `artifact_id` names, from
     its definition here: what a reader is shown when the node cannot open the sealed title, as on
-    staging, which holds none of production's keys (BUG-057). Empty for any other id."""
+    staging, which holds none of production's keys. Empty for any other id."""
     if not artifact_id:
         return ""
     titles = {_COLLECTION_SLUG: "Platform operators", **{o["slug"]: o["title"] for o in OPERATORS},
@@ -202,7 +201,7 @@ def _converge_unsealed(db: Database, artifact_id: str, *, context: dict, name: s
 
 def _ensure(db: Database, artifact_id: str, **kw) -> bool:
     """`_ensure_artifact`, and on the release candidate, for a row this node cannot seal,
-    `_converge_unsealed` (BUG-057)."""
+    `_converge_unsealed`."""
     from mantle.services.seed_provisioning.platform_email import _ensure_artifact
     try:
         return _ensure_artifact(db, artifact_id, **kw)
@@ -247,8 +246,9 @@ def ensure_definitions_grant(db: Database, operator: str, collection_id: str) ->
     grant was made.
 
     Where Origin keeps the ledger, Origin makes the grant as the operator's own entry, on the
-    collection it derives from the instance namespace, and this store applies it from the ledger.
-    Without a ledger, the grant is written here."""
+    collection it derives from the instance namespace, and this store applies it from the ledger;
+    when Origin keeps the ledger and its client cannot be reached, no grant is made. Without a
+    ledger, the grant is written here."""
     from mantle.db.backend import upsert_user_collection_grant
     from mantle.services.peer_signing import get_system_principal_id
 
@@ -258,6 +258,10 @@ def ensure_definitions_grant(db: Database, operator: str, collection_id: str) ->
         if answer.get("granted"):
             apply_remote(db)
         return bool(answer.get("granted"))
+    if _to_origin():
+        # Origin keeps the ledger but its client is out of reach (wrapped): Origin refuses a grant
+        # asked on a token Mantle holds, so none is asked for here.
+        return False
     system = get_system_principal_id()
     if not system or not collection_id or str(system) == str(operator):
         return False
@@ -271,7 +275,7 @@ def _as_operator(operator: str):
     """Act as the operator for the provisioning. When the operator is already acting, on their own
     request through the admin seed route, keep that principal and the credential it carries: under
     custody a bare principal of the same id is given no key, and the provisioning fails
-    (2026-11-11, the home test node; John chose the admin route over a job grant)."""
+    (the home test node; the admin route is used rather than a job grant)."""
     from contextlib import nullcontext
 
     from mantle.services.acting_principal import acting_as, current_acting_principal
@@ -305,12 +309,12 @@ def ensure_platform_operators(db: Database) -> bool:
         rooted = ""
         # Made as any creator makes a container: the root and the creator's own grant in one batch,
         # which Origin co-signs. The release candidate, a copy of production that cannot seal under
-        # its keys, converges the row in the open (BUG-057).
+        # its keys, converges the row in the open.
         if not _exists(db, coll) and not _on_rc():
             if _to_origin() and not _carries_credential():
                 # Origin co-signs the root only on the operator's own credential: with none (startup),
                 # a row written here would be unknown to Origin and refuse every creation edge from
-                # it (B-978). The seed route, on the operator's request, creates it.
+                # it. The seed route, on the operator's request, creates it.
                 logger.info("platform_operators: the collection needs the operator's credential — will retry")
                 return False
             from mantle.services import workspace_service
@@ -476,7 +480,7 @@ def _root_at_origin(db: Database, operator: str, coll: str) -> str:
     grant on it, in one batch: the root by the operator now, as `create_container` roots a new one.
     A collection written before Origin co-signed this store's reach (an earlier start with no
     credential) is otherwise unknown to Origin's replica, and Origin refuses every creation edge
-    from it (B-978). Origin answers both unchanged once it holds them, and appends nothing."""
+    from it. Origin answers both unchanged once it holds them, and appends nothing."""
     from datetime import datetime, timezone
 
     from mantle.db import reach_journal as rj
@@ -616,7 +620,7 @@ def _is_unsealable_here(exc: BaseException) -> bool:
 def _left_to_the_seed(db: Database) -> bool:
     """A store whose changes to reach go to Origin, with no operators collection yet: this pass
     carries no operator credential, so a collection it wrote would be unknown to Origin's replica
-    and refuse every creation edge from it (B-978). The seed route creates it on the operator's
+    and refuse every creation edge from it. The seed route creates it on the operator's
     request, which Origin co-signs; this pass then converges it."""
     from mantle.services.authority_ledger import mode
     coll = ids().get(_COLLECTION_SLUG)
@@ -649,7 +653,9 @@ def main() -> int:
     config.load_settings_from_db()
     if _left_to_the_seed(db):
         return 0
-    with system_acting_context(scope="platform.operators-seed"):
+    from mantle.system.pace import Pace
+
+    with system_acting_context(scope="platform.operators-seed"),             Pace.from_env("platform_operators").writes(db):
         try:
             provisioned = ensure_platform_operators(db)
         except Exception as exc:

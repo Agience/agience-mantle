@@ -102,21 +102,21 @@ def test_the_seed_shape_is_the_dangerous_one() -> None:
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════
-# 1 · `db.access.invokable_resources` — the sharpest site: it failed OPEN
+# 1 · `db.access.may_invoke` — the sharpest site: it failed OPEN
 # ═════════════════════════════════════════════════════════════════════════════════════════
 #
 # Discharge actuates the world. `may_invoke` and `DischargeAuthority.may_discharge` answer from
-# this set, so a deny grant reading as an allow here is not an information leak, it is a firing.
+# the invoke light cone, so a deny grant reading as an allow here is not an information leak, it
+# is a firing.
 
 def test_a_deny_invoke_grant_does_not_authorise_discharge(store) -> None:
     from mantle.db import access
 
     _grant(store, resource_id="crystal-1", grantee="mallory", effect="deny", actions={"invoke"})
 
-    assert access.invokable_resources(store, "mallory") == set(), (
+    assert access.may_invoke(store, "crystal-1", "mallory") is False, (
         "a deny-effect grant carrying can_invoke seeded the discharge light cone — S1, and it "
-        "fails OPEN: this is the set `may_invoke` answers from")
-    assert access.may_invoke(store, "crystal-1", "mallory") is False
+        "fails OPEN")
     assert access.DischargeAuthority(store).may_discharge("mallory", "crystal-1") is False
 
 
@@ -201,114 +201,120 @@ def test_a_deny_grantee_is_not_reported_as_owner_when_a_real_holder_exists(store
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════
-# 3 · `db.lattice_api.get_active_collection_ids_for_user` — the read cone, and it failed OPEN
+# 3 · `db.access.granted_resources` / `reachable_collections` — the read cone, and it failed OPEN
 # ═════════════════════════════════════════════════════════════════════════════════════════
 
 def test_a_deny_read_grant_does_not_seed_the_read_light_cone(store) -> None:
-    from mantle.db import lattice_api as la
     from mantle.db import access
 
     _grant(store, resource_id="col-secret", grantee="mallory", effect="deny", actions={"read"})
 
-    assert la.get_active_collection_ids_for_user(store, "mallory") == [], (
+    assert access.granted_resources(store, "mallory") == [], (
         "a deny-effect grant carrying can_read seeded the reader's own light cone")
     assert access.reachable_collections(store, "mallory") == set()
 
 
 def test_an_allow_read_grant_still_seeds_the_read_light_cone(store) -> None:
-    from mantle.db import lattice_api as la
+    from mantle.db import access
 
     _grant(store, resource_id="col-mine", grantee="alice", effect="allow", actions={"read"})
-    assert la.get_active_collection_ids_for_user(store, "alice") == ["col-mine"]
+    assert access.granted_resources(store, "alice") == ["col-mine"]
+    assert access.reachable_collections(store, "alice") == {"col-mine"}
 
 
 def test_a_deny_read_beats_an_allow_read_on_the_same_resource(store) -> None:
-    from mantle.db import lattice_api as la
+    from mantle.db import access
 
     _grant(store, resource_id="col-mine", grantee="bob", effect="allow", actions={"read"})
     _grant(store, resource_id="col-mine", grantee="bob", effect="deny", actions={"read"})
-    assert la.get_active_collection_ids_for_user(store, "bob") == []
+    assert access.granted_resources(store, "bob") == []
+    assert access.reachable_collections(store, "bob") == set()
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════
 # 4 · `services.grant_service` — share / admin, and the invite ceiling above them
 # ═════════════════════════════════════════════════════════════════════════════════════════
 #
-# These take a `Database`, so the grant lookup is stubbed rather than stored: the defect was in
-# how the returned grants were READ, not in how they were found, and stubbing the lookup is what
-# makes the seeded shape unambiguous.
+# These read through the diamond resolver (`grant_service._held`), so the grants are stored and the
+# answer is the resolver's: a stub of one node's grants would test a reader that no longer exists.
 
-@pytest.fixture()
-def grants_returning(monkeypatch):
-    """Point `grant_service`'s only grant lookup at a fixed list."""
-    def _install(*grants):
-        from mantle.services import grant_service
-        monkeypatch.setattr(
-            grant_service, "get_active_grants_for_principal_resource",
-            lambda db, grantee_id, resource_id: list(grants))
-    return _install
-
-
-def _entity(effect, **flags):
-    return GrantEntity(resource_id="res", grantee_type="user", grantee_id="u",
-                       granted_by="o", effect=effect, state=GrantEntity.STATE_ACTIVE,
-                       **{"can_read": False, **flags})
-
-
-def test_a_deny_grant_does_not_confer_share_or_admin(grants_returning) -> None:
+def test_a_deny_grant_does_not_confer_share_or_admin(store) -> None:
     from mantle.services import grant_service
 
-    grants_returning(_entity("deny", can_share=True, can_admin=True))
+    _grant(store, resource_id="res", grantee="u", effect="deny", actions={"share", "admin"})
 
-    assert grant_service.can_share(None, "u", "res") is False, (
+    assert grant_service.can_share(store, "u", "res") is False, (
         "a deny grant carrying can_share conferred the right to mint invites")
-    assert grant_service.can_admin(None, "u", "res") is False, (
+    assert grant_service.can_admin(store, "u", "res") is False, (
         "a deny grant carrying can_admin conferred grant administration")
 
 
-def test_an_allow_grant_still_confers_share_and_admin(grants_returning) -> None:
+def test_an_allow_grant_still_confers_share_and_admin(store) -> None:
     from mantle.services import grant_service
 
-    grants_returning(_entity("allow", can_share=True, can_admin=True))
-    assert grant_service.can_share(None, "u", "res") is True
-    assert grant_service.can_admin(None, "u", "res") is True
+    _grant(store, resource_id="res", grantee="u", effect="allow", actions={"share", "admin"})
+    assert grant_service.can_share(store, "u", "res") is True
+    assert grant_service.can_admin(store, "u", "res") is True
 
 
-def test_a_deny_beats_an_allow_for_share(grants_returning) -> None:
+def test_a_deny_beats_an_allow_for_share(store) -> None:
     from mantle.services import grant_service
 
-    grants_returning(_entity("allow", can_share=True), _entity("deny", can_share=True))
-    assert grant_service.can_share(None, "u", "res") is False
+    _grant(store, resource_id="res", grantee="u", effect="allow", actions={"share"})
+    _grant(store, resource_id="res", grantee="u", effect="deny", actions={"share"})
+    assert grant_service.can_share(store, "u", "res") is False
 
 
-def test_the_column_named_shim_agrees_with_the_action_named_question(grants_returning) -> None:
+def test_the_column_named_shim_agrees_with_the_action_named_question(store) -> None:
     """`user_has_any_flag` is a back-compat spelling, not a second implementation. An unknown
     flag name must contribute nothing rather than open a hole."""
     from mantle.services import grant_service
 
-    grants_returning(_entity("allow", can_share=True))
-    assert grant_service.user_has_any_flag(None, "u", "res", "can_share") is True
-    assert grant_service.user_has_any_flag(None, "u", "res", "can_publish") is False
-    assert grant_service.user_has_any_flag(None, "u", "res") is False
+    _grant(store, resource_id="res-a", grantee="u", effect="allow", actions={"share"})
+    assert grant_service.user_has_any_flag(store, "u", "res-a", "can_share") is True
+    assert grant_service.user_has_any_flag(store, "u", "res-a", "can_publish") is False
+    assert grant_service.user_has_any_flag(store, "u", "res-a") is False
 
-    grants_returning(_entity("deny", can_share=True))
-    assert grant_service.user_has_any_flag(None, "u", "res", "can_share") is False
+    _grant(store, resource_id="res-b", grantee="u", effect="deny", actions={"share"})
+    assert grant_service.user_has_any_flag(store, "u", "res-b", "can_share") is False
 
 
-def test_a_deny_grant_is_not_a_ceiling_an_invite_can_be_minted_against(grants_returning) -> None:
+def test_a_deny_grant_is_not_a_ceiling_an_invite_can_be_minted_against(store) -> None:
     """`effective_flags` is the ceiling `create_invite` clamps a role preset against, so a flag
     wrongly reported held here becomes a real grant on somebody's account one claim later: mint
     an `admin` invite, claim it, and a denial has been converted into an allow."""
     from mantle.services import grant_service
 
-    grants_returning(_entity("deny", can_admin=True, can_share=True))
-    held = grant_service.effective_flags(None, "u", "res")
+    _grant(store, resource_id="res-a", grantee="u", effect="deny", actions={"admin", "share"})
+    held = grant_service.effective_flags(store, "u", "res-a")
     assert held["can_admin"] is False and held["can_share"] is False
 
-    grants_returning(_entity("allow", can_share=True), _entity("deny", can_admin=True))
-    held = grant_service.effective_flags(None, "u", "res")
+    _grant(store, resource_id="res-b", grantee="u", effect="allow", actions={"share"})
+    _grant(store, resource_id="res-b", grantee="u", effect="deny", actions={"admin"})
+    held = grant_service.effective_flags(store, "u", "res-b")
     assert held["can_share"] is True, "the allow half must survive"
     assert held["can_admin"] is False, "the deny must remove what it names, whatever the order"
+
+
+def test_share_and_admin_are_held_on_the_resource_itself_as_origin_rules(store) -> None:
+    """Share and admin read through the diamond resolver's seeds (B-4932), and stay held directly
+    on the resource: Origin co-signs a grant change only for admin (or share, for an invite) held
+    on the resource itself (`authority_reach.Reach.has_any_action`), so a share grant on a
+    container gives no share on its member, and a deny on the member takes a direct grant away."""
+    from mantle.db import lattice_api as la
+    from mantle.services import grant_service
+
+    la.add_artifact_to_collection(store, "shelf", "doc", origin=True, propagate=None)
+    _grant(store, resource_id="shelf", grantee="u", effect="allow", actions={"read", "share"})
+    assert grant_service.can_share(store, "u", "shelf") is True
+    assert grant_service.can_share(store, "u", "doc") is False, "not conducted to the member"
+    assert grant_service.effective_flags(store, "u", "doc")["can_share"] is False
+
+    _grant(store, resource_id="doc", grantee="u", effect="allow", actions={"share", "admin"})
+    _grant(store, resource_id="doc", grantee="u", effect="deny", actions={"share"})
+    assert grant_service.can_share(store, "u", "doc") is False, "a deny on any asked action refuses"
+    held = grant_service.effective_flags(store, "u", "doc")
+    assert (held["can_share"], held["can_admin"]) == (False, True)
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════
@@ -339,7 +345,7 @@ def _list_visible(bearer_grant, action="read"):
             content_type=None, action=action, limit=100, offset=0, auth=auth, store_db=None))
     #: `/visible` returns `{items, total, has_more}` since 2026-08-25 (P-6/P-7). Asserted here so
     #: every test below keeps comparing a plain list while the envelope itself stays covered.
-    assert set(body) == {"items", "total", "has_more"}, "the list envelope changed: %r" % (body,)
+    assert set(body) == {"items", "total", "has_more", "next_cursor"}, "the list envelope changed: %r" % (body,)
     return body["items"]
 
 
@@ -398,7 +404,7 @@ def _frozen_decode(v):
 
 
 def _inline_prune(mask, action) -> bool:
-    """The expression as `list_origin_descendants` and `check_access` each used to spell it.
+    """The expression as `list_cone_descendants` and `check_access` each used to spell it.
     Also frozen."""
     return not (mask is not None and action not in mask)
 
@@ -424,8 +430,8 @@ def test_the_origin_bfs_prunes_exactly_where_it_used_to(store) -> None:
     la.add_artifact_to_collection(store, "ws", "child", origin=True, propagate=["read"])
     la.add_artifact_to_collection(store, "child", "grandchild", origin=True, propagate=None)
 
-    assert la.list_origin_descendants(store, ["ws"], "read") == {"child", "grandchild"}
-    assert la.list_origin_descendants(store, ["ws"], "update") == set()
+    assert la.list_cone_descendants(store, ["ws"], "read") == {"child", "grandchild"}
+    assert la.list_cone_descendants(store, ["ws"], "update") == set()
 
 
 def test_an_unrestricted_edge_does_not_carry_a_verb_that_is_not_a_verb(store) -> None:
@@ -436,8 +442,8 @@ def test_an_unrestricted_edge_does_not_carry_a_verb_that_is_not_a_verb(store) ->
 
     la.add_artifact_to_collection(store, "ws", "child", origin=True, propagate=None)
 
-    assert la.list_origin_descendants(store, ["ws"], "read") == {"child"}
-    assert la.list_origin_descendants(store, ["ws"], "publish") == set()
+    assert la.list_cone_descendants(store, ["ws"], "read") == {"child"}
+    assert la.list_cone_descendants(store, ["ws"], "publish") == set()
     assert _inline_prune(None, "publish") is True, (
         "the frozen expression must still show the OLD, open answer, or this test is not "
         "recording a change")
@@ -528,8 +534,8 @@ def _resolve_with(grants, descendants):
 
     resolver = LightConeResolver(MagicMock())
     with patch.object(LightConeResolver, "_grants_for", return_value=grants), \
-         patch("mantle.db.backend.list_origin_descendants",
-               side_effect=lambda db, ids, a: {d for i in ids for d in descendants.get(i, ())}), \
+         patch("mantle.db.backend.list_cone_descendants",
+               side_effect=lambda db, ids, a, **kw: {d for i in ids for d in descendants.get(i, ())}), \
          patch("mantle.services.context_service.reach") as reach:
         reach.return_value = MagicMock(ids=set())
         return resolver.resolve("u1", "read")
@@ -567,8 +573,7 @@ def test_a_deny_on_a_member_removes_only_that_member() -> None:
 
 def test_a_deny_on_a_container_reaches_the_artifacts_inside_it() -> None:
     """Deny expands through containment exactly as the allow did. Without this, denying a
-    container would leave every artifact inside it reachable — the same bug one level down, and
-    the reason `db/access.invokable_resources` expands both piles."""
+    container would leave every artifact inside it reachable — the same bug one level down."""
     got = _resolve_with(
         [_resolver_grant("col-1", "allow"), _resolver_grant("col-2", "allow"),
          _resolver_grant("col-2", "deny")],

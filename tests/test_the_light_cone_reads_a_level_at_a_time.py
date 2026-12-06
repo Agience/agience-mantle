@@ -42,7 +42,7 @@ def _tree(tmp_path):
 def _per_node(db, monkeypatch, roots, action):
     monkeypatch.delattr(LatticeGraphStore, "edges_of_many")
     try:
-        return lattice_api.list_origin_descendants(db, roots, action)
+        return lattice_api.list_cone_descendants(db, roots, action)
     finally:
         monkeypatch.undo()
 
@@ -50,13 +50,13 @@ def _per_node(db, monkeypatch, roots, action):
 def test_the_batched_cone_is_the_per_node_cone(tmp_path, monkeypatch):
     db = _tree(tmp_path)
     for action in ("read", "update"):
-        batched = lattice_api.list_origin_descendants(db, ["c-1", "c-2"], action)
+        batched = lattice_api.list_cone_descendants(db, ["c-1", "c-2"], action)
         assert batched == _per_node(db, monkeypatch, ["c-1", "c-2"], action)
-    read = lattice_api.list_origin_descendants(db, ["c-1", "c-2"], "read")
+    read = lattice_api.list_cone_descendants(db, ["c-1", "c-2"], "read")
     assert {"sub-0", "sub-4", "c-2-39"} <= read
     assert "masked" not in read and "masked-kid" not in read     # pruned for read
-    assert "linked" not in read                                  # not an origin edge
-    assert {"masked", "masked-kid"} <= lattice_api.list_origin_descendants(db, ["c-2"], "update")
+    assert "linked" in read                                      # a conducting link
+    assert {"masked", "masked-kid"} <= lattice_api.list_cone_descendants(db, ["c-2"], "update")
 
 
 def test_one_edge_read_per_level_not_per_member(tmp_path, monkeypatch):
@@ -74,7 +74,7 @@ def test_one_edge_read_per_level_not_per_member(tmp_path, monkeypatch):
 
     monkeypatch.setattr(LatticeGraphStore, "edges_of", _one)
     monkeypatch.setattr(LatticeGraphStore, "edges_of_many", _many)
-    lattice_api.list_origin_descendants(db, ["c-1", "c-2"], "read")
+    lattice_api.list_cone_descendants(db, ["c-1", "c-2"], "read")
     assert calls["one"] == 0
     assert calls["many"] <= 4                                    # roots, members, sub's members, leaves
 

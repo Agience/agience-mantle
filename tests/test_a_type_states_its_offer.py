@@ -227,8 +227,10 @@ class TestPublishing:
         assert type_offers.offer_of("text/markdown") == type_offers.DEFAULT_OFFER
 
     def test_without_a_system_principal_nothing_is_trusted(self):
+        # Nothing is read, and the load fails rather than passing for an empty set of types.
         with patch("mantle.services.peer_signing.get_system_principal_id", return_value=None):
-            assert type_offers.load_definitions(object()) == 0
+            with pytest.raises(RuntimeError):
+                type_offers.load_definitions(object())
 
 
 class TestThePublishRoute:

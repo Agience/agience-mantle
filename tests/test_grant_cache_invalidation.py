@@ -10,7 +10,9 @@ So these tests are about the join between the two, which is exactly what a test 
 hides. They assert three separate things, because they can each fail independently:
 
 1. **The window is real and is bounded by the TTL.** Revoking through the store, against
-   the production-default verifier, does NOT deny the next request. That is pinned here
+   the production-default verifier, does NOT deny the next principal-wide request (the
+   memoized grant set). A key for one collection is sought on the live ledger and is
+   refused at once. That is pinned here
    rather than asserted away, because it is what invalidation is for and a suite that only
    exercised the invalidated path would imply a window that does not exist.
 2. **Invalidation names the right principal.** The memo is keyed on the ACTING-PRINCIPAL
@@ -93,10 +95,13 @@ class _Clock:
         self.t += seconds
 
 
-def _authorized(verifier) -> bool:
+def _authorized(verifier, scoped: bool = False) -> bool:
+    """Alice's ask for the key under COLLECTION. Unscoped (the principal-wide ask, an SSE index
+    key) it is answered from the memoized grant set; scoped to the collection it is answered by
+    seeking her grants on the collection's chain on the live ledger, so nothing is memoized."""
     return verifier.authorized(
         requester_id=ALICE, requester_type="user",
-        principal_id=COLLECTION, collection_id=COLLECTION, action="read",
+        principal_id=COLLECTION, collection_id=COLLECTION if scoped else None, action="read",
     )
 
 
@@ -123,6 +128,9 @@ def test_a_revoked_grant_keeps_authorizing_until_the_memo_ttl_lapses(db):
     api.update_grant(db, grant)
     # The ledger is unambiguous...
     assert api.get_grant_by_id(db, "g-alice").state == GrantEntity.STATE_REVOKED
+
+    # A key for the collection itself is sought on the live ledger: refused at once.
+    assert not _authorized(verifier, scoped=True), "a scoped key check answered from a memo"
 
     # ...and the memo is not. This is the window, stated in seconds.
     assert _authorized(verifier), (
@@ -202,10 +210,11 @@ def test_a_memo_entry_does_not_outlive_the_grant_it_was_derived_from(db):
 
     assert _authorized(verifier)
 
-    (deadline, _), = verifier._cache.values()
-    assert deadline <= clock.t + 5.5, (
-        f"memo deadline {deadline - clock.t:.1f}s out for a grant expiring in 5s"
-    )
+    assert verifier._cache
+    for deadline, _ in verifier._cache.values():
+        assert deadline <= clock.t + 5.5, (
+            f"memo deadline {deadline - clock.t:.1f}s out for a grant expiring in 5s"
+        )
 
 
 def test_an_expired_grant_stops_authorizing_without_waiting_out_the_ttl(db):

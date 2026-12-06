@@ -52,12 +52,28 @@ class CellStore(Protocol):
     def list_clusters(self, principal_id: str, collection_id: str) -> List[str]:
         """Return the ``cluster_id`` strings stored for one context."""
 
+    # A record is a small sealed blob kept beside a context's cells, never one of them: it is
+    # not listed by `list_cells` or `list_clusters`, and nothing routes a query to it. The
+    # indexer keeps each artifact's cell list in one (`MantleIndexer.artifact_clusters`), so an
+    # edit reads the cells the artifact is in rather than every cell of the collection.
+
+    def get_record(self, principal_id: str, collection_id: str, record_id: str) -> Optional[bytes]:
+        """Return the record blob, or None."""
+
+    def put_record(self, principal_id: str, collection_id: str, record_id: str,
+                   blob: bytes) -> None:
+        """Persist (or overwrite) the record blob."""
+
+    def delete_record(self, principal_id: str, collection_id: str, record_id: str) -> None:
+        """Remove the record. No-op if absent."""
+
 
 class InMemoryCellStore:
     """Thread-safe dict-backed CellStore. Test default; not durable."""
 
     def __init__(self) -> None:
         self._cells: dict[tuple[str, str, str], bytes] = {}
+        self._records: dict[tuple[str, str, str], bytes] = {}
         self._lock = threading.RLock()
 
     def get(self, principal_id: str, collection_id: str, cluster_id: str = "") -> Optional[bytes]:
@@ -82,6 +98,19 @@ class InMemoryCellStore:
                 clu for (oid, cid, clu) in self._cells
                 if oid == principal_id and cid == collection_id
             ]
+
+    def get_record(self, principal_id: str, collection_id: str, record_id: str) -> Optional[bytes]:
+        with self._lock:
+            return self._records.get((principal_id, collection_id, record_id))
+
+    def put_record(self, principal_id: str, collection_id: str, record_id: str,
+                   blob: bytes) -> None:
+        with self._lock:
+            self._records[(principal_id, collection_id, record_id)] = blob
+
+    def delete_record(self, principal_id: str, collection_id: str, record_id: str) -> None:
+        with self._lock:
+            self._records.pop((principal_id, collection_id, record_id), None)
 
 
 __all__ = [

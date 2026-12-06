@@ -163,7 +163,7 @@ def provision_user(
     (`manage_seed`, `manage_bootstrap`) that has no principal of its own. 2026-10-29, sealing
     everything: run bare, the Inbox write was refused key material.
 
-    One account is provisioned once at a time (BUG-091). A new account's first page load sends
+    One account is provisioned once at a time. A new account's first page load sends
     several requests at once, and each finds no reach; run side by side, the second creates
     nothing of its own, Origin refuses its creation grants, and its answer goes out empty before
     "New accounts receive" has landed. A second request waits for the first, then finds
@@ -252,8 +252,14 @@ def _provision_user(
     try:
         from mantle.services.seed_provisioning.platform_operators import grant_to_account
         grant_to_account(store_db, user_id)
-    except Exception:
-        logger.warning("provision_user (%s): platform operators not granted", user_id, exc_info=True)
+    except Exception as exc:
+        from mantle.clients.origin_key_share_client import OriginUnreachable
+        if isinstance(exc, OriginUnreachable):
+            logger.warning("provision_user (%s): platform operators not granted: %s",
+                           user_id, exc)
+        else:
+            logger.warning("provision_user (%s): platform operators not granted", user_id,
+                           exc_info=True)
 
     # Identity linkage: give the user a Person artifact and attach any pre-signup
     # leads (contact form, newsletter) that share their email — so the lead's
@@ -368,7 +374,7 @@ def own_card_id(store_db: Database, user_id: str) -> str:
 def _ensure_person_artifact(store_db: Database, ctx: UserContext) -> bool:
     """Create the person's own card on first sign-in (idempotent). True only when it creates it.
 
-    The card belongs to the person (John, 2026-11-01): it is its own root, created as the person
+    The card belongs to the person: it is its own root, created as the person
     on their own credential, with their own creation grant, in one batch Origin issues
     (`workspace_service.create_container`). It is placed in no collection and no one else is
     granted anything on it. Sharing it is the person's own act: they place it, as a link, in a
@@ -475,7 +481,7 @@ EMBER_MEMORY_IDENTITY = "ember:memory"
 def _ensure_ember_memory(store_db: Database, user_id: str) -> Optional[str]:
     """The person's own memory collection for Ember, made at their sign-in on their own token.
 
-    Ember opens no person's key (John, 2026-11-02, review 10), so it can neither make this
+    Ember opens no person's key (review 10), so it can neither make this
     collection nor read it: it only writes memories into it, sealed to the collection's drop key.
     Made here, as the person, the collection gets its key and its drop key from their own open, and
     is theirs by their creation grant. Idempotent; non-fatal (Ember then says the collection comes
@@ -620,8 +626,10 @@ def _materialize_inbox(store_db: Database, user_id: str, inbox_workspace_id: str
                 continue
             try:
                 # A link, never a creation edge: the seed artifact is the platform's and already
-                # has its creation (a root's is itself), so a creation edge here is refused.
-                db_add_artifact_to_collection(store_db, inbox_workspace_id, root_id, origin=False)
+                # has its creation (a root's is itself), so a creation edge here is refused. It
+                # conducts Read: the user reads the platform's artifact and changes nothing of it.
+                db_add_artifact_to_collection(store_db, inbox_workspace_id, root_id, origin=False,
+                                              propagate=["read"])
             except Exception:
                 logger.exception(
                     "Failed importing seed artifact root %s into inbox workspace %s",

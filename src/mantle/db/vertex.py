@@ -33,6 +33,17 @@ from .seq import LatticeConn, SeqAllocator
 
 import logging as _logging
 
+#: What to run once a write of a row of a content type commits, by content type: a derivation
+#: built from a whole type (`type_offers`' definitions) hears its source changed (`on_commit_of`).
+_ON_COMMIT: Dict[str, List[Callable[[], None]]] = {}
+
+
+def on_commit_of(content_type: str, fn: Callable[[], None]) -> None:
+    """Run `fn` once each write of a row of `content_type` (`_write_row`) commits."""
+    hooks = _ON_COMMIT.setdefault(content_type, [])
+    if fn not in hooks:
+        hooks.append(fn)
+
 _log = _logging.getLogger(__name__)
 
 
@@ -43,6 +54,14 @@ class MissingCollection(LookupError):
     caller that wants the strict contract can enforce it at its own boundary, where the blast
     radius is its own.
     """
+
+class HoldsTooMany(Exception):
+    """A claim refused because its claimer already holds as many items as the queue allows."""
+
+    def __init__(self, held: List[str], limit: int):
+        super().__init__("holds %d of at most %d: %s" % (len(held), limit, ", ".join(held)))
+        self.held, self.limit = held, limit
+
 
 try:                                    # the declared seam, when mantle is importable
     from .store import ArtifactStore as _ArtifactStoreABC
@@ -96,9 +115,103 @@ LINEAGE_HEAD_SQL = ("(SELECT rowid FROM vertex WHERE root_id = ? "
 # root: one statement reads one row per root and never touches an older version.
 LINEAGE_HEADS_SQL = "SELECT root_id, rowid, doc FROM vertex WHERE rowid IN (%s)"
 
+def next_of(docs: Iterator[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The first version a lineage walk reaches: `newest_of_many`'s default pick."""
+    return next(docs, None)
+
+
+def _lineage_where(live: bool, collections: Optional[List[str]]) -> Tuple[str, List[str]]:
+    """The terms a lineage read adds to keep only some versions, evaluated by SQLite on the row so
+    a version they pass over is never parsed here: `live` keeps every state but `archived` (as
+    `constants.state_of` reads them: absent and legacy states are live), and `collections` keeps
+    the versions placed in one of them."""
+    terms, params = "", []
+    if live:
+        terms += " AND IFNULL(json_extract(doc, '$.state'), '') != 'archived'"
+    if collections is not None:
+        terms += " AND json_extract(doc, '$.collection_id') IN (%s)" % ",".join("?" * len(collections))
+        params += collections
+    return terms, params
+
+
 #: Versions in the first page of `lineage_newest_first`. Most walks stop at the newest version; a
 #: walk that goes past this page reads the rest of the lineage in one more statement.
 LINEAGE_FIRST = 8
+
+#: The origin prefix of a row pinned outside every observer's proper time (`mesh/sync._op_origin`):
+#: per-box operational rows, never replicated. A work-item transition rewrites such a row in place
+#: under its pin; every other row gets a new `_seq`.
+PINNED_ORIGIN_PREFIX = "_local:"
+
+#: How often a claimer renews its lease, in seconds, and how many renew intervals a lease outlasts.
+#: A lease is `renew interval x factor` (`lease_seconds`): a claimer that misses `factor - 1`
+#: renewals in a row still holds it. `AGIENCE_LEASE_RENEW_S` and `AGIENCE_LEASE_FACTOR` override
+#: them, read on each call.
+LEASE_RENEW_S = 20.0
+LEASE_FACTOR = 6
+
+
+def renew_seconds() -> float:
+    """How often a claimer renews its lease (`AGIENCE_LEASE_RENEW_S`, else `LEASE_RENEW_S`)."""
+    import os
+    try:
+        return max(float(os.getenv("AGIENCE_LEASE_RENEW_S") or LEASE_RENEW_S), 0.0)
+    except ValueError:
+        return LEASE_RENEW_S
+
+
+def lease_seconds() -> float:
+    """The length of a work-item lease: the renew interval times the lease factor
+    (`AGIENCE_LEASE_FACTOR`, else `LEASE_FACTOR`)."""
+    import os
+    try:
+        factor = float(os.getenv("AGIENCE_LEASE_FACTOR") or LEASE_FACTOR)
+    except ValueError:
+        factor = LEASE_FACTOR
+    return renew_seconds() * max(factor, 1.0)
+
+
+def task_status(doc: Optional[Dict[str, Any]]) -> Optional[str]:
+    """A doc's task status, None when it is no work item. An archived version is none. A type
+    queued by its workflow takes it from its own state field (`services.workflow.queue_status`);
+    any other doc from its `status`."""
+    if not doc or doc.get("state") == "archived":
+        return None
+    from mantle.services.workflow import queue_status
+    by_flow, status = queue_status(doc)
+    if by_flow:
+        return status
+    return str(doc["status"]) if doc.get("status") else None
+
+
+def _operator_clause(allowed: Optional[List[Optional[str]]]) -> Tuple[str, List[str]]:
+    """The SQL that keeps a `task t` row whose operator is in `allowed`: `None` in it admits a row
+    that names no operator, and `allowed` None admits every row."""
+    if allowed is None:
+        return "", []
+    named = [o for o in allowed if o is not None]
+    terms, params = [], []
+    if named:
+        terms.append("t.operator IN (%s)" % ",".join("?" * len(named)))
+        params = list(named)
+    if None in allowed:
+        terms.append("t.operator IS NULL")
+    return (" AND (%s)" % " OR ".join(terms), params) if terms else (" AND 0", [])
+
+
+def _epoch(iso: Any) -> Optional[float]:
+    """Seconds since the epoch for an ISO-8601 time; None when it is absent or unreadable. A time
+    with no zone is read as UTC."""
+    from datetime import datetime, timezone
+    if not iso:
+        return None
+    try:
+        t = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return t.timestamp()
 
 
 class Page(list):
@@ -233,11 +346,13 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
     # `lookup_by_list_field` refuses a field outside it rather than seeking an index that was
     # never populated for it and reporting the resulting `[]` as "no matches" — the same
     # wrong-answer-not-empty-answer trap the build marker exists to close, one level down.
-    LIST_INDEX_FIELDS: Tuple[str, ...] = ("lemmas", "calls", "trashed_by")
+    LIST_INDEX_FIELDS: Tuple[str, ...] = ("lemmas", "calls", "trashed_by", "expires_at")
     #: The indexed fields that hold one value rather than a list. `trashed_by` is how a person's
     #: Trash is listed without a scan (`services/trash.py`). No row carried it before it was
     #: indexed, so a store whose index is built covers it with no backfill.
-    SCALAR_INDEX_FIELDS: Tuple[str, ...] = ("trashed_by",)
+    #: `expires_at` is how the retention run finds what carries an expiry (`services/retention.py`),
+    #: likewise carried by no row before it was indexed.
+    SCALAR_INDEX_FIELDS: Tuple[str, ...] = ("trashed_by", "expires_at")
 
     def _index_lists(self, cur: sqlite3.Cursor, aid: str, doc: Optional[Dict[str, Any]],
                      ct: Any, *, had_prev: bool = True) -> int:
@@ -342,6 +457,8 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
             (aid, cols["ct"], cols["offer"], cols["content_ref"], cols["created_by"],
              cols["created_time"], cols["origin_root"], cols["root_id"], origin, seq_val, leaf,
              json.dumps(d)))
+        for hook in _ON_COMMIT.get(cols["ct"] or "", ()):
+            self.db.after_commit(hook)
 
         # ── incremental merkle: XOR out the old identity, XOR in the new ──
         if prev is not None:     # out of the leaf it went into, which a reshard re-stamps with the row
@@ -375,7 +492,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                 _journal.record(entry, f"grant:{aid}")
         # Placed when the row is new or names a new collection: an edit of the same row in the
         # same collection is no placement, and must not restore a membership removed since
-        # (BUG-034, 2026-11-10: an artifact removed from its home, still held elsewhere, came back
+        # (an artifact removed from its home, still held elsewhere, came back
         # there on its next edit). The home itself, `collection_id`, is kept: its creation edge is
         # the authority Origin's ledger holds, one per member, ever.
         # A new row of a lineage already placed there (a prior version's snapshot, a new version
@@ -453,13 +570,14 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
     # ── the task sidecar ─────────────────────────────────────────────────────
     def _sync_task(self, cur: sqlite3.Cursor, aid: str, old: Optional[Dict[str, Any]],
                    new: Optional[Dict[str, Any]], ct: Any) -> None:
-        """Keep `task` in step with `doc.status`, transactionally.
+        """Keep `task` in step with the doc's task status (`task_status`), transactionally.
 
         There is exactly one write path here and it derives every sidecar field
-        from the doc, so the two cannot disagree."""
-        old_status = str(old.get("status")) if old and old.get("status") else None
+        from the doc, so the two cannot disagree. An archived version (a snapshot of a prior
+        version, a retired head) holds no row: only the live version is a work item."""
+        old_status = task_status(old)
         old_ct = str(old.get("content_type")) if old and old.get("content_type") else None
-        new_status = str(new.get("status")) if new and new.get("status") else None
+        new_status = task_status(new)
 
         if old_status and old_ct:
             _seq.bump(cur, _schema.c_task_status(old_ct, old_status), -1)
@@ -711,7 +829,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         An artifact's collection is ONE fact and this is the one write that records it. The
         document's `collection_id` is what a reader filters on; the `contains` edge is what
         authorization walks — `LightConeResolver.resolve` seeds from a principal's grants and
-        expands through `list_origin_descendants`, a BFS over exactly these edges. Two writers for
+        expands through `list_cone_descendants`, a BFS over exactly these edges. Two writers for
         one fact drift, and drift here is silent in the worst direction: an artifact that every
         listing shows inside a collection and that no grant on that collection reaches.
 
@@ -724,7 +842,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         `root_id or id` on the API path, and grants are held on the root — a collection contains a
         lineage, so editing an artifact does not add a second membership for its new version.
 
-        `is_origin` marks the artifact's one canonical parent, which `list_origin_descendants`
+        `is_origin` marks the artifact's one canonical parent, which `list_cone_descendants`
         requires — it skips any `contains` edge without it. SECONDARY membership (the same artifact
         appearing in another container) is a separate, explicit act and keeps its own path,
         `add_artifact_to_collection(..., origin=False)`.
@@ -858,6 +976,8 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
 
     def newest_of_many(self, root_ids: Iterable[str],
                        pick: Callable[[Iterator[Dict[str, Any]]], Optional[Dict[str, Any]]]
+                       = next_of, *, live: bool = False,
+                       collections: Optional[Iterable[str]] = None
                        ) -> Dict[str, Dict[str, Any]]:
         """`{root_id: pick(docs)}`, where `docs` walks the root's lineage newest first in proper
         time and parses each version only when `pick` reaches it.
@@ -868,11 +988,21 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         lineage. Only a pick that walks past the newest version reads that lineage's older keys,
         in one more statement, and then each older doc as the walk reaches it. A pick that stops
         at the newest version costs one row and one parsed doc per root. A root with no
-        versions, or whose pick is None, is absent."""
+        versions, or whose pick is None, is absent.
+
+        `live` and `collections` narrow the lineage the pick walks (`_lineage_where`): SQLite skips
+        an archived version, or one placed elsewhere, on the row, so "the newest live version in
+        this collection" parses one doc per root however many versions an edit left behind. The
+        default pick (`next_of`) takes the first version the walk reaches."""
         roots = list(dict.fromkeys(str(r) for r in (root_ids or ()) if r))
         out: Dict[str, Dict[str, Any]] = {}
-        if not roots:
+        cols = None if collections is None else list(dict.fromkeys(str(c) for c in collections))
+        if not roots or cols == []:
             return out
+        terms, fparams = _lineage_where(live, cols)
+        newest_sql = ("SELECT rowid FROM vertex WHERE root_id = ?%s "
+                      "ORDER BY _origin DESC, _seq DESC, rowid DESC" % terms)
+        head_sql = "(%s LIMIT 1)" % newest_sql
         con = self.db.read()
 
         def walk(root_id: str, head: int, doc: str) -> Iterator[Dict[str, Any]]:
@@ -881,7 +1011,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
             # so a version written since the head read is not given twice. Each statement is its
             # own snapshot, so a version removed after the key read is skipped rather than read
             # as nothing.
-            rowids = [r[0] for r in con.execute(LINEAGE_NEWEST_SQL, (root_id, -1, 0)).fetchall()]
+            rowids = [r[0] for r in con.execute(newest_sql, (root_id, *fparams)).fetchall()]
             rest = rowids[rowids.index(head) + 1:] if head in rowids else rowids[1:]
             for rowid in rest:
                 r = con.execute("SELECT doc FROM vertex WHERE rowid = ?", (rowid,)).fetchone()
@@ -892,7 +1022,8 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
             chunk = roots[i:i + IN_CHUNK]
             heads: Dict[str, Tuple[int, str]] = {
                 root_id: (rowid, doc) for root_id, rowid, doc in con.execute(
-                    LINEAGE_HEADS_SQL % ",".join([LINEAGE_HEAD_SQL] * len(chunk)), chunk)}
+                    LINEAGE_HEADS_SQL % ",".join([head_sql] * len(chunk)),
+                    [p for rid in chunk for p in (rid, *fparams)])}
             for rid in chunk:
                 if rid not in heads:
                     continue
@@ -964,6 +1095,84 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
             "FROM vertex WHERE ct = ? AND json_extract(doc, '$.state') IS NOT 'archived'",
             (content_type,)).fetchall()
         return {r["id"]: str(r["t"] or "") for r in rows if r["id"]}
+
+    def typed_field(self, content_type: str, field: str) -> Dict[str, Any]:
+        """Every live id of one content type, mapped to its value of `field`: the doc's own, else its
+        context's (stored as an object or as JSON text). One pass over the type's rows, as
+        `typed_heads`. `field` is interpolated into a JSON path, so it is checked as an identifier."""
+        if not field.replace("_", "").isalnum():
+            raise ValueError("typed_field: field %r is not a plain identifier" % (field,))
+        rows = self.db.read().execute(
+            "SELECT id, COALESCE(json_extract(doc, '$.%s'), "
+            "json_extract(json_extract(doc, '$.context'), '$.%s')) AS v "
+            "FROM vertex WHERE ct = ? AND json_extract(doc, '$.state') IS NOT 'archived'"
+            % (field, field), (content_type,)).fetchall()
+        return {r["id"]: r["v"] for r in rows if r["id"]}
+
+    def typed_page(self, content_types: Iterable[str], *, order: str = "id",
+                   field: Optional[str] = None, descending: bool = False,
+                   after: Optional[List[Any]] = None, limit: int = 100) -> List[Tuple[str, List[Any]]]:
+        """The next `limit` live ids of these content types after the key `after`, each with its own
+        key, in the order a typed listing pages by:
+
+          * `order="id"`: by id;
+          * `order="created"`: by created time (`schema.CREATED_KEY`), then id;
+          * `order="field"`: by `field` (its own, else its context's), numbers before text, highest
+            first when `descending`, one without it last; then created time, then id.
+
+        `after` is a key this returned, or None for the first page. By id the read seeks `ix_v_ct_id`
+        from `after`, so a page costs its own rows at any depth. By created time or by field no
+        index holds the key (none may hold a time), so it is one pass over the type's rows inside
+        SQLite, keeping the top `limit`: nothing is built or sorted per row in Python. `field` is
+        interpolated into a JSON path, so it is checked as an identifier."""
+        cts = [c for c in dict.fromkeys(content_types) if c]
+        if not cts or limit <= 0:
+            return []
+        created = _schema.CREATED_KEY
+        if order == "id":
+            keys = [("id", "ASC")]
+        elif order == "created":
+            keys = [(created, "ASC"), ("id", "ASC")]
+        elif order == "field":
+            if not field or not field.replace("_", "").isalnum():
+                raise ValueError("typed_page: field %r is not a plain identifier" % (field,))
+            value = ("COALESCE(json_extract(doc, '$.%s'), "
+                     "json_extract(json_extract(doc, '$.context'), '$.%s'))" % (field, field))
+            # Numbers, then text, then none, as `_by_field` ranks them; highest first reverses the
+            # first two and keeps none last.
+            num, text = (1, 0) if descending else (0, 1)
+            rank = ("(CASE WHEN %s IS NULL THEN 2 WHEN typeof(%s) IN ('integer', 'real') THEN %d "
+                    "ELSE %d END)" % (value, value, num, text))
+            keys = [(rank, "ASC"), ("COALESCE(%s, '')" % value, "DESC" if descending else "ASC"),
+                    (created, "ASC"), ("id", "ASC")]
+        else:
+            raise ValueError("typed_page: unknown order %r" % (order,))
+        base = ["ct IN (%s)" % ",".join("?" * len(cts)),
+                "json_extract(doc, '$.state') IS NOT 'archived'"]
+        cols = ", ".join("%s AS k%d" % (e, i) for i, (e, _) in enumerate(keys))
+        ordering = ", ".join("%s %s" % kw for kw in keys)
+        read = self.db.read()
+
+        def run(where: List[str], params: List[Any], n: int) -> List[Tuple[str, List[Any]]]:
+            sql = "SELECT id, %s FROM vertex WHERE %s ORDER BY %s LIMIT ?" % (
+                cols, " AND ".join(base + where), ordering)
+            rows = read.execute(sql, list(cts) + params + [int(n)]).fetchall()
+            return [(r["id"], [r["k%d" % i] for i in range(len(keys))]) for r in rows]
+
+        if after is None:
+            return run([], [], limit)
+        if len(after) != len(keys):
+            raise ValueError("typed_page: a key of %d values for an order of %d"
+                             % (len(after), len(keys)))
+        if order == "id":
+            return run(["id > ?"], [after[0]], limit)
+        # By created time or field: (k1, k2, ...) after (a1, a2, ...), each key in its own direction.
+        ors, params = [], []
+        for i, (expr, way) in enumerate(keys):
+            eq = ["%s = ?" % e for e, _ in keys[:i]]
+            ors.append("(%s)" % " AND ".join(eq + ["%s %s ?" % (expr, ">" if way == "ASC" else "<")]))
+            params.extend(list(after[:i]) + [after[i]])
+        return run(["(%s)" % " OR ".join(ors)], params, limit)
 
     def list_artifacts(self, *, state: Optional[str] = None,
                        content_type: Optional[str] = None,
@@ -1147,13 +1356,16 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         return {"relabelled": done, "batches": batches}
 
     @_seq.cosigned(lambda a: a[0].db)
-    def delete_artifact(self, artifact_id: str, *, accounted: bool = True) -> None:
+    def delete_artifact(self, artifact_id: str, *, accounted: bool = True) -> int:
+        """Delete one row. Returns how many edges went with it (0 for an eviction or a missing row);
+        the per-artifact erase (`services/artifact_erasure`) reports that number."""
+        edges = 0
         with self.db.write() as cur:
             r = cur.execute("SELECT ct, _seq, _origin, _leaf, doc FROM vertex WHERE id = ?",
                             (artifact_id,)).fetchone()
             if r is None:
                 cur.execute("DELETE FROM demand WHERE id = ?", (artifact_id,))   # no orphan demand
-                return
+                return 0
             old = json.loads(r["doc"])
             cur.execute("DELETE FROM vertex WHERE id = ?", (artifact_id,))
             if old.get("content_type") == _journal.GRANT_CT:
@@ -1165,7 +1377,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                 # from the id strings, so an edge left behind is not inert garbage: the next
                 # artifact created with this id inherits every one of them, `is_origin=1` and
                 # `propagate` mask included — and the inbound `contains` edge is exactly what
-                # `list_origin_descendants` walks to decide who holds authority over a subtree.
+                # `list_cone_descendants` walks to decide who holds authority over a subtree.
                 # Delete-then-recreate was silently granting the new artifact the old one's reach.
                 #
                 # In this transaction, not after it. `LatticeConn.write()` is reentrant, so
@@ -1179,7 +1391,8 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                 # them here would delete objects the eviction sweep never selected, and a later
                 # reach restores the vertex without them. See `evict_artifact`.
                 self.leaves = _seq.recorded_leaves(cur, self.leaves)
-                _edge.retire_edges_touching(self.db, artifact_id, leaves=self.leaves)
+                edges = int(_edge.retire_edges_touching(self.db, artifact_id,
+                                                        leaves=self.leaves) or 0)
             _seq.xor_leaf(cur, int(r["_leaf"]), K.row_hash(artifact_id, r["_seq"]))
             _seq.bump(cur, _schema.c_vertex_total(), -1)
             if accounted:
@@ -1193,6 +1406,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
             self._sync_task(cur, artifact_id, old, None, r["ct"])
             self._index_lists(cur, artifact_id, None, r["ct"])   # retract the postings too
             cur.execute("DELETE FROM demand WHERE id = ?", (artifact_id,))   # clear any demand entry
+        return edges
 
     def evict_artifact(self, artifact_id: str) -> None:
         """Drop a cached (reached) copy — a non-accounted removal. The authoritative row survives in
@@ -1496,6 +1710,35 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
             (content_type, *fields.values(), int(limit))).fetchall()
         return [json.loads(r["doc"]) for r in rows]
 
+    def list_by_doc_fields_in(self, *, content_type: str, fields: Dict[str, Any], in_field: str,
+                              values: Iterable[Any], limit: int = 1000,
+                              chunk: int = 500) -> List[Dict[str, Any]]:
+        """`list_by_doc_fields` with one more field matched against a set: the docs whose
+        `fields` all equal the given values and whose `in_field` is one of `values`.
+
+        One `IN (...)` query per *chunk* values, so a page's worth of resources is a few store
+        calls rather than one each. At most *limit* docs come back in all; a caller that gets
+        *limit* cannot tell a complete answer from a clipped one and must read another way.
+        Field names are validated as identifiers, as in `list_by_doc_fields`."""
+        for f in (*fields, in_field):
+            if not f.replace("_", "").isalnum():
+                raise ValueError("list_by_doc_fields_in: field %r is not a plain identifier" % (f,))
+        vals = list(dict.fromkeys(v for v in values if v is not None))
+        where = "".join(" AND json_extract(doc, '$.%s') = ?" % f for f in fields)
+        out: List[Dict[str, Any]] = []
+        step = max(1, int(chunk))
+        for i in range(0, len(vals), step):
+            part = vals[i:i + step]
+            left = int(limit) - len(out)
+            if left <= 0:
+                break
+            rows = self.db.read().execute(
+                "SELECT doc FROM vertex WHERE ct = ?%s AND json_extract(doc, '$.%s') IN (%s) "
+                "ORDER BY id LIMIT ?" % (where, in_field, ",".join("?" * len(part))),
+                (content_type, *fields.values(), *part, left)).fetchall()
+            out.extend(json.loads(r["doc"]) for r in rows)
+        return out
+
     # ── the keyed arm: lemma / list-field lookup ─────────────────────────────
     def list_index_built(self) -> bool:
         """Does `listkey` cover every vertex in this store? See `schema.c_list_index_built`."""
@@ -1660,13 +1903,9 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         return doc
 
     def head_of(self, root_id: str) -> Optional[Dict[str, Any]]:
-        """The current version of a lineage ("version_id is latest")."""
-        rows = self.db.read().execute(
-            "SELECT doc FROM vertex WHERE root_id = ? ORDER BY _origin, _seq", (root_id,)
-        ).fetchall()
-        live = [json.loads(r["doc"]) for r in rows]
-        live = [d for d in live if K.state_of(d) != "archived"]
-        return live[-1] if live else None
+        """The current version of a lineage ("version_id is latest"): its newest live version in
+        proper time, the one doc parsed."""
+        return self.newest_of_many([root_id], live=True).get(str(root_id))
 
     def versions_of(self, root_id: str) -> List[Dict[str, Any]]:
         """Every version in a lineage, oldest first. The `y` colimit — each version is another
@@ -1756,33 +1995,37 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
     def try_claim(self, task_id: str, *, worker_id: str, now_iso: str) -> bool:
         """Atomically move one task pending -> claimed. `True` iff this caller won.
 
-        The `WHERE status = 'pending'` predicate plus SQLite's single-writer lock
-        makes this a genuine compare-and-set: concurrent workers see `rowcount == 0`
-        and move on. It never returns a task the caller did not win, so no defensive
-        `get_artifact(...)['claimed_by'] == me` re-read is needed at the call site."""
+        The `status = 'pending'` check and the write are one transaction under SQLite's single
+        writer, so this is a genuine compare-and-set: of any number of concurrent callers exactly
+        one sees `True`. It never returns a task the caller did not win, so no defensive
+        `get_artifact(...)['claimed_by'] == me` re-read is needed at the call site. The claim is a
+        versioned write (`_move`)."""
         with self.db.write() as cur:
-            cur.execute(
-                "UPDATE task SET status='claimed', claimed_by=?, claimed_at=? "
-                "WHERE id = ? AND status = 'pending'", (worker_id, now_iso, task_id))
-            if cur.rowcount < 1:
+            if cur.execute("SELECT 1 FROM task WHERE id = ? AND status = 'pending'",
+                           (task_id,)).fetchone() is None:
                 return False
-            self._patch_doc(cur, task_id,
-                            {"status": "claimed", "claimed_by": worker_id,
-                             "claimed_at": now_iso})
-            row = cur.execute("SELECT ct FROM task WHERE id = ?", (task_id,)).fetchone()
-            if row is not None:
-                _seq.bump(cur, _schema.c_task_status(row["ct"], "pending"), -1)
-                _seq.bump(cur, _schema.c_task_status(row["ct"], "claimed"), 1)
+            self._move(cur, task_id, {"status": "claimed", "claimed_by": worker_id,
+                                      "claimed_at": now_iso})
             return True
 
-    def renew_lease(self, task_id: str, *, now_iso: str) -> bool:
-        """Heartbeat a claimed task's lease. `True` iff the task was still claimed.
+    def renew_lease(self, task_id: str, *, now_iso: str,
+                    worker_id: Optional[str] = None) -> bool:
+        """Heartbeat a claimed task's lease. `True` iff the task was still claimed (by
+        `worker_id`, when given).
 
-        A `False` here is information the caller needs: the lease was already
-        reclaimed and it is working on a task someone else now owns."""
+        A `False` here is information the caller needs: the lease already lapsed and it is
+        working on a task someone else now owns.
+
+        Unversioned and unannounced: the doc's `claimed_at` moves in place and no `_seq` is
+        allocated, so the version tag stays where the claim put it. A renewal is the most frequent
+        write a queue makes, and it changes nothing a reader acts on."""
+        sql = "UPDATE task SET claimed_at = ? WHERE id = ? AND status = 'claimed'"
+        params: List[Any] = [now_iso, task_id]
+        if worker_id is not None:
+            sql += " AND claimed_by = ?"
+            params.append(worker_id)
         with self.db.write() as cur:
-            cur.execute("UPDATE task SET claimed_at = ? WHERE id = ? AND status = 'claimed'",
-                        (now_iso, task_id))
+            cur.execute(sql, params)
             if cur.rowcount < 1:
                 return False
             self._patch_doc(cur, task_id, {"claimed_at": now_iso})
@@ -1827,21 +2070,14 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
     def release(self, task_id: str, *, to_status: str = "pending",
                 next_retry_at: Optional[str] = None) -> bool:
         """Return a task to `to_status` and clear its claim. `True` iff it was
-        claimed. Used by stale-claim reclamation and by retry-with-backoff."""
+        claimed. Used for retry-with-backoff by a caller that owns the pool; a lapsed lease is
+        returned by `sweep_lapsed`, and a claimer leaves its own claim by `settle`."""
         with self.db.write() as cur:
-            row = cur.execute("SELECT ct FROM task WHERE id = ? AND status = 'claimed'",
-                              (task_id,)).fetchone()
-            if row is None:
+            if cur.execute("SELECT 1 FROM task WHERE id = ? AND status = 'claimed'",
+                           (task_id,)).fetchone() is None:
                 return False
-            cur.execute(
-                "UPDATE task SET status=?, claimed_by=NULL, next_retry_at=? "
-                "WHERE id = ? AND status = 'claimed'", (to_status, next_retry_at, task_id))
-            if cur.rowcount < 1:
-                return False
-            self._patch_doc(cur, task_id, {"status": to_status, "claimed_by": None,
-                                           "next_retry_at": next_retry_at})
-            _seq.bump(cur, _schema.c_task_status(row["ct"], "claimed"), -1)
-            _seq.bump(cur, _schema.c_task_status(row["ct"], to_status), 1)
+            self._move(cur, task_id, {"status": to_status, "claimed_by": None,
+                                      "next_retry_at": next_retry_at})
             return True
 
     def settle(self, task_id: str, *, worker_id: str, to_status: str,
@@ -1850,12 +2086,11 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                fields: Optional[Dict[str, Any]] = None) -> bool:
         """Move a task OUT of THIS worker's claim, or report that the claim is gone.
 
-        `release` is the same transition owned by a THIRD party — stale-claim reclamation,
-        which by definition acts on a lease its caller does not hold, so it compares only on
-        `status = 'claimed'`. This one is the claimer's own exit, and it compares on
-        `claimed_by` as well. That difference is the whole point:
+        `release` is the same transition made by a caller that does not hold the claim, so it
+        compares only on `status = 'claimed'`. This one is the claimer's own exit, and it compares
+        on `claimed_by` as well. That difference is the whole point:
 
-          * a worker whose lease was reclaimed while it worked writes NOTHING, and learns it
+          * a worker whose lease lapsed while it worked writes NOTHING, and learns it
             (`False`) instead of overwriting the row the new owner is now working on;
           * a task rewritten back to `pending` underneath a claim — which is exactly what a
             fresh failed upload for the same `content_key` does — cannot be silently stamped
@@ -1871,24 +2106,234 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         invisible in the window an operator actually reads.
         """
         with self.db.write() as cur:
-            row = cur.execute(
-                "SELECT ct FROM task WHERE id = ? AND status = 'claimed' AND claimed_by = ?",
-                (task_id, worker_id)).fetchone()
-            if row is None:
-                return False
-            cur.execute(
-                "UPDATE task SET status=?, claimed_by=NULL, next_retry_at=?, completed_at=? "
-                "WHERE id = ? AND status = 'claimed' AND claimed_by = ?",
-                (to_status, next_retry_at, completed_at, task_id, worker_id))
-            if cur.rowcount < 1:
+            if cur.execute(
+                    "SELECT 1 FROM task WHERE id = ? AND status = 'claimed' AND claimed_by = ?",
+                    (task_id, worker_id)).fetchone() is None:
                 return False
             patch: Dict[str, Any] = dict(fields or {})
             patch.update({"status": to_status, "claimed_by": None,
                           "next_retry_at": next_retry_at, "completed_at": completed_at})
-            self._patch_doc(cur, task_id, patch)
-            _seq.bump(cur, _schema.c_task_status(row["ct"], "claimed"), -1)
-            _seq.bump(cur, _schema.c_task_status(row["ct"], to_status), 1)
+            self._move(cur, task_id, patch)
             return True
+
+    def _move(self, cur: sqlite3.Cursor, aid: str,
+              fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Write one work-item transition: `fields` over the item's doc, the `task` row derived
+        from the result by `_sync_task` in the same transaction. Returns the doc as written, or
+        None when there is no such row.
+
+        Every claim, release, settle and lapse is written here and nowhere else, so a check on
+        which transitions a type allows has one place to stand. The caller has already compared
+        the row's current state under the write lock it holds.
+
+        A versioned write: the row gets a new `_seq` from this observer's proper time, so its
+        version tag moves and the change replicates like any authored write. A row pinned outside
+        proper time (`PINNED_ORIGIN_PREFIX`: a per-box pool that never replicates) is rewritten in
+        place under its pin. A lease renewal is not a transition and is not written here
+        (`renew_lease`)."""
+        r = cur.execute("SELECT ct, _origin, doc FROM vertex WHERE id = ?", (aid,)).fetchone()
+        if r is None:
+            return None
+        old = json.loads(r["doc"]) if r["doc"] else {}
+        from mantle.services.workflow import queue_patch
+        new = dict(old)
+        new.update(queue_patch(old, fields))
+        if str(r["_origin"] or "").startswith(PINNED_ORIGIN_PREFIX):
+            cur.execute("UPDATE vertex SET doc = ? WHERE id = ?", (json.dumps(new), aid))
+            self._sync_task(cur, aid, old, new, r["ct"])
+            if any(k in self.LIST_INDEX_FIELDS for k in fields):
+                self._index_lists(cur, aid, new, r["ct"])
+            return new
+        return self._write_row(cur, new, self.origin, self.seq.allocate(cur))
+
+    def _holds_too_many(self, cur: Any, collection_id: Optional[str], worker_id: str,
+                        candidate: str, limit_of: Optional[Callable[[str], Optional[int]]],
+                        held_since: Optional[str]) -> None:
+        """Raise `HoldsTooMany` when `worker_id` already holds, among the members of
+        `collection_id`, as many live claims as the smallest `limit_of(ct)` over the candidate's
+        type and the types it holds. A claim is live when it began at or after `held_since` (every
+        claim, when None). One statement over the collection's edges, as the pick is."""
+        if limit_of is None or not collection_id:
+            return
+        rows = cur.execute(
+            "SELECT t.id, t.ct FROM edge e JOIN task t ON t.id = e.dst "
+            "WHERE e.src = ? AND t.status = 'claimed' AND t.claimed_by = ?%s"
+            % (" AND t.claimed_at >= ?" if held_since else ""),
+            [str(collection_id), worker_id, *([held_since] if held_since else [])]).fetchall()
+        if not rows:
+            return
+        found = cur.execute("SELECT ct FROM task WHERE id = ?", (candidate,)).fetchone()
+        cts = {str(r["ct"]) for r in rows} | ({str(found["ct"])} if found else set())
+        limits = [n for n in (limit_of(ct) for ct in cts) if n]
+        if limits and len(rows) >= min(limits):
+            raise HoldsTooMany(sorted({str(r["id"]) for r in rows}), min(limits))
+
+    def claim_next(self, collection_id: str, *, worker_id: str, now_iso: str,
+                   operators: Optional[Iterable[Optional[str]]] = None,
+                   fields: Optional[Dict[str, Any]] = None,
+                   limit_of: Optional[Callable[[str], Optional[int]]] = None,
+                   held_since: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Claim the top pending member of `collection_id` for `worker_id`; the doc as written, or
+        None.
+
+        A member is the far end of an outbound edge of the collection. The top one is the highest
+        `priority`, then the oldest `created_time`, then the lowest id, among the members whose
+        rows are `pending`, past any `next_retry_at`, and whose `operator` is in `operators`
+        (`None` in it admits an item that names no operator; `operators=None` admits every item).
+        `fields` are written with the claim (the queue it was taken from). With `limit_of`, a
+        caller already holding as many live claims in the collection as it allows is refused
+        (`HoldsTooMany`), in the same transaction, so nothing is written.
+
+        The pick is one statement over the collection's edges joined to the `task` rows, so a claim
+        reads no member list and its statement count does not grow with the collection.
+
+        The pick and the claim are one write transaction under the store's single writer, so of
+        any number of concurrent callers on this store exactly one takes each item, and a caller
+        that finds nothing writes nothing. That is the whole guarantee: one winner per item on
+        the store that holds the collection. Nothing coordinates claims across nodes."""
+        allowed = None if operators is None else list(dict.fromkeys(operators))
+        if not collection_id or allowed == []:
+            return None
+        op_clause, op_params = _operator_clause(allowed)
+        with self.db.write() as cur:
+            row = cur.execute(
+                "SELECT t.id FROM edge e JOIN task t ON t.id = e.dst "
+                "JOIN vertex v ON v.id = t.id "
+                "WHERE e.src = ? AND t.status = 'pending' "
+                "AND (t.next_retry_at IS NULL OR t.next_retry_at <= ?)%s "
+                "ORDER BY t.priority DESC, v.created_time IS NULL, v.created_time, t.id "
+                "LIMIT 1" % op_clause,
+                [str(collection_id), now_iso, *op_params]).fetchone()
+            if row is None:
+                return None
+            self._holds_too_many(cur, collection_id, worker_id, str(row["id"]), limit_of,
+                                 held_since)
+            patch = dict(fields or {})
+            patch.update({"status": "claimed", "claimed_by": worker_id, "claimed_at": now_iso})
+            return self._move(cur, str(row["id"]), patch)
+
+    def claim_item(self, item_id: str, *, worker_id: str, now_iso: str,
+                   operators: Optional[Iterable[Optional[str]]] = None,
+                   fields: Optional[Dict[str, Any]] = None,
+                   limit_of: Optional[Callable[[str], Optional[int]]] = None,
+                   held_since: Optional[str] = None, collection_id: Optional[str] = None
+                   ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Claim the one item `item_id` for `worker_id`: `(doc as written, None)` when this caller
+        won it, else `(None, its task row as found)`, or `(None, None)` when it is no work item.
+
+        It is won when it is `pending`, past any `next_retry_at`, and its `operator` is in
+        `operators` (as `claim_next` reads them). The compare and the claim are one write
+        transaction under the store's single writer, so of any number of concurrent callers
+        exactly one wins the item, and each loser is answered from the row it lost to. With
+        `limit_of`, a caller already holding as many live claims in `collection_id` as it allows is
+        refused (`HoldsTooMany`), as `claim_next` refuses it."""
+        allowed = None if operators is None else list(dict.fromkeys(operators))
+        op_clause, op_params = _operator_clause(allowed) if allowed else ("", [])
+        with self.db.write() as cur:
+            found = cur.execute(
+                "SELECT id, status, operator, claimed_by, claimed_at, next_retry_at FROM task "
+                "WHERE id = ?", (str(item_id),)).fetchone()
+            if found is None:
+                return None, None
+            if allowed == [] or cur.execute(
+                    "SELECT 1 FROM task t WHERE t.id = ? AND t.status = 'pending' "
+                    "AND (t.next_retry_at IS NULL OR t.next_retry_at <= ?)%s" % op_clause,
+                    [str(item_id), now_iso, *op_params]).fetchone() is None:
+                return None, dict(found)
+            self._holds_too_many(cur, collection_id, worker_id, str(item_id), limit_of,
+                                 held_since)
+            patch = dict(fields or {})
+            patch.update({"status": "claimed", "claimed_by": worker_id, "claimed_at": now_iso})
+            return self._move(cur, str(item_id), patch), None
+
+    def lapse(self, task_id: str, *, claimed_at: Optional[str]) -> Optional[Dict[str, Any]]:
+        """Return a claimed task whose lease began at `claimed_at` to `pending`; the doc as
+        written, or None when it is no longer claimed under that lease.
+
+        Compares on `status = 'claimed'` and on the `claimed_at` the caller read, so a renewal
+        that landed after that read keeps the claim."""
+        with self.db.write() as cur:
+            if cur.execute(
+                    "SELECT 1 FROM task WHERE id = ? AND status = 'claimed' AND claimed_at IS ?",
+                    (task_id, claimed_at)).fetchone() is None:
+                return None
+            return self._move(cur, task_id, {"status": "pending", "claimed_by": None,
+                                             "claimed_at": None})
+
+    def sweep_lapsed(self, *, lease_s: Optional[float] = None, now: Optional[float] = None,
+                     content_type: Optional[str] = None,
+                     announce: Optional[Callable[[Dict[str, Any], Dict[str, Any]], None]] = None,
+                     limit: int = 1000) -> List[Dict[str, Any]]:
+        """Return every claim whose lease has run out to `pending`, and say which.
+
+        A lease runs `lease_s` seconds (default `lease_seconds()`) from its `claimed_at`, which a
+        renewal moves forward; a claim with no readable `claimed_at` has no lease left. Each
+        return is `lapse`, a compare-and-set on the lease that was read, so a claimer that renews
+        in the gap keeps its item. `content_type` narrows the sweep to one pool.
+
+        Returns one record per item returned: its `id`, `content_type`, the former holder
+        (`claimed_by`), when the lease began (`claimed_at`) and ended (`lease_ends`), and the
+        queue it was claimed from (`claimed_in`, when the claim named one). `announce(doc,
+        record)` runs inside each return's write transaction, so whatever it records commits with
+        the return or not at all.
+
+        This is the one place a lapsed lease is returned; every pool sweeps through it."""
+        import time
+        from datetime import datetime, timezone
+        lease = lease_seconds() if lease_s is None else float(lease_s)
+        at = time.time() if now is None else float(now)
+        sql = "SELECT id, ct, claimed_by, claimed_at FROM task WHERE status = 'claimed'"
+        params: List[Any] = []
+        if content_type is not None:
+            sql += " AND ct = ?"
+            params.append(content_type)
+        rows = self.db.read().execute(sql + " ORDER BY claimed_at LIMIT ?",
+                                      [*params, int(limit)]).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            began = _epoch(r["claimed_at"])
+            if began is not None and at - began <= lease:
+                continue
+            with self.db.write():
+                doc = self.lapse(r["id"], claimed_at=r["claimed_at"])
+                if doc is None:
+                    continue
+                ends = (datetime.fromtimestamp(began + lease, timezone.utc).isoformat()
+                        if began is not None else None)
+                rec = {"id": r["id"], "content_type": r["ct"], "claimed_by": r["claimed_by"],
+                       "claimed_at": r["claimed_at"], "lease_ends": ends,
+                       "claimed_in": doc.get("claimed_in")}
+                if announce is not None:
+                    announce(doc, rec)
+            out.append(rec)
+        return out
+
+    def resync_tasks(self, content_type: str, *, batch: int = 500) -> int:
+        """Bring every `content_type` row's `task` row in step with its task status as the type now
+        reads it (`task_status`), and its status counters with it; how many rows moved. Run when a
+        type's definition changes what queues it (a workflow `queue` declared or dropped), so the
+        artifacts written before the change are queued as those written after it are."""
+        ids = [r[0] for r in self.db.read().execute(
+            "SELECT id FROM vertex WHERE ct = ? ORDER BY id", (content_type,)).fetchall()]
+        moved = 0
+        for i in range(0, len(ids), batch):
+            with self.db.write() as cur:
+                for aid in ids[i:i + batch]:
+                    r = cur.execute("SELECT ct, doc FROM vertex WHERE id = ?", (aid,)).fetchone()
+                    if r is None:
+                        continue
+                    doc = json.loads(r["doc"]) if r["doc"] else {}
+                    want = task_status(doc)
+                    have = cur.execute("SELECT status FROM task WHERE id = ?", (aid,)).fetchone()
+                    if (have["status"] if have else None) == want:
+                        continue
+                    if have:
+                        _seq.bump(cur, _schema.c_task_status(str(r["ct"]), str(have["status"])), -1)
+                        cur.execute("DELETE FROM task WHERE id = ?", (aid,))
+                    if want:
+                        self._sync_task(cur, aid, None, doc, r["ct"])
+                    moved += 1
+        return moved
 
     def count_by_status(self, content_type: str,
                         statuses: Iterable[str] = ("pending", "claimed", "done",
@@ -1906,8 +2351,8 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
 
         No new `_seq` is allocated: a lease renewal is bookkeeping, not an authored
         event, and stamping one would churn the merkle leaf and republish the row on
-        every heartbeat. A claim does change the artifact, so a caller that wants the
-        claim replicated follows with an explicit `put_artifact(..., stamp_rev=True)`."""
+        every heartbeat. A claim, release, settle or lapse changes the artifact and is
+        written by `_move`, which does allocate one."""
         r = cur.execute("SELECT ct, doc FROM vertex WHERE id = ?", (aid,)).fetchone()
         if r is None:
             return

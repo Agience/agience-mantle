@@ -130,3 +130,32 @@ def test_platform_tree_agent_context_refs_resolved(tmp_path, monkeypatch):
     assert ctx["agent"]["host_artifact_id"] == _id("agience-host-current-instance")
     assert ctx["agent"]["authority_artifact_id"] == _id("agience-authority-current-instance")
     assert "/" not in ctx["agent"]["server_id"]
+
+
+def test_every_collection_is_written_before_any_artifact(tmp_path, monkeypatch):
+    """An artifact's content is encrypted under its collection's key, which the seeding principal
+    holds by the creation grant its collection's write gives it. The tree's files sort many an
+    artifact before its collection (`agent-aria.yaml` before `resources-collection.yaml`), so the
+    loader writes every collection first: written before its collection, the artifact's key is
+    refused and the seed fails to create it."""
+    monkeypatch.setenv("KEYS_DIR", str(tmp_path / "keys"))
+    order = []
+    with (
+        patch("mantle.services.seed_provisioning.loader.db_get_collection_by_id", return_value=None),
+        patch("mantle.services.seed_provisioning.loader.db_create_collection",
+              side_effect=lambda db, c: order.append(("coll", c.id))),
+        patch("mantle.services.seed_provisioning.loader.db_get_artifact", return_value=None),
+        patch("mantle.services.seed_provisioning.loader.db_create_artifact",
+              side_effect=lambda db, a: order.append(("art", a.collection_id))),
+        patch("mantle.services.seed_provisioning.loader.db_get_edge", return_value=None),
+        patch("mantle.services.seed_provisioning.loader.db_add_artifact_to_collection"),
+    ):
+        report = loader.seed_from_artifacts(MagicMock(), PLATFORM_ROOT)
+    assert report.errors == []
+    written = set()
+    for kind, cid in order:
+        if kind == "coll":
+            written.add(cid)
+        elif cid:
+            assert cid in written, f"an artifact of collection {cid} was written before it"
+    assert _id("agience-resources") in written

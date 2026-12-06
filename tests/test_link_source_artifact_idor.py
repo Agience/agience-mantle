@@ -49,11 +49,16 @@ def source_entity():
     return entity
 
 
-def _call_link(parsed, source_entity, check_access_mock, add_edge_mock):
+#: Every action, as `allowed_actions` answers for an owner.
+EVERY = ["create", "read", "update", "delete", "evict", "invoke", "add", "share", "admin"]
+
+
+def _call_link(parsed, source_entity, check_access_mock, add_edge_mock, held=EVERY):
     from mantle.routers import artifacts_router
 
     with (
         patch.object(artifacts_router, "check_access", check_access_mock),
+        patch("mantle.services.dependencies.allowed_actions", return_value=list(held)),
         patch("mantle.db.backend.get_artifact", return_value=source_entity),
         patch("mantle.db.backend.get_latest_live_artifact", return_value=source_entity),
         patch("mantle.db.backend.add_artifact_to_collection", add_edge_mock),
@@ -118,26 +123,26 @@ def test_denied_source_prevents_the_link_and_the_read(parsed, source_entity):
 
 def test_link_edge_is_never_creation_lineage_and_conducts_only_with_share(parsed, source_entity):
     """The edge is a link, never the source's creation edge. Since BUG-074 (John, 2026-11-14) a
-    grant flows along every `contains` edge by its mask, so a link that conducts is a share: it is
-    written with no mask only when the caller holds Share on the source, and blocked (`[]`)
-    otherwise."""
-    from fastapi import HTTPException
-
-    def read_only(auth, artifact_id, action, db):
-        if action == "share":
-            raise HTTPException(status_code=404, detail="Not found")
-
+    grant flows along every `contains` edge by its mask, so a link that conducts is a share: it
+    conducts only when the caller holds Share on the source, and then only what the caller holds,
+    less Share and Admin (`dependencies.link_mask`). Otherwise it is blocked (`[]`). It is never
+    written with no mask, which would conduct every action."""
     blocked = MagicMock(return_value=True)
-    _call_link(parsed, source_entity, MagicMock(side_effect=read_only), blocked)
+    _call_link(parsed, source_entity, MagicMock(), blocked, held=["read"])
     kwargs = blocked.call_args.kwargs
     assert kwargs.get("origin") is False, "a link must never become the source's creation edge"
     assert kwargs.get("propagate") == [], "a caller without Share must not open the source by linking"
 
     shared = MagicMock(return_value=True)
-    _call_link(parsed, source_entity, MagicMock(), shared)
+    _call_link(parsed, source_entity, MagicMock(), shared, held=["read", "share"])
     kwargs = shared.call_args.kwargs
     assert kwargs.get("origin") is False
-    assert kwargs.get("propagate") is None, "a caller holding Share links it, and the link conducts"
+    assert kwargs.get("propagate") == ["read"], "a Share holder's link conducts what it holds, less Share"
+
+    owner = MagicMock(return_value=True)
+    _call_link(parsed, source_entity, MagicMock(), owner)
+    assert owner.call_args.kwargs.get("propagate") == [
+        a for a in EVERY if a not in ("share", "admin")], "a link never passes on Share or Admin"
 
 
 def test_positive_control_allowed_link_still_returns_the_source(parsed, source_entity):

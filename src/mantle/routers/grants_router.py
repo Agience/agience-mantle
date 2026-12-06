@@ -5,16 +5,18 @@ Mantle owns grants in its own lattice (see services/grant_store.py), so the whol
 sharing surface lives here; Origin stays identity-only. Authorization for managing
 grants is decided by `services.grant_service` (creator OR can_admin/can_share).
 """
+import contextvars
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Annotated, List, Optional
+from typing import Annotated, Callable, List, Literal, Optional
 
 #: Imported at module scope so `/my-access` can publish the same derived `action` enum that
 #: `/artifacts/visible` does. `attenuation` is stdlib-only, so there is no cycle to defer around.
 from mantle.attenuation import ACTIONS
+from mantle.db import reach_journal
 from mantle.db.store import Database
-from fastapi import APIRouter, Depends, HTTPException, Query, status, Path
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status, Path
 from pydantic import BaseModel, Field
 
 from mantle.services.dependencies import get_store_db, get_auth, AuthContext, offload_sync
@@ -32,23 +34,9 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/grants", tags=["Grants"])
 
 
-def authority_changes_are_made_at_origin() -> None:
-    """With Origin's authority ledger installed, no Mantle route changes authority (review 12,
-    John 2026-11-03): a grant, an invite, a deny, a claim, a grant key or its members is made at
-    Origin, in the person's Origin session, and reaches this store from Origin's feed. Answered 409,
-    naming where to go. A creation grant for what a person creates here is made by the create
-    itself and is unaffected. Without the ledger (a node with no Origin), Mantle decides alone."""
-    from mantle.db import reach_journal
-    if reach_journal.installed():
-        raise HTTPException(
-            status_code=409,
-            detail="authority changes are made at Origin, in your Origin session; this node "
-                   "applies them from Origin's ledger")
-
-
 def keys_are_minted_at_origin() -> None:
     """A grant key is minted, given what it carries, and revoked at Origin's own page, in the
-    person's Origin session (`POST /auth/me/keys`, John 2026-11-14); this node applies it from
+    person's Origin session (`POST /auth/me/keys`); this node applies it from
     Origin's ledger. Without the ledger, Mantle decides alone."""
     from mantle.db import reach_journal
     if reach_journal.installed():
@@ -136,11 +124,21 @@ class CreateGrantRequest(CountsUnknownFields):
     can_add: bool = False
     can_share: bool = False
     can_admin: bool = False
+    can_evict: bool = False
+    #: `allow`, or `deny`: a deny forbids the actions it names, over any allow on the same verb.
+    #: A direct grant only; an invite is always an allow.
+    effect: Literal["allow", "deny"] = "allow"
     # Invite targeting (optional — makes this an invite grant)
-    grantee_type: str = "user"              # "user" | "invite"
-    grantee_id: Optional[str] = None        # user_id for direct grant; omit for invite
+    grantee_type: str = "user"              # "user" | "group" | "invite" | "artifact"
+    grantee_id: Optional[str] = None        # user_id, or a provider group's name; omit for invite
+    #: For a group grant, the issuer tenant the group belongs to; the granting person's own when
+    #: omitted. The group's principal id is made from the two (`db.group_claims.group_id`).
+    group_authority: Optional[str] = None
     target_entity: Optional[str] = None     # email, domain, etc. (invite only)
     target_entity_type: Optional[str] = None
+    #: An invite's address as Origin digests it (`POST /auth/me/authority/invite-target`), in place
+    #: of `target_entity`: the address never reaches Mantle, and Origin mails the invite.
+    target_digest: Optional[str] = None
     max_claims: Optional[int] = None
     requires_identity: bool = False
     name: Optional[str] = None
@@ -148,6 +146,11 @@ class CreateGrantRequest(CountsUnknownFields):
     expires_at: Optional[str] = None
     state: str = "active"
     role: Optional[str] = None
+    #: The id `POST /grants/prepare` gave, and the person's proof for that entry, issued in their
+    #: Origin session (`POST /auth/me/authority/grant-proof`). A direct grant or an invite takes effect only on
+    #: a proof the authority accepts.
+    grant_id: Optional[str] = None
+    proof: Optional[str] = None
     #: No `max_length` here: a model limit answers 422 before the handler runs, and the limit is
     #: refused 400 naming it (`_require_message_within_limit`).
     message: Optional[str] = Field(None, description=(
@@ -306,6 +309,13 @@ class GrantKeyCreatedResponse(GrantKeyResponse):
         None, description="The grant key. Returned once, at creation, and never again.")
 
 
+class PreparedGrantResponse(BaseModel):
+    """A grant change prepared and not written: its id, and the entry the person proves."""
+
+    grant_id: str = Field(..., description="The id the change keeps when it is sent.")
+    entry: dict = Field(..., description="The entry the change makes, as the authority sees it.")
+
+
 class RevokedResponse(BaseModel):
     """What a revoke answers: the thing acted on, and the state it is now in."""
 
@@ -408,6 +418,61 @@ def _require_admin(auth: AuthContext, resource_id: str, store_db: Database) -> N
         )
 
 
+async def _grant_for(store_db: Database, auth: AuthContext, grant_id: str, *,
+                     mine: Callable[[GrantEntity], bool] = lambda grant: False,
+                     detail: str = "Grant not found") -> GrantEntity:
+    """The grant ``grant_id``, when the caller may act on it: ``mine(grant)`` holds for them, or
+    they administer its resource. Otherwise one 404, the same whether or not the grant exists, so
+    a caller learns nothing of the grants it cannot act on, neither their ids nor their state."""
+    if not auth.user_id:
+        raise HTTPException(status_code=401, detail="User identification required")
+    grant = get_grant_by_id(store_db, grant_id)
+    if grant is not None and not mine(grant):
+        try:
+            await offload_sync(_require_admin, auth, grant.resource_id, store_db)
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+            grant = None
+    if grant is None:
+        raise HTTPException(status_code=404, detail=detail)
+    return grant
+
+
+def _require_artifact_grant(auth: AuthContext, body, store_db: Database) -> None:
+    """Raise unless the caller may give the parent artifact (`grantee_id`) these actions on the
+    child (`resource_id`), by the ledger's rule (`prism.trust.rules._decide_artifact_grant`): allow
+    only, of create, read, update, invoke or add, reaching each on the child and update on the
+    parent. Reaching is what `check_access` answers, a container's grant conducting to its members,
+    as the rule's `rc.reaches` reads it: a person holds what is in their workspace through their
+    grant on the workspace, not through one on each artifact. The authority decides it again on
+    the person's proof."""
+    from mantle.services.dependencies import check_access
+    if not auth.user_id:
+        raise HTTPException(status_code=401, detail="User identification required")
+    actions = [a for a in ("create", "read", "update", "delete", "invoke", "add", "share",
+                           "admin", "evict") if getattr(body, f"can_{a}", False)]
+    if (body.effect != GrantEntity.EFFECT_ALLOW or not actions
+            or not set(actions) <= set(GrantEntity.ARTIFACT_ACTIONS)):
+        raise HTTPException(status_code=400, detail="an artifact holds create, read, update, "
+                            "invoke or add on another, allow only")
+    if body.grantee_id == body.resource_id:
+        raise HTTPException(status_code=400, detail="an artifact holds no grant on itself")
+
+    def reaches(resource_id: str, action: str) -> bool:
+        try:
+            check_access(auth, resource_id, action, store_db, witness=False)
+            return True
+        except HTTPException:
+            return False
+
+    missing = [a for a in actions if not reaches(body.resource_id, a)]
+    if missing:
+        raise HTTPException(status_code=403, detail=f"you hold no {missing[0]} on the child")
+    if not reaches(str(body.grantee_id), "update"):
+        raise HTTPException(status_code=403, detail="you hold no update on the parent")
+
+
 def _require_some_hold(auth: AuthContext, resource_id: str, store_db: Database) -> None:
     """Raise 403 unless the caller holds some allowed action on the resource — what a key of
     theirs may carry there, clamped to exactly that."""
@@ -458,8 +523,107 @@ async def list_invites_sent_endpoint(
     return [_grant_response(g) for g in grants]
 
 
+#: Set while `POST /grants/prepare` runs the create path: it stops before the write.
+_preparing: contextvars.ContextVar[bool] = contextvars.ContextVar("grant_preparing", default=False)
+
+
+@router.post("/prepare", responses=_errors(400, 401, 403, ok=PreparedGrantResponse))
+async def prepare_grant_endpoint(
+    body: CreateGrantRequest,
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    """The entry a direct grant or an invite would make, and its id, with nothing written. The
+    person proves that entry in their Origin session (`POST /auth/me/authority/grant-proof`) and
+    sends the grant again with `grant_id` and `proof`. An invite's claim token comes from its id
+    (`grant_service.prepared_claim_token`), so it is shown only once the invite is made."""
+    held = _preparing.set(True)
+    try:
+        return await create_grant_endpoint(body, auth, store_db)
+    finally:
+        _preparing.reset(held)
+
+
+@router.post("/{grant_id}/prepare-revoke",
+    responses=_errors(401, 403, 404, ok=PreparedGrantResponse))
+async def prepare_revoke_endpoint(
+    grant_id: Annotated[str, Path(description=_GRANT_PARAM)],
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    """The entry revoking a grant would make, with nothing written: proved as for a grant, then
+    sent as `DELETE /grants/{grant_id}` with the proof in `X-Grant-Proof`."""
+    grant = await _grant_for(store_db, auth, grant_id)
+    return {"grant_id": grant_id,
+            "entry": reach_journal.grant_entry(grant, state=GrantEntity.STATE_REVOKED)}
+
+
+class ChangeGrantRequest(CountsUnknownFields):
+    """The actions and expiry a grant is changed to. A field left out keeps the grant's own value;
+    `expires_at` sent as `null` makes the grant not expire on its own."""
+
+    can_create: Optional[bool] = None
+    can_read: Optional[bool] = None
+    can_update: Optional[bool] = None
+    can_delete: Optional[bool] = None
+    can_invoke: Optional[bool] = None
+    can_add: Optional[bool] = None
+    can_share: Optional[bool] = None
+    can_admin: Optional[bool] = None
+    can_evict: Optional[bool] = None
+    expires_at: Optional[str] = Field(
+        None, description="ISO-8601, or `null` for a grant that does not expire on its own. Left "
+                          "out, the grant keeps its expiry.")
+
+
+def _expiry(value: Optional[str]) -> Optional[str]:
+    """`value` as a stored expiry: None, or an ISO-8601 time with its zone (UTC when none is
+    given). Anything else is 422."""
+    if value is None or not str(value).strip():
+        return None
+    try:
+        at = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="expires_at is an ISO-8601 time or null")
+    return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).isoformat()
+
+
+async def _changed(grant_id: str, body: ChangeGrantRequest, auth: AuthContext,
+                   store_db: Database) -> GrantEntity:
+    """The grant as the change makes it, not written: admin on its resource, an active direct
+    grant, and an allow narrowed to what the caller holds (`clamp_grant_to_issuer`), so a proved
+    change never gives more than the person may."""
+    from mantle.services import grant_service
+
+    grant = await _grant_for(store_db, auth, grant_id)
+    if grant.state != GrantEntity.STATE_ACTIVE or grant.grantee_type not in (
+            GrantEntity.GRANTEE_USER, GrantEntity.GRANTEE_GROUP):
+        raise HTTPException(status_code=409, detail="only an active direct grant changes its "
+                            "actions; revoke it and make another")
+    for flag, value in body.model_dump(exclude_none=True, exclude={"expires_at"}).items():
+        setattr(grant, flag, bool(value))
+    if "expires_at" in body.model_fields_set:
+        grant.expires_at = _expiry(body.expires_at)
+    grant.modified_time = _now_iso()
+    return await offload_sync(grant_service.clamp_grant_to_issuer, store_db, grant, auth.user_id)
+
+
+@router.post("/{grant_id}/prepare-change",
+    responses=_errors(401, 403, 404, 409, ok=PreparedGrantResponse))
+async def prepare_change_endpoint(
+    grant_id: Annotated[str, Path(description=_GRANT_PARAM)],
+    body: ChangeGrantRequest,
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    """The entry changing a grant's actions or expiry would make, with nothing written: proved as for a
+    grant, then sent as `PATCH /grants/{grant_id}` with the same body and the proof in
+    `X-Grant-Proof`."""
+    grant = await _changed(grant_id, body, auth, store_db)
+    return {"grant_id": grant_id, "entry": reach_journal.grant_entry(grant)}
+
+
 @router.post("/claim", status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(authority_changes_are_made_at_origin)],
     responses=_errors(401, 403, 404, 410, ok=GrantResponse, ok_code=201),
 )
 async def claim_invite_endpoint(
@@ -586,7 +750,6 @@ async def my_access_endpoint(
 
 
 @router.post("", status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(authority_changes_are_made_at_origin)],
     responses=_errors(400, 401, 403, ok=GrantWithClaimResponse, ok_code=201),
 )
 async def create_grant_endpoint(
@@ -602,13 +765,16 @@ async def create_grant_endpoint(
     if not auth.user_id:
         raise HTTPException(status_code=401, detail="User identification required")
     # A narrowed delegation (Ember's, a persona's) makes no grant at all: sharing happens only in
-    # the person's own session (John, 2026-11-02, review 11).
+    # the person's own session (review 11).
     from mantle.services.dependencies import is_narrowed
     if is_narrowed(auth):
         raise HTTPException(status_code=403, detail="a narrowed delegation makes no grant; "
                             "sharing happens only in the person's own session")
 
     if body.grantee_type == GrantEntity.GRANTEE_INVITE:
+        if body.effect != GrantEntity.EFFECT_ALLOW:
+            raise HTTPException(status_code=400, detail="an invite is an allow; a deny is a direct "
+                                "grant that names its grantee")
         await offload_sync(_require_share_or_admin, auth, body.resource_id, store_db)
         from_email = _verified_sender(auth)
         _require_message_within_limit(body.message)
@@ -617,21 +783,30 @@ async def create_grant_endpoint(
         target_email = None
         if (body.target_entity_type or "").lower() == "email":
             target_email = body.target_entity
+        digest = (body.target_digest or "").strip().lower() or None
+        if digest is not None:
+            if target_email or (body.target_entity_type or "").lower() != "email"                     or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise HTTPException(status_code=400, detail="target_digest is an email address's "
+                                    "64-hex digest, sent in place of the address")
 
-        role = body.role or _role_from_bits(body, store_db) or "viewer"
+        # A named role, else the role that grants exactly the actions asked, else exactly those
+        # actions: an invite never grants other actions than the person asked for.
+        role = body.role or _role_from_bits(body, store_db)
+        asked = {f: bool(getattr(body, f)) for f in _INVITE_FLAGS}
+        flags = asked if role is None and any(asked.values()) else None
+        invite = dict(user_id=auth.user_id, resource_id=body.resource_id,
+                      role=role or "viewer", flags=flags,
+                      target_email=target_email, target_digest=digest,
+                      max_claims=body.max_claims if body.max_claims is not None else 1,
+                      name=body.name, notes=body.notes, expires_at=body.expires_at)
         try:
-            created, raw_token = await offload_sync(
-                grant_service.create_invite,
-                store_db,
-                user_id=auth.user_id,
-                resource_id=body.resource_id,
-                role=role,
-                target_email=target_email,
-                max_claims=body.max_claims if body.max_claims is not None else 1,
-                name=body.name,
-                notes=body.notes,
-                expires_at=body.expires_at,
-            )
+            if _preparing.get():
+                grant, _ = await offload_sync(grant_service.invite_grant, store_db,
+                                              grant_id=str(uuid.uuid4()), **invite)
+                return {"grant_id": grant.id, "entry": reach_journal.grant_entry(grant)}
+            with reach_journal.proof(**({"person": body.proof} if body.proof else {})):
+                created, raw_token = await offload_sync(
+                    grant_service.create_invite, store_db, grant_id=body.grant_id, **invite)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -644,19 +819,34 @@ async def create_grant_endpoint(
         response["email_sent"] = email_sent
         return response
 
-    # Direct user->user grant: requires can_admin on the resource, and names its grantee.
+    # Direct user->user grant: requires can_admin on the resource, and names its grantee. An
+    # artifact's grant on another is the ledger's own rule instead (`_require_artifact_grant`).
     if not (body.grantee_id or "").strip():
         raise HTTPException(status_code=400, detail="a direct grant names its grantee (grantee_id)")
-    await offload_sync(_require_admin, auth, body.resource_id, store_db)
+    if body.grantee_type == GrantEntity.GRANTEE_ARTIFACT:
+        await offload_sync(_require_artifact_grant, auth, body, store_db)
+    else:
+        await offload_sync(_require_admin, auth, body.resource_id, store_db)
 
     from mantle.services import grant_service
 
+    grantee_id = body.grantee_id or ""
+    if body.grantee_type == GrantEntity.GRANTEE_GROUP:
+        # A provider group, named within its issuer tenant: its members reach the resource while
+        # their tokens' groups claim names it (`db.group_claims`).
+        from mantle.db import group_claims
+        tenant = (body.group_authority or auth.authority or "").strip()
+        if not tenant:
+            raise HTTPException(status_code=400, detail="a group grant names the group's issuer "
+                                "tenant (group_authority)")
+        grantee_id = group_claims.group_id(tenant, grantee_id.strip())
+
     now = _now_iso()
     grant = GrantEntity(
-        id=str(uuid.uuid4()),
+        id=body.grant_id or str(uuid.uuid4()),
         resource_id=body.resource_id,
         grantee_type=body.grantee_type,
-        grantee_id=body.grantee_id or "",
+        grantee_id=grantee_id,
         granted_by=auth.user_id,
         can_create=body.can_create,
         can_read=body.can_read,
@@ -666,6 +856,8 @@ async def create_grant_endpoint(
         can_add=body.can_add,
         can_share=body.can_share,
         can_admin=body.can_admin,
+        can_evict=body.can_evict,
+        effect=body.effect,
         requires_identity=body.requires_identity,
         target_entity=body.target_entity,
         target_entity_type=body.target_entity_type,
@@ -683,9 +875,17 @@ async def create_grant_endpoint(
     # about how much they may hand out. Without this clamp, `can_admin` mints every other right —
     # to the caller or to anyone they name — while the invite path in this same handler refuses the
     # identical request against the same ledger.
-    grant = await offload_sync(grant_service.clamp_grant_to_issuer, store_db, grant, auth.user_id)
+    # An artifact's grant was checked above action by action against what the caller reaches
+    # (`_require_artifact_grant`); the clamp reads only grants sitting on the resource itself, so it
+    # would cut an action the caller holds through the resource's container.
+    if body.grantee_type != GrantEntity.GRANTEE_ARTIFACT:
+        grant = await offload_sync(grant_service.clamp_grant_to_issuer, store_db, grant,
+                                   auth.user_id)
 
-    created = await offload_sync(create_grant, store_db, grant)
+    if _preparing.get():
+        return {"grant_id": grant.id, "entry": reach_journal.grant_entry(grant)}
+    with reach_journal.proof(**({"person": body.proof} if body.proof else {})):
+        created = await offload_sync(create_grant, store_db, grant)
 
     # A grant nobody can see yet is a grant that does not work yet. `LightConeGrantVerifier`
     # memoizes (requester, type, action) → authorized-contexts for its TTL, so a person refused
@@ -697,6 +897,11 @@ async def create_grant_endpoint(
     _invalidate_cache_for(store_db, created)
 
     return _grant_response(created)
+
+
+#: The actions an invite may carry, as the request's flags.
+_INVITE_FLAGS = ("can_create", "can_read", "can_update", "can_delete", "can_evict", "can_invoke",
+                 "can_add", "can_share", "can_admin")
 
 
 def _role_from_bits(body: CreateGrantRequest, db: Optional[Database] = None) -> Optional[str]:
@@ -979,42 +1184,27 @@ async def read_grant(
     store_db: Database = Depends(get_store_db),
 ):
     """Read a single grant. Visible to the grantee, the granter, or a resource admin."""
-    if not auth.user_id:
-        raise HTTPException(status_code=401, detail="User identification required")
-    grant = get_grant_by_id(store_db, grant_id)
-    if not grant:
-        raise HTTPException(status_code=404, detail="Grant not found")
-    if grant.grantee_id != auth.user_id and grant.granted_by != auth.user_id:
-        try:
-            await offload_sync(_require_admin, auth, grant.resource_id, store_db)
-        except HTTPException:
-            raise HTTPException(status_code=404, detail="Grant not found")
+    grant = await _grant_for(store_db, auth, grant_id, mine=lambda g: auth.user_id in (
+        g.grantee_id, g.granted_by))
     return _grant_response(grant)
 
 
 @router.delete("/{grant_id}",
-    dependencies=[Depends(authority_changes_are_made_at_origin)],
     responses=_errors(401, 404, ok=RevokedResponse),
 )
 async def revoke_grant(
     grant_id: Annotated[str, Path(description=_GRANT_PARAM)],
     auth: AuthContext = Depends(get_auth),
     store_db: Database = Depends(get_store_db),
+    grant_proof: Annotated[Optional[str], Header(alias="X-Grant-Proof")] = None,
 ):
-    """Revoke a grant (soft-delete → state=revoked)."""
-    if not auth.user_id:
-        raise HTTPException(status_code=401, detail="User identification required")
-    grant = get_grant_by_id(store_db, grant_id)
-    if not grant:
-        raise HTTPException(status_code=404, detail="Grant not found")
-
+    """Revoke a grant (soft-delete → state=revoked). A revoke of anything but the caller's own
+    pending invite carries the person's proof for it (`POST /grants/{id}/prepare-revoke`)."""
     # Granters may revoke their own pending invites; revoking anything else needs can_admin.
-    is_revocable_invite = (
-        grant.granted_by == auth.user_id
-        and grant.grantee_type == GrantEntity.GRANTEE_INVITE
-    )
-    if not is_revocable_invite:
-        await offload_sync(_require_admin, auth, grant.resource_id, store_db)
+    def is_revocable_invite(g: GrantEntity) -> bool:
+        return g.granted_by == auth.user_id and g.grantee_type == GrantEntity.GRANTEE_INVITE
+
+    grant = await _grant_for(store_db, auth, grant_id, mine=is_revocable_invite)
 
     now = _now_iso()
     grant.state = GrantEntity.STATE_REVOKED
@@ -1024,7 +1214,8 @@ async def revoke_grant(
     #: `update_grant` has one `return entity` and no error path, so a guard computed as
     #: `not update_grant(...)` is always false: the annotation says `Optional`, but the body
     #: never produces `None`.
-    update_grant(store_db, grant)
+    with reach_journal.proof(**({"person": grant_proof} if grant_proof else {})):
+        update_grant(store_db, grant)
 
     # Revocation is the direction that matters — see `_invalidate_cache_for`. This path reaches
     # a grant KEY (`DELETE /grants/{id}` matches a key's own id) and a bundle MEMBER as readily
@@ -1033,6 +1224,23 @@ async def revoke_grant(
     await offload_sync(_invalidate_cache_for, store_db, grant)
 
     return {"id": grant_id, "state": "revoked"}
+
+
+@router.patch("/{grant_id}", responses=_errors(401, 403, 404, 409, ok=GrantResponse))
+async def change_grant_endpoint(
+    grant_id: Annotated[str, Path(description=_GRANT_PARAM)],
+    body: ChangeGrantRequest,
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+    grant_proof: Annotated[Optional[str], Header(alias="X-Grant-Proof")] = None,
+):
+    """Change a grant's actions or expiry on the person's proof for the entry `prepare-change`
+    gave. A later expiry widens the grant, so Origin co-signs it as it does a new action."""
+    grant = await _changed(grant_id, body, auth, store_db)
+    with reach_journal.proof(**({"person": grant_proof} if grant_proof else {})):
+        update_grant(store_db, grant)
+    await offload_sync(_invalidate_cache_for, store_db, grant)
+    return _grant_response(grant)
 
 
 @router.post("/{grant_id}/resend",
@@ -1053,14 +1261,10 @@ async def resend_invite(
         raise HTTPException(status_code=401, detail="User identification required")
     from mantle.services import grant_service
     from mantle.services.grant_service import InviteExhausted
-    grant = get_grant_by_id(store_db, grant_id)
-    if not grant or grant.grantee_type != GrantEntity.GRANTEE_INVITE:
+    grant = await _grant_for(store_db, auth, grant_id, detail="Invite not found",
+                             mine=lambda g: g.granted_by == auth.user_id)
+    if grant.grantee_type != GrantEntity.GRANTEE_INVITE:
         raise HTTPException(status_code=404, detail="Invite not found")
-    if grant.granted_by != auth.user_id:
-        try:
-            await offload_sync(_require_admin, auth, grant.resource_id, store_db)
-        except HTTPException:
-            raise HTTPException(status_code=404, detail="Invite not found")
     from_email = _verified_sender(auth)
     try:
         raw_token = await offload_sync(grant_service.reissue_invite, store_db, grant)
@@ -1078,7 +1282,6 @@ async def resend_invite(
 
 
 @router.post("/{grant_id}/accept",
-    dependencies=[Depends(authority_changes_are_made_at_origin)],
     responses=_errors(400, 401, 403, 404, ok=GrantResponse),
 )
 async def accept_grant(
@@ -1087,15 +1290,12 @@ async def accept_grant(
     store_db: Database = Depends(get_store_db),
 ):
     """Accept a pending_accept direct grant (grantee only)."""
-    if not auth.user_id:
-        raise HTTPException(status_code=401, detail="User identification required")
-    grant = get_grant_by_id(store_db, grant_id)
-    if not grant:
-        raise HTTPException(status_code=404, detail="Grant not found")
-    if grant.state != GrantEntity.STATE_PENDING_ACCEPT:
-        raise HTTPException(status_code=400, detail="Grant is not pending acceptance")
+    grant = await _grant_for(store_db, auth, grant_id,
+                             mine=lambda g: g.grantee_id == auth.user_id)
     if grant.grantee_id != auth.user_id:
         raise HTTPException(status_code=403, detail="Only the grantee can accept this grant")
+    if grant.state != GrantEntity.STATE_PENDING_ACCEPT:
+        raise HTTPException(status_code=400, detail="Grant is not pending acceptance")
 
     now = _now_iso()
     grant.state = GrantEntity.STATE_ACTIVE

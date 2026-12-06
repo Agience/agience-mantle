@@ -48,6 +48,8 @@ wheels/
 *.egg-info/
 *.egg
 *.whl
+# A released wheel an upgrade test installs: fixed, never rebuilt.
+!tests/fixtures/released/*.whl
 MANIFEST
 .venv/
 venv/

@@ -1,4 +1,4 @@
-"""The light cone — BFS over the containment lattice, confined by the context one, and the
+"""The light cone — what a principal's grants reach down the containment lattice, and the
 translation of what it reaches into the two granularities key custody and recall each need.
 
 :class:`LightConeResolver` answers "which artifact ids may this principal reach", and
@@ -12,73 +12,33 @@ about it is the S1 class of defect this module's sections below keep closing.
 
 The resolver
 ------------
-Resolves the set of artifact IDs reachable from a principal's grants by
-walking ``origin: true, relationship: null`` edges outbound through
-the lattice, intersecting each edge's ``propagate`` mask with the requested
-action, and then walking **context** edges — `db.edge.CONTEXT_LABEL` — out of
-everything that reached, **confined to what containment already authorized**. Context is an
-artifact with edges to its own context (D16), so authorization and recall traverse one
-structure rather than computing an authorized set and filtering results against it.
+The cone is the set of artifact ids a principal's grants reach: down ``contains`` edges from each
+allow seed, creation edges and links alike, where the edge's ``propagate`` mask carries the action,
+less what the principal's deny grants reach down those and every creation edge.
+:mod:`mantle.search.mantle.diamond` is the one walk of it: `diamond.cone` walks it whole for the
+cone this module holds, and `diamond.Visible` answers it at chosen artifacts. This module reads
+the seeds from the grant ledger, holds the walked cone per store at the reach generation, and
+carries it over the reach writes logged since.
 
-The context half is :mod:`mantle.services.context_service`, which owns the composition, the
-cycle guard and the bound; this resolver decides only what to seed it with, what action
-ceiling to hold it under, and — the load-bearing one — what identity universe it may not
-leave.
-
-The context walk may not widen this set
----------------------------------------
-An unconfined context walk unioned into the result would widen it: a grant on `org` would come
-back holding `{"org", "project", "doc-1"}` — ids no grant reaches and `check_access` would
-refuse. This path feeds `oracle.LightConeGrantVerifier` (content-key issuance) and
-`sse/router_accessor` (result decryption), so reaching more than the read gate allows is not a
-recall nicety; it is a key handed out for an artifact the gate would 404. The walk is confined
-to the grant-derived set — `context_service.reach(..., within=...)` — which makes
-`resolve(p, a) ⊆ grants-alone(p, a)` a property of the call rather than a claim about it.
-
-Where this stands against `check_access`
-----------------------------------------
+It never exceeds `check_access`
+-------------------------------
 `services.dependencies.check_access` is the gate in front of every artifact read and is the
-authority; this resolver must not exceed it. They agree by construction on the two things
-they both do — the same grant ledger, and the same `attenuation.propagates` prune on each
-`propagate` column — and they compute the same containment closure from opposite ends:
-`check_access` walks origin edges UPWARD from one artifact looking for a grant,
-`list_origin_descendants` walks them DOWNWARD from every grant. Neither traverses a context
-edge, and that is the honest statement of the current position:
+authority; this resolver must not exceed it. They read the same grant ledger and the same
+`attenuation.propagates` prune on each ``propagate`` column, and they compute the same closure from
+opposite ends: `check_access` walks ``contains`` edges up from one artifact looking for a grant,
+the cone walks them down from every grant. Neither crosses a context edge: a context edge shapes
+authority a grant already conferred and confers none. This set feeds
+`oracle.LightConeGrantVerifier` (content-key issuance) and `sse/router_accessor` (result
+decryption), so reaching more than the read gate allows would hand out a key for an artifact the
+gate would 404.
 
-    **A context edge confers no authority today.** `check_access` does not honour one, so
-    this resolver does not either, and the walk below is confined to the point where it can
-    admit nothing.
+The authority a grant carries is one value, a :class:`~mantle.attenuation.Mask`, composed with the
+single attenuation meet. That is what keeps a ``deny``-effect grant from seeding a cone: deny is
+the absorbing element of that operator. The per-edge prune is `db.lattice_api.cone_neighbours`.
 
-That is a deliberate under-reach, not an oversight: two implementations of "what may this
-principal reach" that disagree is the S1 class of defect, and when they disagree the narrower
-one is the only safe answer. Making context a real unit of sharing means teaching
-`check_access` to walk the context lattice — one change, in `services/dependencies.py`, after
-which this resolver's `within` widens to match and the walk starts doing work. The machinery
-below is complete and tested for that day; what it is not is a second, wider opinion in the
-meantime.
-
-The authority a grant carries is one value, not two — a :class:`~mantle.attenuation.Mask`,
-composed with the single attenuation meet rather than with a local copy of it. That is what
-makes a ``deny``-effect grant unable to seed a light cone: deny is the absorbing element of
-that operator. Filtering on the CRUDEASIO flag alone (``getattr(g, flag_attr, False)``)
-answered only half the question and read a deny as authorizing — audit finding S1.
-
-The per-edge composition below the seeds still lives in
-`db.lattice_api.list_origin_descendants`, which spells the same prune out for itself
-(`mask is not None and action not in mask`). :func:`mantle.attenuation.propagates` is that
-expression, proved bit-for-bit equivalent to it, and the guard test
-`test_attenuation_is_single_sourced.py` carries the site as an outstanding re-point.
-
-CRUDEASIO lives in Mantle (the lattice grants collection). Grants are read
-directly from `db_store.get_active_grants_for_grantee` — no Origin HTTP
-calls, so the resolver reads the same ledger `check_access` reads. Same data
-source is one of the two things the section above says they share; it is not on
-its own an agreement about what either reaches.
-
-This is the only ACL path — both MANTLE-SSE lexical and MANTLE vector search
-consume the resolver's authorized artifact set.
-
-See `.dev/features/mantle-mvp.md` § Layer 1.
+Grants are read from the store's grant reach index (`db_store.active_reach_grants`), with no Origin
+call, so the resolver reads the ledger `check_access` reads. Both MANTLE-SSE lexical and MANTLE
+vector search take their authorized set from here.
 """
 
 from __future__ import annotations
@@ -105,16 +65,17 @@ from typing import (
     Tuple,
 )
 
-from mantle.attenuation import ACTIONS, Mask, propagates
+from mantle.attenuation import ACTIONS, propagates
+from mantle.db import group_claims
 from mantle.db import reach_journal as _journal
 from mantle.db import seq as _seq
 from mantle.db import backend as db_store
 from mantle.db import schema as _schema
 from mantle.db.edge import EdgesTruncated
 from mantle.db.seq import LatticeConn
-from mantle.db.constants import state_of
 from mantle.entities.grant import mask_of
-from mantle.services import context_service
+from mantle.search.mantle.diamond import Reach, cone
+from mantle.services import thread_lanes as _lanes
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +119,101 @@ CONE_CACHE_SIZE = 256
 _cones: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _cones_lock = threading.Lock()
 
+#: The grants each principal holds, per store, least recently used first out: `(gen, until,
+#: grants, grants by resource)` under `(principal, kind, groups)`. Held while no grant step names
+#: the principal or one of its groups and none of them expires, so an access check reads none.
+GRANTS_CACHE_SIZE = 64
+
+_grants_held: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+class ByResource(dict):
+    """A principal's grants by the resource each sits on, with the resources its denies carrying
+    each action sit on (`denies`) and its allows (`allows`), found once for as long as these
+    grants are held.
+
+    The deny grants are picked out in one pass over every grant, on the first action asked; each
+    action's set is then read from that short list. A page asks for every action, and a scan of
+    all the grants per action costs a prod-sized account seconds."""
+
+    __slots__ = ("_denies", "_deny_masks", "_allows", "_allow_masks")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._denies: Dict[str, frozenset] = {}
+        self._deny_masks: Optional[List[Any]] = None
+        self._allows: Dict[str, frozenset] = {}
+        self._allow_masks: Optional[List[Any]] = None
+
+    def allows(self, action: str) -> frozenset:
+        """The resources an allow grant carrying *action* sits on: the allow seeds of the cone."""
+        got = self._allows.get(action)
+        if got is None:
+            if self._allow_masks is None:
+                from mantle.entities.grant import grant_is_deny, mask_of
+                self._allow_masks = [(r, mask_of(g)) for r, gs in self.items()
+                                     for g in gs if not grant_is_deny(g)]
+            got = frozenset(r for r, m in self._allow_masks if m.allows(action))
+            self._allows[action] = got
+        return got
+
+    def folded(self, gone: Set[str], added: Sequence[Any]) -> "ByResource":
+        """These grants without the grants whose ids are in *gone*, with *added*: a new index that
+        keeps what this one found for every resource no grant of either sits on, so a few grants
+        written cost a few, not a pass over every grant."""
+        out = ByResource()
+        touched = set()
+        for r, gs in self.items():
+            if any(str(g.id) in gone for g in gs):
+                touched.add(r)
+                gs = [g for g in gs if str(g.id) not in gone]
+                if not gs:
+                    continue
+            out[r] = gs
+        for g in added:
+            if g.resource_id:
+                r = str(g.resource_id)
+                if r not in touched:
+                    out[r] = list(out.get(r, ()))
+                    touched.add(r)
+                out.setdefault(r, []).append(g)
+        if not touched:
+            out._denies, out._deny_masks = self._denies, self._deny_masks
+            out._allows, out._allow_masks = self._allows, self._allow_masks
+            return out
+        from mantle.entities.grant import grant_is_deny, mask_of
+        fresh = [(r, g) for r in touched for g in out.get(r, ())]
+        if self._allow_masks is not None:
+            new = [(r, mask_of(g)) for r, g in fresh if not grant_is_deny(g)]
+            out._allow_masks = [(r, m) for r, m in self._allow_masks if r not in touched] + new
+            out._allows = {a: frozenset((got - touched) | {r for r, m in new if m.allows(a)})
+                           for a, got in self._allows.items()}
+        if self._deny_masks is not None:
+            new = [(r, mask_of(g)) for r, g in fresh if grant_is_deny(g)]
+            out._deny_masks = [(r, m) for r, m in self._deny_masks if r not in touched] + new
+            out._denies = {a: frozenset((got - touched) | {r for r, m in new if m.carries(a)})
+                           for a, got in self._denies.items()}
+        return out
+
+    def denies(self, action: str) -> frozenset:
+        got = self._denies.get(action)
+        if got is None:
+            if self._deny_masks is None:
+                from mantle.entities.grant import grant_is_deny, mask_of
+                self._deny_masks = [(r, mask_of(g)) for r, gs in self.items()
+                                    for g in gs if grant_is_deny(g)]
+            got = frozenset(r for r, m in self._deny_masks if m.carries(action))
+            self._denies[action] = got
+        return got
+
+
+def _by_resource(grants: Sequence[Any]) -> Dict[str, list]:
+    out: Dict[str, list] = ByResource()
+    for g in grants:
+        if g.resource_id:
+            out.setdefault(str(g.resource_id), []).append(g)
+    return out
+
 #: One walk of a cone at a time: requests that find the same cone stale wait for the walk under
 #: way and read what it held, rather than each walking it again on its own core. Striped by key.
 _walks = tuple(threading.RLock() for _ in range(64))
@@ -169,15 +225,13 @@ class _Cone:
     took out, and the grant seeds it was walked from (allow, deny). `ids` is None for a cone too
     large to materialise, so the next ask raises at once instead of walking again."""
 
-    __slots__ = ("gen", "until", "ids", "ordered", "denied", "seeds", "shadowed")
+    __slots__ = ("gen", "until", "ids", "ordered", "denied", "seeds")
 
     def __init__(self, gen: int, until: float, ids: Optional[FrozenSet[str]],
                  denied: FrozenSet[str] = frozenset(),
                  seeds: Optional[Tuple[FrozenSet[str], FrozenSet[str]]] = None) -> None:
         self.gen, self.until, self.ids, self.ordered = gen, until, ids, None
         self.denied, self.seeds = denied, seeds
-        #: Whether the shadow check has taken this cone; a cone is one generation's read.
-        self.shadowed = False
 
 
 def _seed_sets(grants: Sequence[Any], action: str) -> Tuple[FrozenSet[str], FrozenSet[str]]:
@@ -221,13 +275,19 @@ def _earliest_expiry(grants: Sequence[Any]) -> float:
     return until
 
 
+#: The most nodes `LightConeResolver._seeds_near` reads above a question's targets before it reads
+#: every seed instead.
+NEAR_SEEDS_CAP = 5000
+
+
 class LightConeResolver:
-    """BFS over origin containment and context edges, with `propagate` masks.
+    """BFS over containment (creation edges and links) and context edges, with `propagate`
+    masks.
 
     A resolved cone is held per store, keyed on the principal, its kind and the action. When the
     reach generation moves, the held cone reads the logged steps since its own generation
     (`schema.reach_change`) and is carried over them: a step outside the cone keeps it, a context
-    edge keeps it (the cone is what containment reaches), an origin edge added or opened under it
+    edge keeps it (the cone is what containment reaches), a contains edge added or opened under it
     extends it from the new child, and a grant to this principal or a relabel rereads the
     principal's grants and extends it from any new seed. A cone loses members only by a walk:
     an edge removed or narrowed above a member, a seed gone, or a deny that changed. One of its
@@ -254,7 +314,7 @@ class LightConeResolver:
         principal_type: str = "user",
     ) -> Set[str]:
         """Return artifact IDs the principal can reach for ``action``: the held cone when its
-        generation is current, else :meth:`resolve_uncached`. The set is the caller's own."""
+        generation is current, else :meth:`walk`. The set is the caller's own."""
         return set(self._cone(principal_id, action, principal_type).ids)
 
     def sorted_cone(
@@ -286,27 +346,58 @@ class LightConeResolver:
     def visible_of(self, principal_id: str, targets: Iterable[str], action: str = "read", *,
                    principal_type: str = "user") -> Set[str]:
         """The members of *targets* in the principal's cone for *action*: the same answer as
-        `resolve(...) & targets`, read from the held cone when one is current, else walked from
-        both ends (`diamond.Visible`), so the cost follows the targets rather than the cone."""
+        `resolve(...) & targets`, read from the held cone when one is current or can be carried to
+        the store's generation (a collection just made carries it over its creation grant, read
+        alone), else walked from both ends (`diamond.Visible`), so the cost follows the targets
+        rather than the cone."""
         wanted = {t for t in targets if t}
         if action not in ACTIONS or not wanted:
             return set()
         gen = None if principal_type == "grant_key" else reach_generation(self._db)
         if gen is not None:
-            key = (principal_id, principal_type, action)
+            key = (principal_id, principal_type, action, group_claims.of(principal_id))
             try:
                 c = self._from_held(self._db.conn, key, gen, principal_id, action,
-                                    principal_type, carry=False)
+                                    principal_type)
             except EdgesTruncated:
                 c = None
             if c is not None:
-                _shadow(self, self._db.conn, key, c, principal_id, action, principal_type)
                 return wanted & c.ids
         from mantle.search.mantle.diamond import Visible
-        allow, deny = _seed_sets(self._grants_for(principal_id, principal_type), action)
+        allow, deny = self._seeds_near(principal_id, principal_type, wanted, action)
         if not allow:
             return set()
         return Visible(self._db, allow, deny, action).of(wanted)
+
+    def _seeds_near(self, principal_id: str, principal_type: str, targets: Set[str],
+                    action: str) -> Tuple[FrozenSet[str], FrozenSet[str]]:
+        """The principal's seeds that could reach *targets*: its grants on the targets and the nodes
+        above them by any `contains` edge (`lattice_api.contains_ancestors`), the only places an
+        allow or a deny that reaches them can sit, read by the reach index. So a question about a
+        few nodes costs what sits above them, not every grant the principal holds. Every seed
+        (`seeds`) when the request already read them, for a grant key, or when the nodes above are
+        more than `NEAR_SEEDS_CAP`."""
+        from mantle.db.lattice_api import (LatticeDatabase, active_reach_grants_on,
+                                           contains_ancestors)
+
+        from .request_scope import _ONE_READ
+        scope = _ONE_READ.get()
+        store = _store_of(self._db)
+        whole = (id(store), "\x00seed_sets", principal_id, principal_type, action)
+        if (principal_type == "grant_key" or not isinstance(store, LatticeDatabase)
+                or (scope is not None and whole in scope)):
+            return self.seeds(principal_id, principal_type, action)
+        key = (id(store), "\x00near", principal_id, principal_type, frozenset(targets))
+        grants = scope.get(key) if scope is not None else None
+        if grants is None:
+            above = contains_ancestors(store, targets, NEAR_SEEDS_CAP)
+            grants = (None if above is None else active_reach_grants_on(
+                store, principal_id, above, ledger_grantee_type(principal_type)))
+            if grants is None:
+                return self.seeds(principal_id, principal_type, action)
+            if scope is not None:
+                scope[key] = grants
+        return _seed_sets(grants, action)
 
     @staticmethod
     def _ordered(c: _Cone) -> Tuple[str, ...]:
@@ -316,7 +407,7 @@ class LightConeResolver:
 
     def _cone(self, principal_id: str, action: str, principal_type: str) -> _Cone:
         gen = None if principal_type == "grant_key" else reach_generation(self._db)
-        key = (principal_id, principal_type, action)
+        key = (principal_id, principal_type, action, group_claims.of(principal_id))
         conn = self._db.conn if gen is not None else None
         if conn is None:
             return self._walk(None, key, gen, principal_id, action, principal_type)
@@ -330,7 +421,6 @@ class LightConeResolver:
                 c = self._from_held(conn, key, gen, principal_id, action, principal_type)
                 if c is None:
                     return self._walk(conn, key, gen, principal_id, action, principal_type)
-        _shadow(self, conn, key, c, principal_id, action, principal_type)
         return c
 
     def _from_held(self, conn: Any, key: tuple, gen: int, principal_id: str, action: str,
@@ -373,7 +463,7 @@ class LightConeResolver:
         self._seeds = None
         self._how[(principal_id, principal_type, action)] = ("rebuilt", gen)
         try:
-            c = _Cone(gen, 0.0, frozenset(self.resolve_uncached(
+            c = _Cone(gen, 0.0, frozenset(self.walk(
                 principal_id, action, principal_type=principal_type)))
             c.until, c.denied, c.seeds = self._until, self._denied, self._seeds
         except EdgesTruncated:
@@ -390,17 +480,18 @@ class LightConeResolver:
         """*c* carried from its generation to *gen* over the logged steps between them, or None
         when the cone has to be walked again (`_why` says which step).
 
-        The cone is `granted - denied`, where each side is its seeds plus their origin
-        descendants through containment edges that propagate *action*; context edges take no part
-        in either. A step whose source is in neither side changes neither walk. An origin edge
-        added or changed so that it propagates *action* under the cone adds its child and the
+        The cone is `granted - denied`. The granted side is its seeds plus their descendants
+        through contains edges that propagate *action*; the denied side is its seeds plus their
+        descendants through those and through every creation edge, whatever it conducts; context
+        edges take no part in either. A step whose source is in neither side changes neither walk.
+        A contains edge added or changed so that it propagates *action* under the cone adds its child and the
         child's descendants, less what deny already took out; deny itself is unchanged, since the
         source is not in it. An edge under the cone that no longer propagates (removed, or changed
         to stop) takes nothing out unless its child is in the cone. A grant newly made this
         principal's (its step names the principal as the new grantee and not the prior one, and
         carries the grant's id) is read alone: an active, unexpired allow of the principal's kind
         adds its resource as a seed, and the cone is extended from it. Any other grant naming this
-        principal, or a relabel, rereads the principal's grants: the same deny seeds and every
+        principal or one of its groups (`group_claims`), or a relabel, rereads the principal's grants: the same deny seeds and every
         allow seed still there carry the cone, extended from each new seed. Anything else that
         touches either side, or a gap in the log, is a walk again."""
         if gen < c.gen or gen - c.gen > _seq.REACH_LOG_KEEP:
@@ -413,13 +504,14 @@ class LightConeResolver:
             self._why = "a gap in the reach log"
             return None
         ids, grown, regrant, minted = c.ids, set(), False, []
+        groups = set(group_claims.of(principal_id))
         try:
-            for kind, src, dst, mask, origin in rows:
+            for kind, src, dst, mask, _origin in rows:
                 if kind == "relabel":
                     regrant = True
                     continue
                 if kind == "grant":
-                    if principal_id not in (src, dst):
+                    if principal_id not in (src, dst) and not groups & {src, dst}:
                         continue
                     if (src == principal_id and dst != principal_id and mask
                             and principal_type != "grant_key"):
@@ -429,6 +521,13 @@ class LightConeResolver:
                     continue
                 if kind == "context":
                     continue
+                if kind == "remove_all":
+                    # Many members of `src` unlinked at once: a cone that holds or denies `src`
+                    # may have lost members under it, so it walks again; any other keeps.
+                    if src in ids or src in grown or src in c.denied:
+                        self._why = "members removed under %s" % src
+                        return None
+                    continue
                 if kind not in ("add", "change", "remove"):
                     self._why = "a %s step" % kind
                     return None
@@ -437,7 +536,7 @@ class LightConeResolver:
                     return None
                 if src not in ids and src not in grown:
                     continue
-                if not (origin and dst and propagates(_journal.propagate_of(mask), action)):
+                if kind == "remove" or not (dst and propagates(_journal.propagate_of(mask), action)):
                     if kind != "add" and dst and (dst in ids or dst in grown):
                         self._why = "an edge %s above a member" % (
                             "removed" if kind == "remove" else "narrowed")
@@ -445,8 +544,7 @@ class LightConeResolver:
                     continue
                 if dst in ids or dst in grown:
                     continue
-                grown.add(dst)
-                grown.update(db_store.list_origin_descendants(self._db, [dst], action))
+                grown.update(Reach(self._db, [dst], action).closure())
             until, seeds = c.until, c.seeds
             if minted and not regrant:
                 if seeds is None:
@@ -459,8 +557,7 @@ class LightConeResolver:
                     allow = frozenset().union(*(_seed_sets([g], action)[0] for g in held))
                     new = allow - seeds[0]
                     if new:
-                        grown.update(new)
-                        grown.update(db_store.list_origin_descendants(self._db, sorted(new), action))
+                        grown.update(Reach(self._db, sorted(new), action).closure())
                     until, seeds = min(until, _earliest_expiry(held)), (seeds[0] | allow, seeds[1])
             if regrant:
                 if seeds is None:
@@ -473,8 +570,7 @@ class LightConeResolver:
                     return None
                 new = allow - seeds[0]
                 if new:
-                    grown.update(new)
-                    grown.update(db_store.list_origin_descendants(self._db, sorted(new), action))
+                    grown.update(Reach(self._db, sorted(new), action).closure())
                 until, seeds = _earliest_expiry(grants), (allow, deny)
         except EdgesTruncated:
             self._why = "a carried child too large to read"
@@ -516,130 +612,198 @@ class LightConeResolver:
             while len(held) > CONE_CACHE_SIZE:
                 held.popitem(last=False)
 
-    def resolve_uncached(
+    def walk(
         self,
         principal_id: str,
         action: str = "read",
         *,
         principal_type: str = "user",
     ) -> Set[str]:
-        """Return artifact IDs the principal can reach for ``action``, read from the store.
+        """The artifact ids the principal reaches for ``action``, walked from the store now and
+        held nowhere: :func:`diamond.cone` from the principal's grants.
 
-        Three-step traversal:
+        The seeds are the grants whose authority (the CRUDEASIO bit and the allow effect, read as
+        one :class:`~mantle.attenuation.Mask`) permits ``action`` and that name a resource, so a
+        deny grant never seeds the cone. The deny seeds are the deny grants that carry
+        ``action``: a deny's bits name the actions it denies. What a deny reaches is taken out of
+        what the allows reach, which is what `check_access` decides at each node (deny first, then
+        404), and what keeps a key from being issued for a denied artifact
+        (`oracle.LightConeGrantVerifier`).
 
-        1. Fetch the principal's grants from the lattice (grants collection). Keep the
-           ones whose authority — CRUDEASIO bit **and** allow effect, read as one
-           :class:`~mantle.attenuation.Mask` — permits ``action`` and that name a
-           ``resource_id``.
-        2. For each granted resource, BFS outbound through `origin: true,
-           relationship: null`` edges in the lattice, pruning when an edge's
-           ``propagate`` mask doesn't include the action. `seen` is the termination guard.
-        3. Walk the CONTEXT lattice out of everything step 2 reached, **confined to what
-           steps 1 and 2 already authorized**, alternating context hops with containment
-           expansion so nesting composes. Each hop meets the authority held so far with the
-           edge's mask through the one attenuation operator; non-origin context edges are
-           refused; and no node outside the step-1-plus-2 set is admitted at all — naming
-           someone else's artifact as sitting in your context must not be a way to acquire
-           authority over it, and refusing only the *edge* left the *destination* unguarded.
+        Context edges take no part: a context edge shapes authority a grant already conferred and
+        never makes any, and `check_access` does not walk them.
 
-        The returned set is therefore the union of directly-granted IDs and all descendants
-        reachable through an unbroken chain of action-permitted origin edges — exactly what
-        grants alone authorize. Step 3 can narrow within that and can never add to it, which
-        is the invariant `tests/test_context_lattice.py` sweeps over grant/edge
-        configurations rather than asserting on one case.
+        ``principal_type`` is the caller's acting-context entity kind, not a ledger
+        ``grantee_type``; :func:`ledger_grantee_type` maps between the two.
 
-        The context walk stops at its aperture, the first hop that admits no new node. It is
-        confined to the step-1-plus-2 set and admits each node at most once, so that set's
-        size bounds its cost. The containment BFS inside `list_origin_descendants` runs to
-        exhaustion the same way.
-
-        ``principal_type`` is the caller's ACTING-CONTEXT entity kind, not a ledger
-        ``grantee_type``; :func:`ledger_grantee_type` maps between the two axes and
-        its comment explains why they are not the same vocabulary.
-
-        Returns an empty set when the principal has no relevant grants or
-        the action name is unknown.
+        Empty when the principal has no grant for ``action`` or the action name is unknown.
         """
         if action not in ACTIONS:
             return set()
-
         grants = self._grants_for(principal_id, principal_type)
         self._until = _earliest_expiry(grants)
-        # `mask_of(g).allows(action)` is the whole authorization question in one call: the
-        # bit AND the effect. The bare flag check this replaced let a `deny`-effect grant
-        # seed the cone — for key issuance (`oracle.LightConeGrantVerifier`) and for
-        # search-result decryption alike.
         allow, deny = _seed_sets(grants, action)
         self._seeds = (allow, deny)
-        granted_ids = sorted(allow)
+        ids, denied = cone(self._db, allow, deny, action)
+        self._denied = denied
+        return set(ids)
 
-        # Absorbing a deny is not the same as subtracting one. `allows()` keeps a deny grant from
-        # seeding the cone, which covers a deny standing alone; a deny sitting beside an allow on
-        # the same resource needs what the allow seeded removed. With allow-read and deny-read both
-        # on `col-1` and no subtraction:
-        #       resolve('u1', 'read') -> {'col-1', 'art-a'}
-        #       check_access('col-1') -> 404
-        # `recall` returns the denied artifact and hydration decrypts its content inline.
-        # Worse, this set feeds `LightConeGrantVerifier` -> `OracleService`, and keys are
-        # derived per (principal, collection) while `contexts` is deliberately un-narrowed
-        # below — so the denied principal was issued a key for the WHOLE COLLECTION.
-        #
-        # The module docstring's own contract is "this resolver must not exceed
-        # `check_access`", which tests deny first and 404s. Both sibling implementations
-        # already subtract — `lattice_api.get_active_collection_ids_for_user` and
-        # `db/access.invokable_resources` — and this one is the path that decides key custody.
-        #
-        # `carries`, not `allows`, for the deny pile: a deny grant's bits name the actions it
-        # denies, so `allows()` is false for every one of them by construction. `db/access.py`
-        # states the same rule where it sorts the two piles.
-        denied_ids = sorted(deny)
+    def held_until(self, principal_id: str, principal_type: str) -> float:
+        """The first moment one of the principal's held grants expires, as epoch seconds
+        (infinity when none does): until then, at an unchanged reach generation, what `seeds`
+        answers for the principal stands."""
+        return self._held_entry(principal_id, principal_type)[1]
 
-        if not granted_ids:
-            return set()
+    def seeds(self, principal_id: str, principal_type: str,
+              action: str) -> Tuple[FrozenSet[str], FrozenSet[str]]:
+        """`_seed_sets` of the principal's grants for *action*, worked out once per request
+        (`oracle.one_read`), whichever of custody, the candidates' checks and the key checks asks
+        first. Held grants (`_held`) keep their seed sets beside them, so a search reads them once
+        per grant set rather than once per request."""
+        from .request_scope import _ONE_READ
+        scope = _ONE_READ.get()
+        sk = (id(_store_of(self._db)), "\x00seed_sets", principal_id, principal_type, action)
+        if scope is not None and sk in scope:
+            return scope[sk]
+        if self._holds_grants(principal_type):
+            h = self._held_entry(principal_id, principal_type)
+            got = h[4].get(action)
+            if got is None:
+                got = h[4][action] = _seed_sets(h[2], action)
+        else:
+            got = _seed_sets(self._grants_for(principal_id, principal_type) or [], action)
+        if scope is not None:
+            scope[sk] = got
+        return got
 
-        # What grants alone authorize. Everything after this line may narrow it; nothing may
-        # add to it.
-        granted: Set[str] = set(granted_ids)
-        granted.update(db_store.list_origin_descendants(self._db, granted_ids, action))
+    def held_at_generation(self, principal_id: str, principal_type: str, name: tuple,
+                           make: Callable[[], Any]) -> Any:
+        """`make()`, held beside the principal's grants (`_held_entry`) while the reach generation
+        stays where it was when it was made: for an answer worked out from the grants and the
+        store's edges, which every grant and edge write moves past. Made afresh for a principal
+        whose grants are not held."""
+        if not self._holds_grants(principal_type):
+            return make()
+        h = self._held_entry(principal_id, principal_type)
+        was = h[4].get(name)
+        if was is not None and was[0] == h[0]:
+            return was[1]
+        got = make()
+        h[4][name] = (h[0], got)
+        return got
 
-        # Deny expands the same way the allow does. A deny on a collection has to reach that
-        # collection's members, or denying a container leaves every artifact inside it reachable.
-        # `db/access.invokable_resources` expands both piles for exactly this reason.
-        if denied_ids:
-            denied: Set[str] = set(denied_ids)
-            denied.update(db_store.list_origin_descendants(self._db, denied_ids, action))
-            granted -= denied
-            self._denied = frozenset(denied)
+    def grants_by_resource(self, principal_id: str, principal_type: str) -> Dict[str, list]:
+        """The grants this principal holds (`_grants_for`), by the resource each sits on: what
+        `services.dependencies.check_access` asks at each node of its walk, with no store read
+        while they are held."""
+        if self._holds_grants(principal_type):
+            return self._held(principal_id, principal_type)[1]
+        return _by_resource(self._grants_for(principal_id, principal_type))
 
-        # The context lattice, seeded from everything containment already authorized — the
-        # two are one structure, so a context edge hanging off a descendant is as real as one
-        # hanging off the grant itself.
-        #
-        # `within=granted` is the whole fix. A context edge shapes authority a grant already
-        # conferred; it does not manufacture any, so the walk may not name an id outside the
-        # set above. See the module docstring: `check_access` does not walk context edges, so
-        # `granted` is the widest universe this resolver may honestly claim, and the walk
-        # consequently contributes nothing today. Union rather than assignment because the
-        # confinement is what makes it safe — if `within` ever widens (when `check_access`
-        # learns the context lattice) this line starts carrying the extra reach without
-        # needing to be rewritten, and until then it is provably a no-op.
-        #
-        # The action ceiling is `Mask.of((action,))` rather than any single grant's mask: the
-        # seeds come from several grants with different bits, and every one of them has
-        # already passed `allows(action)`. Stating the ceiling as exactly what is true of all
-        # of them is honest, and the meet at the first hop makes it a real ceiling rather
-        # than a comment.
-        context_reach = context_service.reach(
-            self._db, granted, action,
-            within=granted,
-            authority=Mask.of((action,)),
-            expand_containment=db_store.list_origin_descendants,
-        )
-        result: Set[str] = set(granted)
-        # Intersected, not trusted: `reach` guarantees `ids ⊆ within`, and this is the one
-        # line that would have to be wrong as well for the guarantee to fail open.
-        result.update(context_reach.ids & granted)
-        return result
+    def holders(self, resource_id: str, action: str, effect: str = "allow") -> List[Tuple[str, str]]:
+        """`[(grantee_id, grantee_type)]` of every active, unexpired grant held on `resource_id`
+        itself whose effect is `effect` ("allow" or "deny") and that carries `action`: who holds
+        that grant on the one resource, any grantee, read by the reach index. A question about one
+        resource's holders, not about what any of them reaches."""
+        want = str(effect).strip().lower()
+        return [(grantee_id, g.grantee_type) for grantee_id, g in
+                db_store.active_holders_on(_store_of(self._db), resource_id)
+                if g.effect == want and g.mask.carries(action)]
+
+    def _holds_grants(self, principal_type: str) -> bool:
+        from mantle.db.lattice_api import LatticeDatabase
+        return (principal_type != "grant_key" and isinstance(_store_of(self._db), LatticeDatabase)
+                and reach_generation(self._db) is not None)
+
+    def _held(self, principal_id: str, principal_type: str) -> Tuple[list, Dict[str, list]]:
+        """The principal's grants and their index by resource, held per store at the reach
+        generation. A later generation keeps them when no step since names the principal or one
+        of its groups and none is a relabel: an edge moves a cone, never the grants. A grant
+        written for it since is read alone and folded in (`_fold`). A grant deleted, a relabel, a
+        gap in the log, or one of the grants expiring reads them again."""
+        h = self._held_entry(principal_id, principal_type)
+        return h[2], h[3]
+
+    def _held_entry(self, principal_id: str, principal_type: str) -> tuple:
+        """`_held`'s entry: `(generation, earliest expiry, grants, by resource, seed sets by
+        action)`. The seed sets are filled as `seeds` asks and go with the grants they came from."""
+        conn = self._db.conn
+        groups = tuple(group_claims.of(principal_id))
+        key = (principal_id, principal_type, groups)
+        gen = reach_generation(self._db)
+        with _cones_lock:
+            held = _grants_held.get(conn)
+            h = held.get(key) if held is not None else None
+        if h is not None and time.time() < h[1]:
+            if h[0] >= gen:
+                return h
+            moved = self._grants_moved(h[0], gen, principal_id, groups)
+            if moved is not None:
+                h = self._fold(h, gen, moved, principal_id, principal_type)
+                if h is not None:
+                    self._hold_grants(conn, key, h)
+                    return h
+        # The generation is read before the grants, so a grant written between the two is held at
+        # the earlier generation, and the next reader finds its step and reads them again.
+        grants = db_store.active_reach_grants(self._db, principal_id,
+                                              ledger_grantee_type(principal_type))
+        h = (gen, _earliest_expiry(grants), grants, _by_resource(grants), {})
+        self._hold_grants(conn, key, h)
+        return h
+
+    def _grants_unmoved(self, since: int, gen: int, principal_id: str, groups: tuple) -> bool:
+        return self._grants_moved(since, gen, principal_id, groups) == set()
+
+    def _grants_moved(self, since: int, gen: int, principal_id: str,
+                      groups: tuple) -> Optional[Set[str]]:
+        """The ids of the grants written since generation *since* that name the principal or one
+        of its groups as grantee, now or before: an empty set when none did. None when the held
+        grants must be read again: a gap in the log, a relabel, or a grant deleted (its step
+        names no grant)."""
+        if gen < since or gen - since > _seq.REACH_LOG_KEEP:
+            return None
+        rows = self._db.conn.read().execute(
+            "SELECT kind, src, dst, mask FROM reach_change WHERE gen > ? AND gen <= ?",
+            (since, gen)).fetchall()
+        if len(rows) != gen - since:
+            return None
+        names, ids = {principal_id, *groups}, set()
+        for kind, src, dst, mask in rows:
+            if kind == "relabel":
+                return None
+            if kind == "grant" and names & {src, dst}:
+                if not mask:
+                    return None
+                ids.add(str(mask))
+        return ids
+
+    def _fold(self, h: tuple, gen: int, moved: Set[str], principal_id: str,
+              principal_type: str) -> Optional[tuple]:
+        """The held grants *h* at generation *gen*, the grants *moved* read again by id and put in
+        place of what was held of them; None when they cannot be read that way."""
+        if not moved:
+            return (gen,) + h[1:]          # the same grants: their seed sets still hold
+        added = db_store.reach_grants_by_id(self._db, moved, principal_id,
+                                            ledger_grantee_type(principal_type))
+        if added is None:
+            return None
+        grants = [g for g in h[2] if str(g.id) not in moved] + added
+        by = h[3].folded(moved, added) if isinstance(h[3], ByResource) else _by_resource(grants)
+        return (gen, min(h[1], _earliest_expiry(added)), grants, by, {})
+
+    @staticmethod
+    def _hold_grants(conn: Any, key: tuple, h: tuple) -> None:
+        with _cones_lock:
+            held = _grants_held.get(conn)
+            if held is None:
+                held = _grants_held[conn] = OrderedDict()
+            was = held.get(key)
+            if was is not None and was[0] > h[0]:
+                return                   # later grants are already held
+            held[key] = h
+            held.move_to_end(key)
+            while len(held) > GRANTS_CACHE_SIZE:
+                held.popitem(last=False)
 
     def _grants_for(self, principal_id: str, principal_type: str) -> list:
         """The grants this principal holds, by principal kind.
@@ -656,115 +820,54 @@ class LightConeResolver:
             root = db_store.get_grant_by_id(self._db, principal_id)
             if root is None or not root.is_active():
                 return []
-            return grant_key_service.resolve(self._db, root)
+            held = grant_key_service.resolve(self._db, root)
+            # A key acts for its issuers, so their live denies are the key's too, as
+            # `check_access` reads them.
+            from mantle.entities.grant import grant_is_deny
+            for issuer in sorted({str(g.granted_by) for g in held if g.granted_by}):
+                held += [g for gs in self.grants_by_resource(issuer, "user").values()
+                         for g in gs if grant_is_deny(g)]
+            return held
 
-        return db_store.get_active_grants_for_grantee(
-            self._db,
-            grantee_id=principal_id,
-            grantee_type=ledger_grantee_type(principal_type),
-        )
-
-
-#: The walk the shadow check reads, as the class defines it: a fresh cone from the store.
-_resolve_fresh = LightConeResolver.resolve_uncached
-
-#: The shadow check. A cone served from what is held, as held or carried, is walked again from
-#: the store on one background thread and the two sets are compared, once per cone per
-#: generation. A check that finds the thread busy is left to a later read of the same cone; one
-#: whose generation moved while it walked is dropped, since it compared two stores. A mismatch is
-#: logged and counted, and the held cone is dropped, so the next read walks it. The thread runs at
-#: most `SHADOW_DUTY` of the time: after a check that took d seconds, none starts for
-#: d * (1 / SHADOW_DUTY - 1) seconds, and a cone read meanwhile is left to a later read.
-SHADOW_DUTY = 0.1
-_shadow_lock = threading.Lock()
-_shadow_thread: Optional[threading.Thread] = None
-_shadow_rest_until = 0.0
-_shadow_counts: Dict[str, int] = {"checked": 0, "mismatched": 0, "busy": 0, "moved": 0,
-                                  "failed": 0, "paced": 0}
-
-
-def shadow_counts() -> Dict[str, int]:
-    """The shadow check's counts in this process: cones checked, mismatched, left because a
-    check was under way, dropped because the store moved, failed, and left because the thread
-    was resting."""
-    with _shadow_lock:
-        return dict(_shadow_counts)
-
-
-def shadow_settle(timeout: float = 30.0) -> None:
-    """Wait for the shadow check under way, if any."""
-    t = _shadow_thread
-    if t is not None:
-        t.join(timeout)
+        # Inside one request (`oracle.one_read`) a principal's grants are read once, whichever of
+        # custody, the candidates' checks and the key checks asks first.
+        from .request_scope import _ONE_READ
+        scope = _ONE_READ.get()
+        store = _store_of(self._db)
+        sk = (id(store), "\x00seeds", principal_id, principal_type)
+        if scope is not None and sk in scope:
+            return scope[sk]
+        # From the store's grant reach index: a range read however many grants the principal
+        # holds, where parsing each grant doc cost an account holding tens of thousands seconds
+        # per cone. Held across requests at the reach generation (`_held`): sqlite3 gives up the
+        # GIL on every row it steps, so concurrent requests each reading tens of thousands of rows
+        # wait on one another for many times the read itself. A store without the index (a test
+        # double) is read by its docs.
+        from mantle.db.lattice_api import LatticeDatabase
+        if isinstance(store, LatticeDatabase) and self._holds_grants(principal_type):
+            got = list(self._held(principal_id, principal_type)[0])
+        elif isinstance(store, LatticeDatabase):
+            got = db_store.active_reach_grants(
+                store, principal_id, ledger_grantee_type(principal_type))
+        else:
+            got = db_store.get_active_grants_for_grantee(
+                self._db,
+                grantee_id=principal_id,
+                grantee_type=ledger_grantee_type(principal_type),
+            )
+        if scope is not None:
+            scope[sk] = got
+        return got
 
 
-def _count(name: str) -> None:
-    with _shadow_lock:
-        _shadow_counts[name] += 1
-
-
-def _shadow(resolver: LightConeResolver, conn: Any, key: tuple, c: _Cone, principal_id: str,
-            action: str, principal_type: str) -> None:
-    global _shadow_thread
-    if c.shadowed or c.ids is None:
-        return
-    with _shadow_lock:
-        if _shadow_thread is not None and _shadow_thread.is_alive():
-            _shadow_counts["busy"] += 1
-            return
-        if time.monotonic() < _shadow_rest_until:
-            _shadow_counts["paced"] += 1
-            return
-        c.shadowed = True
-        _shadow_thread = threading.Thread(
-            target=_shadow_check, name="light-cone-shadow", daemon=True,
-            args=(resolver._db, conn, key, c,
-                  principal_id, action, principal_type))
-        _shadow_thread.start()
-
-
-def _shadow_check(db: Any, conn: Any, key: tuple, c: _Cone,
-                  principal_id: str, action: str, principal_type: str) -> None:
-    global _shadow_rest_until
-    start = time.monotonic()
-    try:
-        _shadow_compare(db, conn, key, c, principal_id, action,
-                        principal_type)
-    finally:
-        end = time.monotonic()
-        with _shadow_lock:
-            _shadow_rest_until = end + (end - start) * (1.0 / SHADOW_DUTY - 1.0)
-
-
-def _shadow_compare(db: Any, conn: Any, key: tuple, c: _Cone,
-                    principal_id: str, action: str, principal_type: str) -> None:
-    try:
-        if reach_generation(db) != c.gen:
-            _count("moved")
-            return
-        fresh = frozenset(_resolve_fresh(
-            LightConeResolver(db),
-            principal_id, action, principal_type=principal_type))
-        if reach_generation(db) != c.gen:
-            _count("moved")
-            return
-    except Exception:
-        logger.debug("light cone shadow check failed", exc_info=True)
-        _count("failed")
-        return
-    if fresh == c.ids:
-        _count("checked")
-        return
-    logger.warning("light cone %s shadow mismatch at gen %s: held %d, fresh %d, %d only held, "
-                   "%d only fresh", action, c.gen, len(c.ids), len(fresh), len(c.ids - fresh),
-                   len(fresh - c.ids))
-    with _shadow_lock:
-        _shadow_counts["checked"] += 1
-        _shadow_counts["mismatched"] += 1
-    with _cones_lock:
-        held = _cones.get(conn)
-        if held is not None and held.get(key) is c:
-            del held[key]
+def _store_of(db: Any) -> Any:
+    """The store behind *db*: a deferred handle (the oracle's grant verifier holds one, since it is
+    built before the store opens) resolved to the store it stands for. Read through the wrapper,
+    the store's type is hidden, so the grant reach index was passed over for a parse of every grant
+    doc, and the request's grant memo, keyed on the store, missed: each key check read the
+    principal's grants again, the slow way."""
+    resolve = getattr(type(db), "resolve_store", None)
+    return resolve(db) if resolve is not None else db
 
 
 # ---------------------------------------------------------------------------
@@ -858,33 +961,24 @@ def _raw_artifacts(store_db, artifact_ids):
 def _resolve_roots(store_db, wanted, out) -> None:
     """Fill in, by ROOT, whatever `wanted` the id lookup could not answer. Mutates `out`.
 
-    The newest non-archived version wins, which is the same choice `get_latest_live_artifact`
-    makes and for the same reason: `versions_of_many` orders each lineage oldest-first by
-    `(_origin, _seq)` -- the gap-free proper-time identity -- so the last live doc in the list is
-    the current one. A legacy `committed` or `draft` row is live (`state_of`), so a lineage that
-    only ever held a draft resolves too.
+    The newest non-archived version in proper time (`(_origin, _seq)`, the gap-free identity)
+    wins, which is the same choice `get_latest_live_artifact` makes. `newest_of_many(live=True)`
+    reads it as one row per root however long the lineage, and reads a legacy `committed` or
+    `draft` row as live as `state_of` does, so a lineage that only ever held a draft resolves too.
 
-    Never raises. A store with no `versions_of_many` (a test double, a non-lattice backend) leaves
+    Never raises. A store with no `newest_of_many` (a test double, a non-lattice backend) leaves
     `out` exactly as the id lookup left it, which is the behaviour every caller had before this.
     """
     missing = [a for a in wanted if a not in out]
     if not missing:
         return
     try:
-        lineages = store_db.artifacts.versions_of_many(missing) or {}
+        found = store_db.artifacts.newest_of_many(missing, live=True) or {}
     except Exception:  # noqa: BLE001 — no lineage read here; the misses stay missing
         return
-    for root_id, docs in lineages.items():
-        for doc in reversed(list(docs or ())):
-            if not isinstance(doc, dict):
-                continue
-            # `state_of` is the store layer's one answer for what a doc carrying no `state`
-            # is in; a second answer here would file a stateless doc differently from the way
-            # the index segments already file it.
-            if state_of(doc) == "archived":
-                continue
+    for root_id, doc in found.items():
+        if isinstance(doc, dict):
             out[str(root_id)] = doc
-            break
 
 
 #: The no-timestamps answer, for a scope that read no docs. Read-only so the shared default
@@ -916,11 +1010,16 @@ class AuthorizedScope(NamedTuple):
     keyed by exactly the ids in ``artifact_ids`` and no others, so a consumer that walks it
     instead of them cannot widen; an id whose doc could not be read is simply absent, which
     sorts it last rather than dropping it.
+
+    ``collections`` is each surviving artifact's collection (a root artifact names itself), read
+    from the same doc, keyed by exactly the ids in ``artifact_ids``. With ``contexts`` it names a
+    candidate's ``(cell_principal, collection)`` with no further read.
     """
 
     contexts: List[Tuple[str, str]]
     artifact_ids: FrozenSet[str]
     updated_at: Mapping[str, str] = _NO_TIMESTAMPS
+    collections: Mapping[str, str] = _NO_TIMESTAMPS
 
 
 #: A blind-token narrowing, expressed as a function of the CONTEXTS rather than of a doc.
@@ -957,80 +1056,57 @@ def _token_narrowing(
     return frozenset(str(a) for a in (found or ()))
 
 
-def authorized_page(store_db, lightcone, principal_id: str, *, action: str = "read",
-                    offset: int = 0, limit: int = 100,
-                    principal_type: str = "user") -> List[str]:
-    """Ids this principal may `action`, in id order, WITHOUT materialising the whole light cone.
+#: How many ids `visible_page` asks the resolver about at a time.
+VISIBLE_PAGE_BATCH = 500
 
-    The enumerating route asks "what may this principal reach", builds the answer, sorts it and
-    takes a slice. Measured 2026-08-25 on 71/home, `list_origin_descendants` walking DOWN:
 
-        collection:concepts-consolidated       5,484 descendants     0.2s
-        stage.2.world                        121,682 descendants     4.1s
-        stage.1.grammar                      188,321 descendants     7.0s
-        stage.0.lexicon                      RAISES EdgesTruncated (>1,000,000)   34-51s
+def visible_page(store_db, lightcone, principal_id: str, *, action: str = "read",
+                 offset: int = 0, limit: int = 100,
+                 principal_type: str = "user") -> List[str]:
+    """Ids this principal may `action`, in id order, without materialising the whole light cone.
 
-    ~27 microseconds per edge, so 1.85M would be ~50s even with the cap lifted. And it does not
-    fail locally: the raise happens inside `resolve_authorized_scope`, so a principal granted on
-    the lexicon loses the enumerating route for EVERY collection it holds. Consequence measured:
-    only 12,494 vertices (0.57%) were reachable by any principal whose cone could be computed.
+    For a principal whose cone is too large to hold (`EdgesTruncated`: a grant on a collection of
+    a million members). The store's ids are read in id order, a batch at a time, and each batch is
+    asked of the resolver (`visible_of`, walked from both ends), so the answer is the cone's by
+    the one rule, and no batch holds more than `VISIBLE_PAGE_BATCH` ids.
 
-    This inverts it the way the NARROWED route already works — walk UP per candidate with
-    `origin_chain`, which is `O(candidates x depth)` and never builds the set. Each id is checked
-    by exactly the walk `_reaches` uses, so this can only return what the enumerating route would
-    have returned; it just never has to hold it.
-
-    The honest cost, stated because it is the opposite trade: this SCANS ids in order and checks
-    each, so it is fast when the caller's reach is dense (the first page fills almost immediately)
-    and slow when it is sparse (a principal who may see ten artifacts in a 2.17M-row store walks a
-    long way to find them). That is why it is a FALLBACK and not the default — the enumerating
-    route is better for a small cone, and a small cone is the one it can still compute.
-
-    Ordering is by id, which is what the caller sliced a sorted set by, so `offset` indexes into
-    the same sequence it always did.
+    It scans: fast when the caller's reach is dense (the first page fills at once), slow when it is
+    sparse. That is why it serves only a cone too large to hold. Ordering is by id, which is what
+    the caller sliced a sorted set by, so `offset` indexes into the same sequence.
     """
-    allow, deny = _grant_sets(lightcone, principal_id, principal_type, action)
-    if not allow:
-        return []
     try:
         conn = store_db.artifacts.db.read()
+        rows = conn.execute("SELECT id FROM vertex ORDER BY id")
     except Exception:  # noqa: BLE001 — no SQL handle: this route cannot run
         return []
     out: List[str] = []
     passed = 0
-    try:
-        rows = conn.execute(
-            "SELECT id, json_extract(doc,'$.root_id') FROM vertex ORDER BY id")
-    except Exception:  # noqa: BLE001
-        return []
-    for artifact_id, root_id in rows:
-        aid = str(artifact_id)
-        if not _reaches(store_db, aid, action, allow, deny, root_id=str(root_id or aid)):
-            continue
-        passed += 1
-        if passed <= offset:
-            continue
-        out.append(aid)
-        if len(out) >= limit:
+    while len(out) < limit:
+        batch = [str(r[0]) for r in rows.fetchmany(VISIBLE_PAGE_BATCH)]
+        if not batch:
             break
+        seen = lightcone.visible_of(principal_id, batch, action, principal_type=principal_type)
+        for aid in batch:
+            if aid not in seen:
+                continue
+            passed += 1
+            if passed <= offset:
+                continue
+            out.append(aid)
+            if len(out) >= limit:
+                break
     return out
 
 
 def _grant_sets(lightcone, principal_id: str, principal_type: str, action: str):
     """`(allow, deny)` — the resources this principal's grants allow or deny for `action`."""
-    from mantle.entities.grant import mask_of
-
-    allow, deny = set(), set()
-    for g in (lightcone._grants_for(principal_id, principal_type) or []):   # noqa: SLF001
-        rid = getattr(g, "resource_id", None)
-        if not rid:
-            continue
-        m = mask_of(g)
-        if m.is_deny and m.carries(action):
-            deny.add(str(rid))
-        elif m.allows(action):
-            allow.add(str(rid))
-    return allow, deny
+    seeds = getattr(lightcone, "seeds", None)
+    if seeds is not None:
+        allow, deny = seeds(principal_id, principal_type, action)
+    else:
+        allow, deny = _seed_sets(lightcone._grants_for(principal_id, principal_type) or [],  # noqa: SLF001
+                                 action)
+    return set(map(str, allow - deny)), set(map(str, deny))
 
 
 def _reaches(store_db, artifact_id: str, action: str, allow: set, deny: set,
@@ -1044,9 +1120,10 @@ def _reaches(store_db, artifact_id: str, action: str, allow: set, deny: set,
     """
     from mantle.db.backend import OriginChainUnterminated, light_cone
 
+    _lanes.checkpoint()                           # a search gives way between its walks
     own = {str(artifact_id), str(root_id or artifact_id)}
     try:
-        # BUG-074: every `contains` edge conducts by its mask; a deny above cuts only its paths.
+        # Every `contains` edge conducts by its mask; a deny above cuts only its paths.
         for resource in light_cone(store_db, artifact_id, action, root_id=root_id,
                                    cut=deny.__contains__):
             if resource in deny:
@@ -1063,7 +1140,7 @@ def _reaches(store_db, artifact_id: str, action: str, allow: set, deny: set,
 
 
 def _custody_contexts(store_db, lightcone, principal_id: str, action: str,
-                      principal_type: str) -> list:
+                      principal_type: str, sets=None) -> list:
     """The `(cell_principal, collection)` pairs this principal may hold keys for.
 
     Derived from the COLLECTIONS, not from every artifact the principal can reach. Those are two
@@ -1082,24 +1159,25 @@ def _custody_contexts(store_db, lightcone, principal_id: str, action: str,
     """
     from mantle.db.constants import COLLECTION_CONTENT_TYPE
 
-    from .principal import resolve_cell_principal
+    from .principal import resolve_cell_principals
 
-    allow, deny = _grant_sets(lightcone, principal_id, principal_type, action)
+    allow, deny = sets if sets is not None else _grant_sets(lightcone, principal_id,
+                                                            principal_type, action)
     if not allow:
         return []
 
-    pairs, seen = set(), set()
+    # Each collection's cell principal is resolved once, for all of them together, after the
+    # collections are known (`resolve_cell_principals`): one origin walk each, a read per level,
+    # held a first search over thousands of collections. One whose root cannot be resolved
+    # confers no custody; substituting the collection id would derive the wrong key.
+    wanted: list = []
+    seen: set = set()
 
     def _add(collection_id: str) -> None:
         if not collection_id or collection_id in seen:
             return
         seen.add(collection_id)
-        try:
-            cell = resolve_cell_principal(store_db, collection_id)
-        except Exception:  # noqa: BLE001 — a collection whose root cannot be resolved confers no
-            return         # custody; substituting the collection id would derive the wrong key
-        if cell:
-            pairs.add((cell, collection_id))
+        wanted.append(collection_id)
 
     try:
         collections = [str(a.get("id")) for a in
@@ -1107,21 +1185,47 @@ def _custody_contexts(store_db, lightcone, principal_id: str, action: str,
                        if a.get("id")]
     except Exception:  # noqa: BLE001 — no collection listing is an empty custody answer
         collections = []
+    # Which collections the principal may read, from the diamond resolver in one call over all of
+    # them (`LightConeResolver.visible_of`): the held cone when one is current, else one walk from
+    # both ends, where a walk up from each collection cost a seek per node per collection.
+    visible_of = getattr(lightcone, "visible_of", None)
+    if visible_of is not None:
+        readable = visible_of(principal_id, collections, action, principal_type=principal_type)
+    else:
+        readable = {c for c in collections if _reaches(store_db, c, action, allow, deny)}
     for collection_id in collections:
-        if _reaches(store_db, collection_id, action, allow, deny):
+        if collection_id in readable:
             _add(collection_id)
 
-    for resource in allow:
-        if resource in deny:
-            continue
+    # The granted artifacts read in batches, not one read each: a person holds a grant on every
+    # artifact they made, and one read per grant held a first search for seconds.
+    # Held beside the principal's grants at the reach generation (`held_at_generation`): reading and
+    # parsing a document per granted artifact cost a search a third of its time on an account
+    # holding tens of thousands, on every search.
+    def _direct_collections() -> Tuple[str, ...]:
+        direct = sorted(r for r in allow if r not in deny)
         try:
-            doc = _raw_artifact(store_db, resource)
+            docs = _raw_artifacts(store_db, direct)
         except Exception:  # noqa: BLE001
-            doc = None
-        if doc:
-            _add(str(doc.get("collection_id") or resource))
+            docs = {}
+        out = []
+        for resource in direct:
+            doc = docs.get(resource) if isinstance(docs, dict) else None
+            if doc:
+                out.append(str(doc.get("collection_id") or resource))
+        return tuple(out)
 
-    return sorted(pairs)
+    held = getattr(lightcone, "held_at_generation", None)
+    for collection_id in (held(principal_id, principal_type, ("direct collections", action),
+                               _direct_collections)
+                          if held is not None else _direct_collections()):
+        _add(collection_id)
+
+    try:
+        cells = resolve_cell_principals(store_db, wanted)
+    except Exception:  # noqa: BLE001 — no principal resolved confers no custody
+        cells = {}
+    return sorted((cell, c) for c, cell in cells.items() if cell)
 
 
 def resolve_authorized_scope(
@@ -1198,12 +1302,11 @@ def resolve_authorized_scope(
     or when the lattice lookups fail. Empty result is safe — both engines
     return no hits for empty contexts.
     """
-    from .principal import resolve_cell_principal
 
     # ── the narrowed route, when there is a narrowing to run ─────────────────────────────────────
     # Enumerating asks "what may this principal reach", materialises it, and MEETS the token
     # lookup's answer into it. On a corpus that does not survive: `stage.0.lexicon` holds 1,841,335
-    # members, so `list_origin_descendants` raises at the 1,000,000-edge cap and a recall by anyone
+    # members, so the cone walk raises at the 1,000,000-edge cap and a recall by anyone
     # granted there fails — including for every OTHER collection they hold.
     #
     # The same set is `matched` filtered by authorized rather than `authorized` filtered by
@@ -1219,87 +1322,143 @@ def resolve_authorized_scope(
     #
     # Without a `token_lookup` there is nothing to filter and the enumerating route below still
     # runs. That path answers "everything I may see", which has no smaller form.
-    if token_lookup is not None:
-        contexts = _custody_contexts(store_db, lightcone, principal_id, action, principal_type)
-        if not contexts:
-            return AuthorizedScope([], frozenset())
-        allow, deny = _grant_sets(lightcone, principal_id, principal_type, action)
-        matched = _token_narrowing(token_lookup, contexts)
+    from .request_scope import one_read
+    with one_read():
+        if token_lookup is not None:
+            return _narrowed_scope(store_db, principal_id, lightcone, action, principal_type,
+                                   artifact_predicate, token_lookup)
+        return _enumerated_scope(store_db, principal_id, lightcone, action, principal_type,
+                                 artifact_predicate)
 
-        kept: set = set()
-        stamps: Dict[str, str] = {}
-        # ── the chain above a collection is walked once, not once per artifact ──────────────
-        # `origin_chain` yields `artifact_id`, then `root_id`, then each origin ancestor, stopping
-        # at the first edge whose propagate mask does not carry the action. Two measurements make
-        # the tail shareable:
-        #
-        #   * `root_id` is the artifact's version root rather than its collection, and it equals
-        #     the artifact's own id for 5,000 of 5,000 sampled synsets and 3,000 of 3,000 canon
-        #     rows. Keying a cache on it would give one entry per artifact and never hit.
-        #   * The first true ancestor is the collection, and a narrowed set spans very few:
-        #     600 sampled artifacts had 2 distinct origin parents.
-        #
-        # So the walk is consumed lazily and handed off at the first resource that is neither the
-        # artifact nor its version root. Everything above that point is a property of the ancestor,
-        # not of the artifact, and is memoised on it. The generator keeps its own mask logic — this
-        # does not re-implement `_propagates`, it just stops reading.
-        #
-        # Scoped to this call, so a cached authorization answer cannot outlive the `allow`/`deny`
-        # sets it is an answer for.
-        _above: Dict[str, bool] = {}
 
-        def _authorized(artifact_id: str, root_id: str) -> bool:
-            """`_reaches`, with the shared tail memoised on the first ancestor."""
-            from mantle.db.backend import OriginChainUnterminated, light_cone
+def _home_of(doc) -> Optional[str]:
+    """The collection a doc belongs to; a root artifact (no parent collection) names itself.
+    `_key` is the legacy doc-id shape, `id` the lattice shape."""
+    return doc.get("collection_id") or doc.get("_key") or doc.get("id")
 
-            own = {str(artifact_id), str(root_id or artifact_id)}
+
+def _scope_docs(store_db, ids, artifact_predicate, authorized=None, read=None):
+    """The one loop both scopes run: `ids`' docs in one batched read (`_raw_artifacts`), each kept
+    when `authorized` (if given) admits it and `artifact_predicate` (if given) matches it.
+    Returns `(docs, kept, stamps)`, stamps being each kept id's `modified_time`. `read`, when
+    given, is called once the docs are read, so a caller can time the read apart from the loop.
+
+    An id the store cannot show is not kept: the walk needs the doc's root, and admitting it
+    unchecked would let a narrowing add an id the light cone never authorized."""
+    docs = _raw_artifacts(store_db, ids)
+    if read is not None:
+        read()
+    kept: set = set()
+    stamps: Dict[str, str] = {}
+    for n, artifact_id in enumerate(ids):
+        if n % 256 == 255:
+            _lanes.checkpoint()                   # a search gives way as it walks a large scope
+        doc = docs.get(str(artifact_id))
+        if not doc:
+            continue
+        if authorized is not None and not authorized(str(artifact_id),
+                                                     str(doc.get("root_id") or artifact_id)):
+            continue
+        if artifact_predicate is not None:
             try:
-                # BUG-074: every path up, cut at a deny above; an ancestor's own answer is shared.
-                for resource in light_cone(store_db, artifact_id, action, root_id=root_id,
-                                           cut=deny.__contains__):
-                    if resource in deny:
-                        if resource in own:
-                            return False
-                        continue
-                    if resource in allow:
-                        return True
-                    if resource not in own:
-                        if resource not in _above:
-                            _above[resource] = _reaches(
-                                store_db, resource, action, allow, deny, root_id=resource)
-                        if _above[resource]:
-                            return True
-            except OriginChainUnterminated:
-                return False
-            except Exception:  # noqa: BLE001 — an unreadable chain under-reaches, fail-closed
-                return False
-            return False
-
-        # One batched read for the whole narrowed set rather than one per candidate — see
-        # `_raw_artifacts`. The loop below is unchanged in what it decides; only where the doc
-        # comes from has moved.
-        docs = _raw_artifacts(store_db, matched)
-        for artifact_id in matched:
-            doc = docs.get(str(artifact_id))
-            if not doc:
-                # An id the lookup named and the store cannot show. It is not authorized here:
-                # the walk needs the doc's root, and admitting it unchecked would let the
-                # narrowing add an id the light cone never authorized.
-                continue
-            if not _authorized(str(artifact_id),
-                                str(doc.get("root_id") or artifact_id)):
-                continue
-            if artifact_predicate is not None:
-                try:
-                    if not artifact_predicate(doc):
-                        continue
-                except Exception:  # noqa: BLE001 — a malformed doc must not fail the search
+                if not artifact_predicate(doc):
                     continue
-            kept.add(str(artifact_id))
-            modified = doc.get("modified_time")
-            if modified:
-                stamps[str(artifact_id)] = str(modified)
-        return AuthorizedScope(contexts, frozenset(kept), stamps)
+            except Exception:  # noqa: BLE001 — a malformed doc must not fail the search
+                continue
+        kept.add(str(artifact_id))
+        modified = doc.get("modified_time")
+        if modified:
+            stamps[str(artifact_id)] = str(modified)
+    return docs, kept, stamps
+
+
+def _narrowed_scope(store_db, principal_id, lightcone, action, principal_type,
+                    artifact_predicate, token_lookup) -> AuthorizedScope:
+    """`resolve_authorized_scope` with a token lookup: custody from the resolver, the lookup over
+    it, and each candidate checked by the walk `check_access` uses."""
+    # Each stage's time goes to the log with the counts (never the query), so a slow search on a
+    # node names the stage it spent its time in.
+    clock = [time.perf_counter()]
+    laps: Dict[str, float] = {}
+
+    def lap(stage: str) -> None:
+        now = time.perf_counter()
+        laps[stage], clock[0] = now - clock[0], now
+        _lanes.checkpoint()                       # a search gives way between its stages
+
+    # The principal's grants are read once, for custody and for the candidates' checks alike.
+    allow, deny = _grant_sets(lightcone, principal_id, principal_type, action)
+    lap("grants")
+    contexts = _custody_contexts(store_db, lightcone, principal_id, action, principal_type,
+                                 sets=(allow, deny))
+    lap("custody")
+    if not contexts:
+        return AuthorizedScope([], frozenset())
+    matched = _token_narrowing(token_lookup, contexts)
+    lap("narrowing")
+
+    # ── the chain above a collection is walked once, not once per artifact ──────────────
+    # `origin_chain` yields `artifact_id`, then `root_id`, then each origin ancestor, stopping
+    # at the first edge whose propagate mask does not carry the action. Two measurements make
+    # the tail shareable:
+    #
+    #   * `root_id` is the artifact's version root rather than its collection, and it equals
+    #     the artifact's own id for 5,000 of 5,000 sampled synsets and 3,000 of 3,000 canon
+    #     rows. Keying a cache on it would give one entry per artifact and never hit.
+    #   * The first true ancestor is the collection, and a narrowed set spans very few:
+    #     600 sampled artifacts had 2 distinct origin parents.
+    #
+    # So the walk is consumed lazily and handed off at the first resource that is neither the
+    # artifact nor its version root. Everything above that point is a property of the ancestor,
+    # not of the artifact, and is memoised on it. The generator keeps its own mask logic — this
+    # does not re-implement `_propagates`, it just stops reading.
+    #
+    # Scoped to this call, so a cached authorization answer cannot outlive the `allow`/`deny`
+    # sets it is an answer for.
+    _above: Dict[str, bool] = {}
+
+    def _authorized(artifact_id: str, root_id: str) -> bool:
+        """`_reaches`, with the shared tail memoised on the first ancestor."""
+        from mantle.db.backend import OriginChainUnterminated, light_cone
+
+        own = {str(artifact_id), str(root_id or artifact_id)}
+        try:
+            # Every path up, cut at a deny above; an ancestor's own answer is shared.
+            for resource in light_cone(store_db, artifact_id, action, root_id=root_id,
+                                       cut=deny.__contains__):
+                if resource in deny:
+                    if resource in own:
+                        return False
+                    continue
+                if resource in allow:
+                    return True
+                if resource not in own:
+                    if resource not in _above:
+                        _above[resource] = _reaches(
+                            store_db, resource, action, allow, deny, root_id=resource)
+                    if _above[resource]:
+                        return True
+        except OriginChainUnterminated:
+            return False
+        except Exception:  # noqa: BLE001 — an unreadable chain under-reaches, fail-closed
+            return False
+        return False
+
+    docs, kept, stamps = _scope_docs(store_db, matched, artifact_predicate, _authorized,
+                                     read=lambda: lap("docs"))
+    homes = {a: str(_home_of(docs[a])) for a in kept if _home_of(docs[a])}
+    lap("authorize")
+    logger.info("light cone scope: %d grants, %d contexts, %d matched, %d kept; %s",
+                len(allow) + len(deny), len(contexts), len(matched), len(kept),
+                " ".join("%s=%.2fs" % kv for kv in laps.items()))
+    return AuthorizedScope(contexts, frozenset(kept), stamps, homes)
+
+
+def _enumerated_scope(store_db, principal_id, lightcone, action, principal_type,
+                      artifact_predicate) -> AuthorizedScope:
+    """`resolve_authorized_scope` with no token lookup: everything the principal may see, read by
+    the same loop as the narrowed scope (`_scope_docs`)."""
+    from .principal import resolve_cell_principal
 
     authorized = lightcone.resolve(
         principal_id, action=action, principal_type=principal_type
@@ -1307,38 +1466,25 @@ def resolve_authorized_scope(
     if not authorized:
         return AuthorizedScope([], frozenset())
 
+    # The resolver has already authorized every id, so the loop only filters. Its stamps are read
+    # off the same doc, and `field_filters` resolves the `updated_at` filter from that
+    # `modified_time`, so recall orders by the field it filters by.
+    docs, kept, timestamps = _scope_docs(store_db, authorized, artifact_predicate)
+
     pairs: set[Tuple[str, str]] = set()
     principal_by_collection: dict[str, str] = {}
-    # `None` means "no filter" and keeps `artifact_ids` the resolver's set verbatim. A set means
-    # a filter is running, and it is filled only from ids `authorized` already contains.
-    matched: Optional[set[str]] = None if artifact_predicate is None else set()
-    # Read off the same doc the pair below is read from. `field_filters` resolves the
-    # `updated_at` filter from `modified_time` on this doc, so recall ORDERS by the field it
-    # already FILTERS by, rather than by a second notion of when something changed.
-    timestamps: Dict[str, str] = {}
+    homes: Dict[str, str] = {}
     for artifact_id in authorized:
-        try:
-            doc = _raw_artifact(store_db, artifact_id)
-        except Exception:  # noqa: BLE001 — store reads can raise broadly
-            continue
+        doc = docs.get(str(artifact_id))
         if not doc:
             continue
-        modified = doc.get("modified_time")
-        if modified:
-            timestamps[str(artifact_id)] = str(modified)
-        if matched is not None:
-            try:
-                keep = artifact_predicate(doc)   # type: ignore[misc]
-            except Exception:  # noqa: BLE001 — a malformed doc must not fail the search
-                keep = False
-            if keep:
-                matched.add(str(artifact_id))
         # A root artifact (no parent collection) self-references its own id.
         # `_key` is the legacy doc-id shape, `id` the lattice shape — read both.
         collection_id = doc.get("collection_id") or doc.get("_key") or doc.get("id")
         if not collection_id:
             continue
         collection_id = str(collection_id)
+        homes[str(artifact_id)] = collection_id
         cell_principal = principal_by_collection.get(collection_id)
         if cell_principal is None:
             cell_principal = resolve_cell_principal(store_db, collection_id)
@@ -1347,30 +1493,16 @@ def resolve_authorized_scope(
             continue
         pairs.add((cell_principal, collection_id))
 
-    ids = (
-        frozenset(str(a) for a in authorized) if matched is None else frozenset(matched)
-    )
+    # With no filter the ids are the resolver's set verbatim; with one, only ids it kept.
+    ids = frozenset(str(a) for a in authorized) if artifact_predicate is None else frozenset(kept)
     contexts = sorted(pairs)
-
-    # ---- Second phase: the blind-token meet ---------------------------------------------
-    #
-    # It waits for the loop because it consumes the loop's output. `contexts` is what a
-    # narrower needs to derive owner SSE keys, and it does not exist until every authorized
-    # doc has been read for its collection — so this is not a third predicate that could have
-    # ridden along above, it is a stage that could not have.
-    #
-    # `&=` is the entire contract. Whatever the lookup returns — ids from another principal's
-    # collection, ids the light cone never authorized, ids that do not exist — meets a set that
-    # is already ⊆ `authorized`, so the result is too. The narrowing chooses which authorized
-    # ids survive; it has no vocabulary for adding one.
-    if token_lookup is not None:
-        ids &= _token_narrowing(token_lookup, contexts)
 
     # Trimmed to the surviving ids LAST, after every narrowing has run. A timestamp for an id
     # a filter or a token removed would be a second, wider set travelling beside the answer,
     # and the first consumer to iterate the wrong one would undo the narrowing.
     return AuthorizedScope(
         contexts, ids, {a: t for a, t in timestamps.items() if a in ids},
+        {a: c for a, c in homes.items() if a in ids},
     )
 
 

@@ -215,6 +215,38 @@ def test_erasure_takes_what_is_grounded_and_leaves_the_rest(db):
     assert sorted(r["id"] for r in db.artifacts.list_artifacts()) == ["someone-elses", "the-registry"]
 
 
+
+def test_erasure_takes_the_grants_issued_to_them_and_the_collections_they_created(db):
+    """A grant someone else issued to the person is theirs, and so is a collection they created,
+    once all it holds goes with it. A collection that holds another person's work is refused with
+    why, as a scoped erasure refuses a container, and the erasure is not complete."""
+    from mantle.db.lattice_api import add_artifact_to_collection
+    COLL = "application/vnd.agience.collection+json"
+    db.artifacts.put_artifact({"id": "granted", "content_type": "application/vnd.agience.grant+json",
+                               "grantee_type": "user", "grantee_id": PERSON,
+                               "created_by": ADMIN, "resource_id": "someone-elses"})
+    db.artifacts.put_artifact({"id": "their-shelf", "content_type": COLL, "created_by": PERSON})
+    db.artifacts.put_artifact({"id": "on-the-shelf", "content_type": "text/plain",
+                               "created_by": PERSON})
+    add_artifact_to_collection(db, "their-shelf", "on-the-shelf")
+    db.artifacts.put_artifact({"id": "their-empty", "content_type": COLL, "created_by": PERSON})
+    db.artifacts.put_artifact({"id": "their-shared", "content_type": COLL, "created_by": PERSON})
+    db.artifacts.put_artifact({"id": "someone-elses", "content_type": "text/plain",
+                               "created_by": "user-other"})
+    add_artifact_to_collection(db, "their-shared", "someone-elses")
+
+    inventory = erasure.attached(db, PERSON, include_identity=True)
+    assert inventory["found"]["grants"] == ["granted"]
+    assert sorted(inventory["found"]["collections"]) == ["their-empty", "their-shelf"]
+    assert [r["id"] for r in inventory["refused"]] == ["their-shared"]
+    assert "DELETE /artifacts/their-shared" in inventory["refused"][0]["reason"]
+
+    report = erasure.erase(db, PERSON, apply=True, include_identity=True)
+    left = {r["id"] for r in db.artifacts.list_artifacts()}
+    assert not left & {"granted", "their-shelf", "on-the-shelf", "their-empty"}, left
+    assert {"their-shared", "someone-elses"} <= left
+    assert report["failed"] == [] and report["complete"] is False, report
+
 # ---------------------------------------------------------------------------
 # db.lattice_identity.delete_person — the people plane gets its siblings' delete
 # ---------------------------------------------------------------------------

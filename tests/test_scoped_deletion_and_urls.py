@@ -145,7 +145,7 @@ def test_shared_artifact_is_evicted_not_destroyed():
         patch("mantle.db.backend.count_other_containers_for_root", return_value=1),
         patch("mantle.db.backend.delete_artifacts_by_root") as destroy,
         patch("mantle.db.backend.remove_all_edges_for_root") as nuke_edges,
-        patch("mantle.db.backend.remove_artifact_from_collection") as evict,
+        patch("mantle.db.backend.remove_artifacts_from_collection") as evict,
         patch("mantle.db.backend.delete_collection"),
     ):
         workspace_service.delete_workspace(MagicMock(), "user-1", "ws-1", cascade=True)
@@ -157,7 +157,7 @@ def test_shared_artifact_is_evicted_not_destroyed():
     )
     assert not nuke_edges.called, "edges in other containers were removed"
     evict.assert_called_once()
-    assert evict.call_args.args[1:] == ("ws-1", "r-1"), (
+    assert evict.call_args.args[1:] == ("ws-1", ["r-1"]), (
         f"must evict r-1 from ws-1 only; got {evict.call_args.args[1:]}"
     )
 
@@ -180,15 +180,15 @@ def test_exclusively_owned_artifact_is_destroyed_positive_control():
         # lookup returns a mock that is not this container, the guard fails closed, and this
         # positive control would silently become a test of the REFUSAL path.
         patch("mantle.db.backend.get_origin_parent", return_value=("ws-1", 0)),
-        patch("mantle.db.backend.delete_artifacts_by_root") as destroy,
-        patch("mantle.db.backend.remove_all_edges_for_root") as nuke_edges,
-        patch("mantle.db.backend.remove_artifact_from_collection") as evict,
-        patch("mantle.db.backend.delete_collection"),
+        # The member, then the container, go through the one per-artifact erase
+        # (`services/artifact_erasure`), which takes every version, blob, edge and index entry.
+        patch.object(workspace_service, "erase_artifact", return_value={}) as destroy,
+        patch("mantle.db.backend.remove_artifacts_from_collection") as evict,
+        patch.object(workspace_service._erasure, "settle_store"),
     ):
         workspace_service.delete_workspace(MagicMock(), "user-1", "ws-1", cascade=True)
 
-    destroy.assert_called_once()
-    nuke_edges.assert_called_once()
+    assert [c.args[1] for c in destroy.call_args_list] == ["r-1", "ws-1"]
     evict.assert_not_called()
 
 
@@ -205,7 +205,7 @@ def test_default_delete_detaches_members_instead_of_destroying_them():
         patch("mantle.db.backend.count_other_containers_for_root") as shared_check,
         patch("mantle.db.backend.delete_artifacts_by_root") as destroy,
         patch("mantle.db.backend.remove_all_edges_for_root") as nuke_edges,
-        patch("mantle.db.backend.remove_artifact_from_collection") as evict,
+        patch("mantle.db.backend.remove_artifacts_from_collection") as evict,
         patch("mantle.db.backend.delete_collection"),
     ):
         workspace_service.delete_workspace(MagicMock(), "user-1", "ws-1")
@@ -215,7 +215,7 @@ def test_default_delete_detaches_members_instead_of_destroying_them():
     assert not reindex.called, "a detached member's search index has no reason to change"
     assert not shared_check.called, "share-count only matters to the cascade branch"
     evict.assert_called_once()
-    assert evict.call_args.args[1:] == ("ws-1", "r-1")
+    assert evict.call_args.args[1:] == ("ws-1", ["r-1"])
 
 
 def test_container_count_failure_fails_safe():
@@ -236,7 +236,7 @@ def test_container_count_failure_fails_safe():
               side_effect=RuntimeError("store failure")),
         patch("mantle.db.backend.delete_artifacts_by_root") as destroy,
         patch("mantle.db.backend.remove_all_edges_for_root") as nuke_edges,
-        patch("mantle.db.backend.remove_artifact_from_collection") as evict,
+        patch("mantle.db.backend.remove_artifacts_from_collection") as evict,
         patch("mantle.db.backend.delete_collection"),
     ):
         with pytest.raises(RuntimeError):

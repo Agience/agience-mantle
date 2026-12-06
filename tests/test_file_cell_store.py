@@ -275,7 +275,13 @@ class TestCiphertextOnly:
         files = _all_files(root)
         assert files, "nothing was indexed — the scan below would pass vacuously"
         for path in files:
-            assert path.endswith(".cell"), f"non-ciphertext file in the cell tree: {path}"
+            # Cells, and the sealed records of which cells hold each artifact.
+            assert path.endswith((".cell", ".rec")), f"non-ciphertext file in the cell tree: {path}"
+            with open(path, "rb") as fh:
+                body = fh.read()
+            for artifact_id in ("art-1", "art-2", "art-3"):
+                assert artifact_id not in path, f"an artifact id names a file: {path}"
+                assert artifact_id.encode() not in body, f"an artifact id in clear: {path}"
 
 
 # ---------------------------------------------------------------------------

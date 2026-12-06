@@ -220,7 +220,7 @@ def background_job(acting) -> str:
 def acting_credential(background_principal: str, custodian) -> str:
     """The credential Origin is shown for the acting principal: the person's own, or, for
     background work, a delegation Origin mints for `background_principal` and the block's named
-    job, under a job grant the person or a collection's Admin made (John, 2026-11-02)."""
+    job, under a job grant the person or a collection's Admin made."""
     acting, is_system = _acting_kind()
     if not is_system:
         return acting.credential.token
@@ -510,6 +510,9 @@ def split_key(principal_id: str, master_key: bytes, key_provider, escrow_recipie
 class ThresholdMasterKeyStore:
     """The master key store under threshold custody. See the module note."""
 
+    #: A read asks Origin for its share: `OracleService.open_collection_keys` opens many at once.
+    round_trips = True
+
     def __init__(self, key_provider, db_factory: Callable[[], object], custodian: ShareCustodian,
                  escrow_recipient: str, escrow_store: EscrowStore, lock: CustodyLock, *,
                  recovery_identity: Optional[str] = None) -> None:
@@ -533,22 +536,40 @@ class ThresholdMasterKeyStore:
 
     #: A requester's verdict on a key, from Origin, is reused at most this long (architecture
     #: §51: the verdict memo bounds post-revocation validity). The same five minutes as an
-    #: allowed action (`authority_ledger.VERDICT_TTL_S`, John, 2026-11-24).
+    #: allowed action (`authority_ledger.VERDICT_TTL_S`).
     VERDICT_TTL_S = 300.0
 
     def verdict(self, principal_id: str, *, collection_id: Optional[str] = None,
                 artifact_id: Optional[str] = None) -> None:
         """Before a cached key is used for this requester: Origin's decision for them, memoized
-        per requester for at most `VERDICT_TTL_S`. A refusal raises `ShareRefused`."""
-        import time as _time
+        per requester for at most `VERDICT_TTL_S`. A refusal raises `ShareRefused`.
 
+        Origin is asked about the collection first: a requester whose walk reaches it is released
+        its key for every artifact in it (`may_release`), so one verdict covers all of them.
+        Only when that is refused (a job's delegation, or a grant on one artifact) is Origin asked
+        about the artifact, and the refusal is remembered as long as a verdict, so each artifact
+        then costs one call, not two."""
+        whole = {"collection_id": collection_id or None, "artifact_id": None}
+        if self._held(principal_id, whole):
+            return
+        if collection_id and artifact_id and not self._held(principal_id, whole, refused=True):
+            try:
+                self._origin_share(principal_id, whole)
+                return
+            except ShareRefused:
+                self._remember_verdict(principal_id, whole, refused=True)
         scope = {"collection_id": collection_id or None,
                  "artifact_id": self._root_of(artifact_id)}
-        held = self.__dict__.setdefault("_verdicts", {}).get(self._verdict_key(principal_id,
-                                                                               scope))
-        if held is not None and held > _time.monotonic():
+        if scope != whole and self._held(principal_id, scope):
             return
         self._origin_share(principal_id, scope)        # Origin decides; a refusal raises
+
+    def _held(self, principal_id: str, scope: dict, *, refused: bool = False) -> bool:
+        import time as _time
+
+        memo = self.__dict__.setdefault("_refusals" if refused else "_verdicts", {})
+        until = memo.get(self._verdict_key(principal_id, scope))
+        return until is not None and until > _time.monotonic()
 
     def _verdict_key(self, principal_id: str, scope: dict) -> tuple:
         from mantle.services.acting_principal import current_acting_principal
@@ -566,16 +587,28 @@ class ThresholdMasterKeyStore:
                 (scope or {}).get("artifact_id"))
 
     def forget_verdicts_of(self, person: Optional[str]) -> None:
-        """Forget the key-release verdicts held for `person` (None: everyone's)."""
-        held = self.__dict__.get("_verdicts") or {}
-        for key in [k for k in held if person is None or k[0][0] == person]:
-            held.pop(key, None)
+        """Forget the key-release verdicts and refusals held for `person` (None: everyone's)."""
+        for name in ("_verdicts", "_refusals"):
+            held = self.__dict__.get(name) or {}
+            for key in [k for k in held if person is None or k[0][0] == person]:
+                held.pop(key, None)
 
-    def _remember_verdict(self, principal_id: str, scope: dict) -> None:
+    #: A memo is swept of expired entries when it reaches this size, and the next sweep waits
+    #: until it doubles from what the sweep kept, so a sweep's cost is spread over the inserts.
+    VERDICT_SWEEP_AT = 1024
+
+    def _remember_verdict(self, principal_id: str, scope: dict, *, refused: bool = False) -> None:
         import time as _time
 
-        self.__dict__.setdefault("_verdicts", {})[self._verdict_key(principal_id, scope)] = (
-            _time.monotonic() + self.VERDICT_TTL_S)
+        name = "_refusals" if refused else "_verdicts"
+        memo = self.__dict__.setdefault(name, {})
+        now = _time.monotonic()
+        mark = self.__dict__.get(name + "_sweep", self.VERDICT_SWEEP_AT)
+        if len(memo) >= mark:
+            for key in [k for k, until in memo.items() if until <= now]:
+                del memo[key]
+            self.__dict__[name + "_sweep"] = max(self.VERDICT_SWEEP_AT, 2 * len(memo))
+        memo[self._verdict_key(principal_id, scope)] = now + self.VERDICT_TTL_S
 
     def check_caller(self) -> None:
         """Raise unless the acting caller has a credential Origin would be shown. The oracle calls
@@ -667,7 +700,7 @@ class ThresholdMasterKeyStore:
                 f"(wrong KEK / rotated provider?); refusing to overwrite it: {exc}") from exc
 
         # Offline recovery combines this node's share with the escrow share and asks Origin
-        # nothing. John's decision on review 33's F1: recovery exists for when Origin is down,
+        # nothing. Per review 33's F1: recovery exists for when Origin is down,
         # refuses, has lost its shares, or no longer releases a key (an activated charged root),
         # and asking Origin first made it run in none of those. The escrow identity is loaded only
         # offline (`threshold_store_from_env(offline=True)`, which a running node refuses), so a

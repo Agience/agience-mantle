@@ -33,8 +33,10 @@ enforceable rather than aspirational:
 """
 from __future__ import annotations
 
+import json
 import sqlite3
-from typing import List
+from datetime import datetime, timezone
+from typing import Callable, List, Tuple
 
 # ─────────────────────────────────────────────────────────────────────────────
 # The rule for adding a column — contract §2.3. Apply it before adding one.
@@ -64,6 +66,9 @@ from typing import List
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── contract §2, verbatim ────────────────────────────────────────────────────
+#: A row's created time as a typed listing orders by it: the column, else the doc's, else empty.
+CREATED_KEY = "COALESCE(created_time, json_extract(doc, '$.created_time'), '')"
+
 VERTEX_DDL: List[str] = [
     # `created_time` is kept as a deliberate override of the column test: two observers reading
     # their own clocks disagree and no function reconciles them, so by the column test it is
@@ -108,6 +113,9 @@ VERTEX_DDL: List[str] = [
          doc          TEXT
        )""",
     "CREATE INDEX IF NOT EXISTS ix_v_ct     ON vertex(ct)",
+    # A typed listing paged by cursor in id order seeks this from the cursor (`vertex.typed_page`).
+    # No index holds a time (`test_no_time_derived_column_or_index_anywhere`).
+    "CREATE INDEX IF NOT EXISTS ix_v_ct_id  ON vertex(ct, id)",
     "CREATE INDEX IF NOT EXISTS ix_v_offer  ON vertex(offer)",
     "CREATE INDEX IF NOT EXISTS ix_v_leaf   ON vertex(_leaf)",
     "CREATE INDEX IF NOT EXISTS ix_v_origin ON vertex(_origin, _seq)",
@@ -118,6 +126,12 @@ VERTEX_DDL: List[str] = [
     # (`newest_of_many`) finds each root's newest version with one seek at the end of its range.
     "CREATE INDEX IF NOT EXISTS ix_v_lineage ON vertex(root_id, _origin, _seq)",
     "CREATE INDEX IF NOT EXISTS ix_v_root   ON vertex(origin_root)",
+    # Who still references a content blob. A delete erases a blob only when no row left in the
+    # store names its address (`services/artifact_erasure`), and that question is asked once per
+    # blob on every delete, so it is a seek rather than a scan. PARTIAL: rows with no addressed
+    # content (containers, grants, the registry) are not in it.
+    "CREATE INDEX IF NOT EXISTS ix_v_content_ref ON vertex(content_ref) "
+    "WHERE content_ref IS NOT NULL",
     # ── the authorization plane: grants, by who holds one and what it reaches ──
     #
     # Every grant shares one `ct`, so `ix_v_ct` narrows a grant lookup to "all grants in the
@@ -230,6 +244,8 @@ EDGE_DDL: List[str] = [
        )""",
     "CREATE INDEX IF NOT EXISTS ix_e_src    ON edge(src, label)",
     "CREATE INDEX IF NOT EXISTS ix_e_dst    ON edge(dst, label)",
+    # A container's members in walk order: one page is a seek from a cursor (`members_after`).
+    "CREATE INDEX IF NOT EXISTS ix_e_order  ON edge(src, order_key, edge_key)",
     "CREATE INDEX IF NOT EXISTS ix_e_origin ON edge(_origin, _seq)",
     "CREATE INDEX IF NOT EXISTS ix_e_leaf   ON edge(_leaf)",
 ]
@@ -253,6 +269,7 @@ SUPPORT_DDL: List[str] = [
 
     # What moved the reach generation: one row per step of `c_reach_gen`, written in the same
     # transaction (`seq.reach_moved`). `kind` is add, change or remove for a containment edge,
+    # remove_all for many containment edges out of `src` removed in one write,
     # context for a context edge, grant for a grant (`src` and `dst` are its new and prior
     # grantee, and `mask` the grant's id when it was written rather than deleted) and relabel
     # for a state relabel. A held light cone reads the rows since its own
@@ -336,6 +353,35 @@ SUPPORT_DDL: List[str] = [
          ts   REAL NOT NULL
        )""",
 
+    # A workflow `stays` rule armed on an artifact in the rule's state (`services.workflow`): when
+    # it falls due, and whether it has been written for this entry into the state. Local, never
+    # replicated: the store that writes the artifact runs its rules.
+    """CREATE TABLE IF NOT EXISTS workflow_stay (
+         root_id TEXT NOT NULL,
+         rule    TEXT NOT NULL,
+         due_at  REAL NOT NULL,
+         fired   INTEGER NOT NULL DEFAULT 0,
+         PRIMARY KEY (root_id, rule)
+       )""",
+    "CREATE INDEX IF NOT EXISTS ix_workflow_stay_due ON workflow_stay(fired, due_at)",
+    # A workflow `due` rule armed at the time an artifact's own field holds (`services.workflow`).
+    # Local, never replicated.
+    """CREATE TABLE IF NOT EXISTS workflow_due (
+         root_id TEXT NOT NULL,
+         rule    TEXT NOT NULL,
+         due_at  REAL NOT NULL,
+         PRIMARY KEY (root_id, rule)
+       )""",
+    "CREATE INDEX IF NOT EXISTS ix_workflow_due_at ON workflow_due(due_at)",
+    # Inbound challenges already used (`lattice_api.spend_challenge`): the digest of each signed
+    # challenge, kept until its time window has closed. Local, never replicated: the store that
+    # answers a request decides it, and every worker of the process shares the one file.
+    """CREATE TABLE IF NOT EXISTS spent_challenge (
+         digest TEXT PRIMARY KEY,
+         until  REAL NOT NULL
+       )""",
+    "CREATE INDEX IF NOT EXISTS ix_spent_challenge_until ON spent_challenge(until)",
+
     # Work-pool coordination state. See the module docstring for why this is a
     # sidecar and not a `vertex` column.
     """CREATE TABLE IF NOT EXISTS task (
@@ -357,6 +403,8 @@ SUPPORT_DDL: List[str] = [
     "CREATE INDEX IF NOT EXISTS ix_t_pending  ON task(ct, status, priority DESC, id)",
     # The /status panel: bounded window off the indexed terminal buckets.
     "CREATE INDEX IF NOT EXISTS ix_t_terminal ON task(ct, status, completed_at DESC)",
+    # The lapse sweep (`sweep_lapsed`): the claimed bucket of every pool, oldest lease first.
+    "CREATE INDEX IF NOT EXISTS ix_t_claimed ON task(status, claimed_at)",
 
     # ── the keyed arm: multi-valued doc fields, discriminated by content type ──
     #
@@ -468,7 +516,125 @@ PRAGMAS: List[str] = [
     # extracted JSON key — not by buffering.
 ]
 
-ALL_DDL: List[str] = VERTEX_DDL + EDGE_DDL + SUPPORT_DDL
+
+# ── The grant reach index ─────────────────────────────────────────────────────────────────────
+#
+# One narrow row per grant: who holds it, on what, and with which actions. "What may this principal
+# read" is asked on every signed-in request, and answered from grant docs it parsed every grant the
+# principal holds: an account holding tens of thousands of grants paid seconds per request for it.
+# This row is the part of a grant that question reads, so the answer is an index range over
+# `(grantee_id, state)` rather than a parse of each doc.
+#
+# Kept by triggers on `vertex`, so every write of a grant, through any path (the API, provisioning,
+# a mesh apply, a replayed co-signed write), updates it in the same transaction. Derived, never
+# replicated: a peer derives its own from the grants it holds. `ensure_schema` fills it once for a
+# store that held grants before it existed.
+#
+# `flags` folds the nine `can_*` booleans into the bits `attenuation.Mask` uses, read with the
+# defaults `Grant.from_dict` applies to an absent field (`can_read` true, the rest false), so the
+# row and the entity agree on every doc. `effect`, `state`, `grantee_type` and `expires_at` are
+# the doc's own values: the reader judges them exactly as it judged the doc.
+
+#: The grant docs' content type, as `lattice_api._GRANT_CT` names it.
+GRANT_CT = "application/vnd.agience.grant+json"
+
+
+def _truthy(row: str, path: str) -> str:
+    """SQL for Python's truthiness of the JSON value at `path` in `row.doc` (absent: NULL)."""
+    doc, at = row + ".doc", "'" + path + "'"
+    val = "json_extract(%s, %s)" % (doc, at)
+    return ("CASE json_type(%s, %s) " % (doc, at)
+            + "WHEN 'true' THEN 1 WHEN 'false' THEN 0 WHEN 'null' THEN 0 "
+            + "WHEN 'integer' THEN %s != 0 WHEN 'real' THEN %s != 0 " % (val, val)
+            + "WHEN 'text' THEN length(%s) > 0 " % val
+            + "WHEN 'array' THEN json_array_length(%s, %s) > 0 " % (doc, at)
+            + "WHEN 'object' THEN %s != '{}' END" % val)
+
+
+def _flags_sql(row: str) -> str:
+    from mantle.attenuation import ACTIONS, FLAG_OF
+    terms = []
+    for i, action in enumerate(ACTIONS):
+        flag = FLAG_OF[action]
+        default = 1 if flag == "can_read" else 0
+        terms.append("(CASE WHEN coalesce(%s, %d) THEN %d ELSE 0 END)"
+                     % (_truthy(row, "$." + flag), default, 1 << i))
+    return " + ".join(terms)
+
+
+def _reach_select(row: str) -> str:
+    """The `grant_reach` row of the vertex row named `row`, as a SELECT list."""
+    def at(path):
+        return "json_extract(%s.doc, '%s')" % (row, path)
+    return ("SELECT %s.id, %s, %s, %s, %s, " % (row, at("$.grantee_id"), at("$.grantee_type"),
+                                                at("$.resource_id"), at("$.state"))
+            + "CASE WHEN json_type(%s.doc, '$.effect') IS NULL THEN 'allow' ELSE %s END, "
+            % (row, at("$.effect"))
+            + _flags_sql(row) + ", " + at("$.expires_at"))
+
+
+GRANT_REACH_DDL: List[str] = [
+    """CREATE TABLE IF NOT EXISTS grant_reach (
+         grant_id     TEXT PRIMARY KEY,
+         grantee_id   TEXT,
+         grantee_type TEXT,
+         resource_id  TEXT,
+         state        TEXT,
+         effect       TEXT,
+         flags        INTEGER NOT NULL,
+         expires_at   TEXT
+       ) WITHOUT ROWID""",
+    # Covering, so a principal's whole reach is read from the index alone.
+    "CREATE INDEX IF NOT EXISTS ix_gr_grantee ON grant_reach("
+    "grantee_id, state, grantee_type, resource_id, effect, flags, expires_at)",
+    "CREATE INDEX IF NOT EXISTS ix_gr_resource ON grant_reach(resource_id, grantee_id)",
+    "CREATE TRIGGER IF NOT EXISTS tr_grant_reach_insert AFTER INSERT ON vertex "
+    "WHEN NEW.ct = '%s' BEGIN "
+    "INSERT OR REPLACE INTO grant_reach %s; END" % (GRANT_CT, _reach_select("NEW")),
+    "CREATE TRIGGER IF NOT EXISTS tr_grant_reach_update AFTER UPDATE ON vertex "
+    "WHEN OLD.ct = '%s' OR NEW.ct = '%s' BEGIN "
+    "DELETE FROM grant_reach WHERE grant_id = OLD.id; "
+    "INSERT OR REPLACE INTO grant_reach %s WHERE NEW.ct = '%s'; END"
+    % (GRANT_CT, GRANT_CT, _reach_select("NEW"), GRANT_CT),
+    "CREATE TRIGGER IF NOT EXISTS tr_grant_reach_delete AFTER DELETE ON vertex "
+    "WHEN OLD.ct = '%s' BEGIN DELETE FROM grant_reach WHERE grant_id = OLD.id; END" % GRANT_CT,
+]
+
+#: The `meta` key that certifies `grant_reach` holds a row for every grant in the store. In `meta`,
+#: not `counter`: `counter` holds row counts the store verifies against its tables.
+GRANT_REACH_BUILT = "grant_reach.built"
+
+
+def build_grant_reach(conn: sqlite3.Connection) -> int:
+    """Fill `grant_reach` from every grant in the store, and certify it. Returns the rows written.
+    Idempotent: a row is replaced, never doubled."""
+    cur = conn.execute("INSERT OR REPLACE INTO grant_reach %s FROM vertex v WHERE v.ct = ?"
+                       % _reach_select("v"),
+                       (GRANT_CT,))
+    conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES(?, '1')", (GRANT_REACH_BUILT,))
+    return int(cur.rowcount or 0)
+
+
+def _ensure_grant_reach_built(conn: sqlite3.Connection) -> None:
+    """A store that held grants before `grant_reach` existed gets its rows once; from then on the
+    triggers keep them."""
+    if conn.execute("SELECT 1 FROM meta WHERE k = ?", (GRANT_REACH_BUILT,)).fetchone():
+        return
+    build_grant_reach(conn)
+
+ALL_DDL: List[str] = VERTEX_DDL + EDGE_DDL + SUPPORT_DDL + GRANT_REACH_DDL
+
+#: The `meta` key naming the release that applied the store's last schema step.
+SCHEMA_RELEASE = "schema.release"
+
+#: The schema steps, in order, each a change a store made before it needs: ``(step, name, run)``.
+#: A step is added at the end and never renumbered or removed, since stores in the field record
+#: the number. Release 0.3.3 recorded none, so its stores start at 0.
+SCHEMA_STEPS: Tuple[Tuple[int, str, Callable[[sqlite3.Connection], None]], ...] = (
+    (1, "grant_reach rows for the grants a store held before the index", _ensure_grant_reach_built),
+)
+#: The last step this release knows.
+SCHEMA_STEP = SCHEMA_STEPS[-1][0]
 
 
 def apply_pragmas(conn: sqlite3.Connection) -> None:
@@ -511,8 +677,59 @@ def wal_checkpoint(conn: sqlite3.Connection, mode: str = "TRUNCATE") -> tuple[in
     return (int(row[0]), int(row[1]), int(row[2]))
 
 
+class StoreTooNew(RuntimeError):
+    """A store recorded at a schema step this release does not know: a newer release upgraded it,
+    and this one would read it wrongly. The message names the release that wrote it."""
+
+    def __init__(self, at: int, release: str):
+        self.at, self.release = at, release
+        super().__init__(
+            "this data directory was upgraded by Mantle %s (schema step %d); this is Mantle %s, "
+            "which knows schema steps up to %d. Run Mantle %s or later on it."
+            % (release, at, mantle_release(), SCHEMA_STEP, release))
+
+
+def mantle_release() -> str:
+    """This install's release, as its package metadata names it."""
+    from importlib import metadata
+    try:
+        return metadata.version("agience-mantle")
+    except metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def schema_step(conn: sqlite3.Connection) -> int:
+    """The last schema step this store has applied (SQLite's ``user_version``); 0 before any."""
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def recorded_release(conn: sqlite3.Connection) -> str:
+    """The release that applied this store's last schema step, as the store records it."""
+    try:
+        row = conn.execute("SELECT v FROM meta WHERE k = ?", (SCHEMA_RELEASE,)).fetchone()
+    except sqlite3.OperationalError:
+        return "unknown"
+    return str(row[0]) if row else "unknown"
+
+
+def refuse_if_too_new(conn: sqlite3.Connection) -> None:
+    """StoreTooNew when a newer release has upgraded this store."""
+    at = schema_step(conn)
+    if at > SCHEMA_STEP:
+        raise StoreTooNew(at, recorded_release(conn))
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
-    """Idempotent. Safe to call on every open, from every thread and process."""
+    """Idempotent. Safe to call on every open, from every thread and process.
+
+    Each schema step a store made before it needs (`SCHEMA_STEPS`) runs once and is recorded:
+    `PRAGMA user_version` holds the last step applied, and `meta` holds `schema.step.N` (the step's
+    name, the release that applied it and when) and `schema.release`. A store already at the last
+    step applies none; a fresh store is built complete and records every step without running it.
+    A store at a step newer than this release knows is refused (`StoreTooNew`)."""
+    refuse_if_too_new(conn)
+    fresh = not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vertex'").fetchone()
     _migrate_vertex_columns(conn)
     _migrate_edge_columns(conn)
     _migrate_held_reach(conn)
@@ -521,6 +738,28 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     _migrate_next_seq(conn)
     _mark_empty_store_indexed(conn)
     _mark_empty_store_edge_labels(conn)
+    _apply_steps(conn, fresh=fresh)
+
+
+def _apply_steps(conn: sqlite3.Connection, *, fresh: bool) -> List[int]:
+    """Run and record each schema step after this store's last; answers the steps applied."""
+    at = schema_step(conn)
+    if at >= SCHEMA_STEP:
+        return []
+    release, now = mantle_release(), datetime.now(timezone.utc).isoformat()
+    applied = []
+    for step, name, run in SCHEMA_STEPS:
+        if step <= at:
+            continue
+        if not fresh:
+            run(conn)
+        conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)",
+                     ("schema.step.%d" % step, json.dumps(
+                         {"name": name, "release": release, "at": now, "fresh": fresh})))
+        applied.append(step)
+    conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)", (SCHEMA_RELEASE, release))
+    conn.execute("PRAGMA user_version = %d" % SCHEMA_STEP)
+    return applied
 
 
 # Columns added to `vertex` after stores already existed in the field, newest last.

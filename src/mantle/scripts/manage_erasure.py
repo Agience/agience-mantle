@@ -51,6 +51,9 @@ because an exclusion list misses whatever class nobody thought to name. What it 
 deliberately leaves alone (the commons, the registry, the operators) is reported under
 "not yours" rather than passed over in silence.
 
+To erase one artifact, or one type in a collection, while the server runs, use
+`POST /system/erasure` on the server rather than this script.
+
 Run it where the store is. This opens the lattice directly (`MANTLE_LATTICE_PATH`), so run it on
 the node -- in the container, or anywhere that env and `KEYS_DIR` resolve to the real ones. The
 path it opened is printed before anything is read, because erasing the wrong store is silent.
@@ -92,6 +95,13 @@ def _print_report(report: dict, *, applied: bool) -> None:
     if not_yours:
         print("\n  %-14s %5d   registry/commons artifacts this person touched, left in place"
               % ("not yours", len(not_yours)))
+
+    refused = report.get("refused") or []
+    if refused:
+        # Named, with why: a container of theirs that holds someone else's work is left whole.
+        print("\n  REFUSED (%d) -- theirs, but left, so the erasure is not complete:" % len(refused))
+        for r in refused:
+            print("    %s: %s" % (r.get("id"), r.get("reason")))
 
     unresolved = report.get("unresolved") or []
     if unresolved:
@@ -136,6 +146,12 @@ def erase(db, person: str, *, apply: bool, include_identity: bool) -> int:
 
     print("\n  APPLIED: %d removed, %d failed -- %s."
           % (report.get("removed", 0), len(failed), "COMPLETE" if complete else "INCOMPLETE"))
+    gone = report.get("destroyed") or {}
+    print("  destroyed: %d version(s), %d blob(s), %d edge(s), %d index entr(ies), "
+          "%d embedding cell(s); kept %d shared blob(s)"
+          % (gone.get("versions", 0), gone.get("blobs", 0), gone.get("edges", 0),
+             gone.get("index_entries", 0), gone.get("embeddings", 0),
+             (report.get("kept") or {}).get("shared_blobs", 0)))
     if identity_note:
         print("  %s" % identity_note)
     for line in failed:
@@ -193,11 +209,13 @@ def main() -> int:
 
     db = connect()
 
-    # No acting principal is established, and none is needed. Erasure works on the store's own
-    # rows: the inventory is a read over `vertex` and the deletion is a row delete. Nothing here
-    # derives a content key or resolves a grant, so a store that cannot yet name a system
+    # No acting principal is established, and none is needed. The inventory is a read over
+    # `vertex`, and each artifact goes through the same erase `DELETE /artifacts/{id}` runs
+    # (`services/artifact_erasure`): its versions, the content blobs no other row names, its edges
+    # and its index entries. None of that opens content, so a store that cannot yet name a system
     # principal — the shape a half-provisioned or already-emptied node is in, and exactly the
-    # shape someone runs this against — can still be inventoried and cleared.
+    # shape someone runs this against — can still be inventoried and cleared. An index entry whose
+    # key this process cannot derive is logged and left; the rows and the bytes still go.
     return erase(db, args.person, apply=args.apply,
                  include_identity=args.include_identity)
 

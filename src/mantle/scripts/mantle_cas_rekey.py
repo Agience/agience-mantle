@@ -106,8 +106,7 @@ def main(argv=None) -> int:
     # The wire format is imported, never restated. This script reads and rewrites the very blobs
     # `content_cache` writes, so a second copy of the nonce/tag lengths here is a copy that can
     # silently disagree with the writer.
-    from mantle.db.content_cache import (CacheCorrupt, ContentKeyMismatch,
-                                                 collection_key, shared_content_key,
+    from mantle.db.content_cache import (collection_key, shared_content_key,
                                                  _MIN_BLOB_BYTES, _NONCE_BYTES)
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -198,18 +197,8 @@ def main(argv=None) -> int:
             continue
         nonce = os.urandom(_NONCE_BYTES)
         try:
-            import tempfile
-            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
-            try:
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(nonce + AESGCM(shared).encrypt(nonce, plain, aad))
-                os.replace(tmp, path)
-            except BaseException:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
+            from mantle.atomic_file import write_atomic
+            write_atomic(path, nonce + AESGCM(shared).encrypt(nonce, plain, aad))
             counts["rekeyed"] += 1
         except Exception as e:
             counts["failed"] += 1

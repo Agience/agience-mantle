@@ -149,6 +149,8 @@ def test_a_nonce_key_without_its_challenge_is_refused(resolves_to, monkeypatch):
 def test_a_nonce_key_with_its_challenge_connects(resolves_to, monkeypatch):
     from mantle import config
     monkeypatch.setattr(config, "INBOUND_NONCE_SECRET", _SECRET, raising=False)
+    from mantle.services import dependencies as deps
+    monkeypatch.setattr(deps, "_spend_challenge", lambda db, digest, until: True)
     resolves_to(_nonce_key_ctx())
     ws = _FakeWs({"X-Agience-Challenge": _nonce("key-1", "col-1")})
     _, session = _run(ws)

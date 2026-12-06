@@ -77,10 +77,10 @@ router = APIRouter(prefix="/git", tags=["Git"])
 #: discovered set would make it depend on directory contents rather than on a decision.
 #:
 #: The keys are the names a client clones (`<name>.git`); the values are the bare directory expected
-#: under `MANTLE_GIT_ROOT`. Spelled separately because the NAS bares already use the flat, suffixed
+#: under `MANTLE_GIT_ROOT`. Spelled separately because the hosted bares already use the flat, suffixed
 #: names the workspace settled on (`agience-prism-py`, not `prism`).
 #: Each entry carries three facts, and each is needed by a different reader:
-#:   bare    — the directory under MANTLE_GIT_ROOT (the NAS spelling, flat and suffixed)
+#:   bare    — the directory under MANTLE_GIT_ROOT (the hosted spelling, flat and suffixed)
 #:   repo    — the workspace/component name a BUILD stamps (`AGIENCE_COMPONENTS`), which is what
 #:             joins a served repository to the revision this node is actually running
 #:   license — so the source offer can state it without a second table to keep in step

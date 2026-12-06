@@ -30,6 +30,28 @@ from mantle.services import workspace_service as ws_svc
 # Module-level fixtures
 # ---------------------------------------------------------------------------
 
+def _reaches_from(grants):
+    """`workspace_service._reaches_for` answered from *grants* on the node itself: a deny for the
+    action refuses, else an allow for it reaches."""
+    from mantle.entities.grant import grant_is_deny
+
+    def reaches(db, user_id, node_id, action):
+        flag = "can_" + action
+        if any(grant_is_deny(g) and getattr(g, flag, False) is True for g in grants):
+            return False
+        return any(not grant_is_deny(g) and getattr(g, flag, False) is True for g in grants)
+    return reaches
+
+
+def _reaches_via(seek):
+    """`_reaches_from` over the grants *seek* gives for the node, a stand-in for the old
+    per-resource grant read."""
+    def reaches(db, user_id, node_id, action):
+        return _reaches_from(list(seek(db, grantee_id=user_id, resource_id=node_id)))(
+            db, user_id, node_id, action)
+    return reaches
+
+
 @pytest.fixture(autouse=True)
 def _patch_s3_put():
     """Stub out content_service.put_text_direct so no real S3 calls are made.
@@ -53,7 +75,8 @@ def _patch_grants():
     transparently for all tests that don't override it.
 
     Tests that specifically validate the no-grant 404 path must explicitly
-    override this fixture or patch the same target with return_value=[].
+    override this fixture or patch the same target with return_value=[]. `check_access` reads
+    the caller's grants through the resolver, which answers the same allow on every resource.
     """
     allow_grant = GrantEntity(
         resource_id="ws-1",
@@ -71,10 +94,17 @@ def _patch_grants():
         can_share=True,
         can_admin=True,
     )
+    class _OnEveryResource(dict):
+        """What `check_access` reads of the resolver: the allow, on whatever resource it asks."""
+
+        def get(self, key, default=None):
+            return [allow_grant]
+
     with patch(
-        "mantle.services.workspace_service.store.get_active_grants_for_principal_resource",
-        return_value=[allow_grant],
-    ):
+        "mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_from([allow_grant]),
+    ), patch("mantle.search.mantle.lightcone.LightConeResolver.grants_by_resource",
+             lambda self, principal_id, principal_type: _OnEveryResource()):
         yield
 
 
@@ -259,8 +289,8 @@ class TestWorkspaceCrud:
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", return_value=ws),
             patch(
-                "mantle.services.workspace_service.store.get_active_grants_for_principal_resource",
-                return_value=[],
+                "mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_from([]),
             ),
         ):
             with pytest.raises(HTTPException) as ei:
@@ -739,19 +769,20 @@ class TestDelete:
         ):
             yield
 
-    def test_delete_drops_edges_when_no_other_versions(self):
+    def test_delete_erases_the_artifact_through_the_one_erase(self):
+        """Versions, blobs, edges and index entries go in `artifact_erasure.erase_artifact`; what
+        it removes on a real store is `test_an_erased_artifact_leaves_no_byte_of_its_content`'s."""
         db = MagicMock()
         art = _artifact()
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", return_value=_ws()),
             patch("mantle.services.workspace_service.store.get_artifact", return_value=art),
-            patch("mantle.services.workspace_service.store.list_version_history", return_value=[art]),
             patch("mantle.services.workspace_service.store.list_collection_artifacts", return_value=[]),
-            patch("mantle.services.workspace_service.store.delete_artifact"),
-            patch("mantle.services.workspace_service.store.remove_all_edges_for_root") as remove_edges,
+            patch.object(ws_svc, "erase_artifact", return_value={}) as erase,
+            patch.object(ws_svc._erasure, "settle_store"),
         ):
             ws_svc.delete_artifact(db, "user-1", "ws-1", "a-1")
-        remove_edges.assert_called_once_with(db, art.root_id)
+        erase.assert_called_once_with(db, "a-1", collection_id="ws-1", settle=False)
 
     def test_delete_detaches_a_sub_collections_members_by_default(self):
         """`a-1` is itself a container here, so it has members. Unchecked, the delete removes the
@@ -769,13 +800,13 @@ class TestDelete:
             patch("mantle.services.workspace_service.store.delete_artifact"),
             patch("mantle.services.workspace_service.store.remove_all_edges_for_root"),
             patch("mantle.services.workspace_service.store.delete_artifacts_by_root") as destroy,
-            patch("mantle.services.workspace_service.store.remove_artifact_from_collection") as evict,
+            patch("mantle.services.workspace_service.store.remove_artifacts_from_collection") as evict,
             patch("mantle.services.workspace_service.store.count_other_containers_for_root") as shared_check,
         ):
             ws_svc.delete_artifact(db, "user-1", "ws-1", "a-1")
         assert not destroy.called, "a sub-collection's member was destroyed by the default delete"
         assert not shared_check.called, "share-count only matters to the cascade branch"
-        evict.assert_called_once_with(db, "a-1", "child-root-1")
+        evict.assert_called_once_with(db, "a-1", ["child-root-1"])
 
     def test_delete_cascade_true_destroys_a_sub_collections_exclusive_members(self):
         db = MagicMock()
@@ -786,10 +817,9 @@ class TestDelete:
             patch("mantle.services.workspace_service.store.list_version_history", return_value=[art]),
             patch("mantle.services.workspace_service.store.list_collection_artifacts",
                   return_value=[{"id": "child-1", "root_id": "child-root-1"}]),
-            patch("mantle.services.workspace_service.store.delete_artifact"),
-            patch("mantle.services.workspace_service.store.remove_all_edges_for_root") as nuke_edges,
-            patch("mantle.services.workspace_service.store.delete_artifacts_by_root") as destroy,
-            patch("mantle.services.workspace_service.store.remove_artifact_from_collection") as evict,
+            patch.object(ws_svc, "erase_artifact", return_value={}) as destroy,
+            patch.object(ws_svc._erasure, "settle_store"),
+            patch("mantle.services.workspace_service.store.remove_artifacts_from_collection") as evict,
             patch("mantle.services.workspace_service.store.count_other_containers_for_root", return_value=0),
             # A sub-collection's exclusive member is origin-parented in it, so the caller's grant
             # reaches it and the cascade may destroy it. Stated here because `db` is a MagicMock:
@@ -800,8 +830,7 @@ class TestDelete:
             patch("mantle.search.ingest.pipeline_unified.delete_artifact_from_index"),
         ):
             ws_svc.delete_artifact(db, "user-1", "ws-1", "a-1", cascade=True)
-        destroy.assert_any_call(db, "child-root-1")
-        nuke_edges.assert_any_call(db, "child-root-1")
+        assert [c.args[1] for c in destroy.call_args_list] == ["child-root-1", "a-1"]
         evict.assert_not_called()
 
     def test_delete_refuses_without_the_containing_collection(self):
@@ -1044,7 +1073,8 @@ class TestBindingResolution:
         col = _col()
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else col),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", side_effect=self._grants_for_all()),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_via(self._grants_for_all())),
         ):
             result = ws_svc.resolve_binding(db, "user-1", "ws-1", "memory")
         assert result == "col-1"
@@ -1069,7 +1099,8 @@ class TestBindingResolution:
         col = _col(owner="other-user")
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else col),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", side_effect=self._grants_for_ws_only()),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_via(self._grants_for_ws_only())),
         ):
             result = ws_svc.resolve_binding(db, "user-1", "ws-1", "memory")
         assert result is None
@@ -1088,7 +1119,8 @@ class TestBindingResolution:
         transform_ctx = {"bindings": {"tools": {"artifact_id": "col-transform"}}}
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else col_t),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", side_effect=self._grants_for_all()),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_via(self._grants_for_all())),
         ):
             result = ws_svc.resolve_binding(db, "user-1", "ws-1", "tools", transform_context=transform_ctx)
         assert result == "col-transform"
@@ -1101,7 +1133,8 @@ class TestBindingResolution:
         step_ctx = {"bindings": {"tools": {"artifact_id": "col-step"}}}
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else col_s),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", side_effect=self._grants_for_all()),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_via(self._grants_for_all())),
         ):
             result = ws_svc.resolve_binding(db, "user-1", "ws-1", "tools", transform_context=transform_ctx, step_context=step_ctx)
         assert result == "col-step"
@@ -1114,7 +1147,8 @@ class TestBindingResolution:
         transform_ctx = {"bindings": {}}
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else col),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", side_effect=self._grants_for_all()),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_via(self._grants_for_all())),
         ):
             result = ws_svc.resolve_binding(db, "user-1", "ws-1", "memory", transform_context=transform_ctx, step_context=step_ctx)
         assert result == "col-1"
@@ -1132,7 +1166,8 @@ class TestBindingResolution:
             return _col(cid=cid)
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=_get_col),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", side_effect=self._grants_for_all()),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_via(self._grants_for_all())),
         ):
             result = ws_svc.resolve_all_bindings(db, "user-1", "ws-1")
         assert result == {"memory": "col-m", "tools": "col-t", "data": "col-d"}
@@ -1164,7 +1199,8 @@ class TestBindingResolution:
             return []
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=_get_col),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", side_effect=_grants),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_via(_grants)),
         ):
             result = ws_svc.resolve_all_bindings(db, "user-1", "ws-1")
         assert result == {"memory": "col-m"}
@@ -1179,7 +1215,8 @@ class TestBindingResolution:
             return _col(cid=cid)
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=_get_col),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", side_effect=self._grants_for_all()),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_via(self._grants_for_all())),
         ):
             result = ws_svc.resolve_all_bindings(db, "user-1", "ws-1", transform_context=transform_ctx)
         assert result == {"memory": "col-m", "tools": "col-t"}
@@ -1202,7 +1239,8 @@ class TestBindingResolution:
             return []
         with (
             patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else col),
-            patch("mantle.services.workspace_service.store.get_active_grants_for_principal_resource", side_effect=_grants),
+            patch("mantle.services.workspace_service._reaches_for",
+                side_effect=_reaches_via(_grants)),
         ):
             result = ws_svc.resolve_binding(db, "user-1", "ws-1", "memory")
         assert result == "col-1"

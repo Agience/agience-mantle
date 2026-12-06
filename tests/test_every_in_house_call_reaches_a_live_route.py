@@ -37,6 +37,8 @@ import pytest
 
 from mantle.main import app
 
+from ._routes import mounted
+
 _WORKSPACE = pathlib.Path(__file__).resolve().parents[2]
 _SKIP = {".git", "node_modules", "_ci-work", "dist", "build", "__pycache__", ".venv"}
 SIBLINGS = ("agience-chorus", "agience-crystal", "agience-ember", "agience-observe",
@@ -56,7 +58,7 @@ _MANTLE_BASES = ("MANTLE_URI", "mantle_url", "mantle_uri", "MANTLE_BASE", "_MANT
 def _live_matchers():
     """One regex per mounted route, with `{param}` standing for a single segment."""
     return [re.compile("^" + re.sub(r"\{[^}]+\}", "[^/]+", p) + "/?$")
-            for p in {getattr(r, "path", "") for r in app.routes} if p]
+            for p in {getattr(r, "path", "") for r in mounted(app)} if p]
 
 
 def _mantle_paths(tree: ast.AST):

@@ -217,7 +217,7 @@ def test_a_store_whose_anchor_states_a_wrong_id_refuses_to_load(monkeypatch):
 
     with pytest.raises(AnchorSetCorrupt) as e:
         repo.load()
-    assert "manage_anchors --action load" in str(e.value)
+    assert "mantle-anchors load" in str(e.value)
 
 
 # ── the primitives ──────────────────────────────────────────────────────────────────────────────

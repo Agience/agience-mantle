@@ -13,6 +13,14 @@ from .base import BaseEntity
 WORKSPACE_CONTENT_TYPE = "application/vnd.agience.workspace+json"
 COLLECTION_CONTENT_TYPE = "application/vnd.agience.collection+json"
 
+#: The top-level fields that make an artifact a work item on a queue: `status` (pending, claimed,
+#: or the state its worker settled it in), `priority`, `operator` (who may work it: for an item in
+#: a collection, the id of a Role artifact), and the claim (`claimed_by`, `claimed_at`,
+#: `claimed_in`, `next_retry_at`, `completed_at`). The store derives its `task` row from them
+#: (`db/vertex._sync_task`); the queue writes them (`services/work_queue`).
+WORK_ITEM_FIELDS = ("status", "priority", "operator", "claimed_by", "claimed_at", "claimed_in",
+                    "next_retry_at", "completed_at")
+
 
 class Artifact(BaseEntity):
     """
@@ -140,10 +148,16 @@ class Artifact(BaseEntity):
         trashed_by: Optional[str] = None,
         trashed_time: Optional[str] = None,
         trashed_from: Optional[str] = None,
+        # When the retention run erases this artifact (ISO-8601, UTC), set with
+        # `PUT /artifacts/{id}/retention` (`services.retention`). Modelled so an entity write keeps it.
+        expires_at: Optional[str] = None,
         # The version this one was made from: the snapshot a content change archived, or the
         # version `revise()` was made from. It makes a lineage a DAG rather than a flat grouping
         # under `root_id`, so a reconciliation can find where two lines of an artifact parted.
         parent_id: Optional[str] = None,
+        # The work-item fields (`WORK_ITEM_FIELDS`) the stored doc carries. Modelled so an entity
+        # write keeps an item's place and claim on its queue.
+        work_item: Optional[Dict[str, Any]] = None,
     ):
         super().__init__(id=id, created_time=created_time, modified_time=modified_time)
 
@@ -169,7 +183,10 @@ class Artifact(BaseEntity):
         self.trashed_by = trashed_by
         self.trashed_time = trashed_time
         self.trashed_from = trashed_from
+        self.expires_at = expires_at
         self.parent_id = parent_id
+        self.work_item = {k: v for k, v in (work_item or {}).items()
+                          if k in WORK_ITEM_FIELDS and v is not None} or None
         self.context = context
         self.content = content
         self.content_encrypted = content_encrypted
@@ -235,8 +252,12 @@ class Artifact(BaseEntity):
             d["trashed_by"] = self.trashed_by
             d["trashed_time"] = self.trashed_time
             d["trashed_from"] = self.trashed_from
+        if self.expires_at is not None:
+            d["expires_at"] = self.expires_at
         if self.parent_id is not None:
             d["parent_id"] = self.parent_id
+        if self.work_item:
+            d.update(self.work_item)
         return {k: v for k, v in d.items() if v is not None}
 
     @classmethod
@@ -274,5 +295,7 @@ class Artifact(BaseEntity):
             trashed_by=data.get("trashed_by"),
             trashed_time=data.get("trashed_time"),
             trashed_from=data.get("trashed_from"),
+            expires_at=data.get("expires_at"),
             parent_id=data.get("parent_id"),
+            work_item={k: data.get(k) for k in WORK_ITEM_FIELDS},
         )

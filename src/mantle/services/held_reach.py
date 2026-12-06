@@ -41,18 +41,25 @@ def _row(db, held_id: int) -> Optional[dict]:
 
 
 def accept(db, held_id: int) -> dict:
-    """Write a held change as the acting person: journaled, co-signed by Origin or refused. On
-    success the hold is dropped; a refusal raises (`ReachChangeRefused`) and the hold stays."""
+    """Write a held change as the acting person: journaled, co-signed by Origin or refused, as one
+    store call (`lattice_api.cosigned_write`). On success the hold is dropped; a refusal raises
+    (`ReachChangeRefused`) and the hold stays."""
+    from mantle.db.lattice_api import cosigned_write
+
     held = _row(db, held_id)
     if held is None:
         raise KeyError(f"no held change {held_id}")
     p = held["payload"]
-    with db.graph.db.write() as cur:
-        if held["kind"] == "edge":
-            db.graph.add_edges([(p["src"], p["dst"], p["label"], p["props"])])
-        else:
-            db.artifacts.put_artifact(p)
-        cur.execute("DELETE FROM held_reach_change WHERE id = ?", (int(held_id),))
+
+    def write() -> None:
+        with db.graph.db.write() as cur:
+            if held["kind"] == "edge":
+                db.graph.add_edges([(p["src"], p["dst"], p["label"], p["props"])])
+            else:
+                db.artifacts.put_artifact(dict(p))
+            cur.execute("DELETE FROM held_reach_change WHERE id = ?", (int(held_id),))
+
+    cosigned_write(db, write)
     return held
 
 

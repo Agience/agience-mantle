@@ -45,7 +45,7 @@ CONTENT_KEY_PRINCIPAL = "content_key_principal"
 #: The collection a member's content is keyed under: its creation parent, stamped once.
 CONTENT_KEY_SCOPE = "content_key_scope"
 
-#: Sealing is the default and structure is the named exception (John, 2026-10-29: "everything related
+#: Sealing is the default and structure is the named exception ("everything related
 #: to content is encrypted; a grant is the ability to decrypt"). Every context key an artifact carries
 #: is sealed on the way into the store, under the same key as the body (`context.sealed`), and restored
 #: on every authorized read, except the keys below, which the store reads before any key is issued or
@@ -69,7 +69,7 @@ STRUCTURAL_CONTEXT_KEYS = frozenset({
 SEALED_DOC_FIELDS = ("name", "description")
 
 #: Sealed even on a readable type: a title is part of the content of every artifact (`*/*`).
-#: 2026-10-19 (John): "Title is really just part of content".
+#: "Title is really just part of content".
 CONTENT_FIELDS = ("title",)
 SEALED = "sealed"
 
@@ -100,7 +100,7 @@ def _readable(doc: dict, ctx: dict) -> bool:
     a type whose definition says `"readable_context": true` (read before any person's key is
     issued: issuers at token verification, anchors and crosswalks at recall routing, subscriptions
     by the delivery paths), a type definition itself (read at boot, before any other definition is
-    known), and the operators the platform seeds (John, 2026-11-10, BUG-057: their
+    known), and the operators the platform seeds (their
     input form and wiring are the platform's public definition, and a node holding none of the
     keys they were sealed under, staging, could not show a single input field). A person's own
     operator is not one: its wiring may name a private server, and stays sealed. An artifact whose
@@ -117,11 +117,15 @@ def _readable(doc: dict, ctx: dict) -> bool:
 
 
 def sealable_keys(doc: dict, ctx: dict) -> list:
-    """The context keys of `doc` that are sealed: every one but the structural, and on a readable
-    type the title alone."""
+    """The context keys of `doc` that are sealed: every one but the structural and the state field
+    of a type queued by its workflow, which the store reads on every write
+    (`services.workflow.queue_of`); on a readable type the title alone."""
     if _readable(doc, ctx):
         return [k for k in CONTENT_FIELDS if k in ctx]
-    return [k for k in ctx if k not in STRUCTURAL_CONTEXT_KEYS and k != SEALED]
+    from mantle.services.workflow import queue_of
+    queue = queue_of(_content_type_of(doc, ctx))
+    kept = {queue["field"]} if queue else set()
+    return [k for k in ctx if k not in STRUCTURAL_CONTEXT_KEYS and k != SEALED and k not in kept]
 
 
 def sealable_doc_fields(doc: dict, ctx: dict) -> list:
@@ -243,7 +247,7 @@ def seal_content_fields(doc: dict) -> None:
     try:
         # Named to the key oracle as a read is: a writer given no key (a timer's job delegation,
         # an Add-only writer) seals to the collection's drop key for this row, rather than being
-        # refused for want of a row to name (BUG-041, 2026-11-10: a timer's run was never recorded).
+        # refused for want of a row to name (a timer's run was never recorded).
         with content_crypto.content_key_artifact(doc.get("root_id") or doc.get("id")):
             blob = content_crypto.encrypt_content(
                 principal, json.dumps(payload).encode("utf-8"),
@@ -260,7 +264,7 @@ def seal_content_fields(doc: dict) -> None:
 
 def unseal_content_fields(raw: dict) -> None:
     """Restore the sealed fields (`_unseal`), and give a platform operator or Search whose title
-    this node cannot open the title of its definition in the platform's catalog (BUG-057)."""
+    this node cannot open the title of its definition in the platform's catalog."""
     _unseal(raw)
     ctx, as_string = _context_dict(raw)
     if ctx and not ctx.get("title") and _is_platform_operator(raw, ctx):
@@ -629,8 +633,12 @@ DELETED = "artifact.deleted"
 CHANGE_EVENTS = (CREATED, UPDATED, DELETED)
 
 
-def emit_artifact_change(entity, event_name: str) -> None:
+def emit_artifact_change(entity, event_name: str, *, conn=None) -> None:
     """Emit a change event for an artifact write.
+
+    Given `conn`, called inside the write it announces: the event's log row commits with that
+    write, so the log's order is the commit order, and the mesh nudge and the delivery follow the
+    commit. Without it, called once the write has committed.
 
     Every artifact create and update goes through the store adapter's create/update functions, so
     emitting HERE makes those two complete by construction — "everything is an artifact, and
@@ -657,11 +665,17 @@ def emit_artifact_change(entity, event_name: str) -> None:
     future emit path can reach the bus with it still attached. A subscriber that needs the bytes
     reads them back through `decrypt_artifact_content`, where custody is checked.
     """
-    try:
-        from mantle.mesh import rounds
-        rounds.nudge()          # the mesh's next sync round starts now, not on its timer
-    except Exception:
-        logger.debug("mesh nudge failed (%s)", event_name, exc_info=True)
+    def nudge() -> None:
+        try:
+            from mantle.mesh import rounds
+            rounds.nudge()      # the mesh's next sync round starts now, not on its timer
+        except Exception:
+            logger.debug("mesh nudge failed (%s)", event_name, exc_info=True)
+
+    if conn is not None:
+        conn.after_commit(nudge)
+    else:
+        nudge()
     try:
         from mantle.events import event_bus
         d = entity.to_dict() if hasattr(entity, "to_dict") else dict(entity)
@@ -673,6 +687,7 @@ def emit_artifact_change(entity, event_name: str) -> None:
             container, event_name, {"artifact": event_bus.redacted_artifact(d)},
             actor_id=d.get("modified_by") or d.get("created_by"),
             subscribers=default_subscribers(d, event_name),
+            conn=conn,
         )
     except Exception:
         logger.debug("artifact event emit failed (%s)", event_name, exc_info=True)
