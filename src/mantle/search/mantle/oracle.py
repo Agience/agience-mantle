@@ -628,9 +628,17 @@ class LightConeGrantVerifier:
         # every creation edge whatever it conducts and every link that conducts Read, and beats
         # every allow, however that allow reaches. A grant on the artifact alone
         # (`KeyRequest.artifact_id`) opens its collection's key for it, under the same deny.
+        #
+        # The collection is asked first and alone: a listing page opens every member of one
+        # collection, so inside one `one_read()` scope its answer is worked out once (`_visible`)
+        # and every member after the first is answered from it. The artifact is asked only when
+        # the collection is not in the cone. Each target's answer is its own, so asking them in
+        # turn answers what asking them together did.
         if collection_id:
-            targets = [str(collection_id)] + ([str(artifact_id)] if artifact_id else [])
-            return bool(self._visible(requester_id, requester_type, targets, action))
+            if self._visible(requester_id, requester_type, [str(collection_id)], action):
+                return True
+            return bool(artifact_id) and bool(
+                self._visible(requester_id, requester_type, [str(artifact_id)], action))
 
         # Principal-scoped key (e.g. the SSE key, which spans a principal's whole corpus):
         # authorized iff the requester reaches at least one collection under that principal.
@@ -757,7 +765,18 @@ class LightConeGrantVerifier:
         if asked is not None and all(t in asked for t in wanted):
             held = self._ready(requester_id, requester_type, "\x00readable", action) or set()
             return {t for t in wanted if t in held}
-        return self._resolve_visible(requester_id, requester_type, wanted, action)
+        # Inside one `one_read()` scope each target's answer is kept, so a page that asks about
+        # the same collection for every member walks the cone once, not once per member.
+        scope = _ONE_READ.get()
+        if scope is None:
+            return self._resolve_visible(requester_id, requester_type, wanted, action)
+        seen = scope.setdefault((id(self), requester_id, requester_type, "\x00seen", action), {})
+        todo = [t for t in wanted if t not in seen]
+        if todo:
+            got = self._resolve_visible(requester_id, requester_type, todo, action)
+            for t in todo:
+                seen[t] = t in got
+        return {t for t in wanted if seen[t]}
 
     def _resolve_visible(self, requester_id: str, requester_type: str, wanted: list,
                          action: str) -> set:

@@ -5,6 +5,11 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-06
+
+### Fixed
+- A listing page walks the caller's visible set once, not once per member. Inside one read, the oracle keeps each target's answer and asks about the collection before the member, so a page of one collection resolves access once. With many grants, a signed-in listing held every request lane for minutes; every verdict is unchanged.
+
 ## [0.3.4] - 2026-12-06
 
 ### Added
