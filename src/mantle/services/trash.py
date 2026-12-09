@@ -191,12 +191,18 @@ async def run_purge_loop(interval_s: float = PURGE_INTERVAL_S) -> None:
     from mantle.services.dependencies import get_store_db
 
     def _once() -> None:
+        from mantle.core.router import open_core
         gen = get_store_db()
         db = next(gen)
         try:
             purge_expired(db)
         finally:
             gen.close()
+        core = open_core()
+        if core is not None:
+            counts = core.purge_expired()
+            if any(counts.values()):
+                logger.info("trash purge on the core: %s", counts)
 
     while True:
         try:

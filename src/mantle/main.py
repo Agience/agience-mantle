@@ -34,11 +34,10 @@ Phase 4 — platform identity, trust, workers
     Platform singleton ids are pre-resolved (fatal on failure); trusted-issuer artifacts are
     seeded and loaded into the token verifier (non-fatal — the authority manifest is the
     fallback); the index worker starts; the event bus is given the loop, its durable log and any
-    configured back-plane, and refuses a multi-worker boot without one; the audit flusher starts;
-    the issuer watcher and background search initialization are launched as tasks.
+    configured back-plane, and refuses a multi-worker boot without one; the issuer watcher and background search initialization are launched as tasks.
 
-Shutdown reverses it: the watcher and search tasks are cancelled, the index worker and audit
-worker drain, and search shuts down. Boot is the only path into Phase 4 — Origin owns the setup
+Shutdown reverses it: the watcher and search tasks are cancelled, the index worker drains,
+and search shuts down. Boot is the only path into Phase 4 — Origin owns the setup
 wizard, so there is no post-setup callback that re-enters it here.
 
 Registration
@@ -98,6 +97,7 @@ from mantle.routers.credentials_router import router as credentials_router  # no
 from mantle.routers.home_enrol_router import router as home_enrol_router  # noqa: E402
 from mantle.routers.oci_router import router as oci_router  # noqa: E402
 from mantle.routers.git_router import router as git_router  # noqa: E402
+from mantle.core.router import router as core_router  # noqa: E402
 # beacon_router, internal_personas_router, and stream_router are not mounted here — they are not
 # database-layer surface; they belong to Agience/Origin or the persona services.
 # events_router is the outbound data-change stream (WS /events).
@@ -561,12 +561,7 @@ async def lifespan(app: FastAPI):
     event_backplane.require_backplane_for_workers(
         os.getenv("MANTLE_WORKERS", "1"), event_bus.backplane())
 
-    # Access-audit "force": start the background flusher that drains buffered access
-    # events (recorded in the authz layer) into the access_events edge collection.
-    # Needs the running event loop; drained on shutdown so no witnessed access is lost.
-    from mantle.services.audit_service import start_audit_worker
-    start_audit_worker(store_db)
-    _clock.mark("event log and audit worker")
+    _clock.mark("event log")
 
     # The mirror drain: retry the object-store leg this node still owes for content whose upload
     # succeeded locally while the mirror was unreachable (`op.content.mirror`, recorded by
@@ -668,13 +663,15 @@ async def lifespan(app: FastAPI):
             "conflicts). Set MANTLE_REINDEX_ON_BOOT=1 to restore, or call reindex_all_artifacts() "
             "explicitly. Search serves whatever is already indexed.")
     search_init_task = asyncio.create_task(_run_phase4_search_async(is_post_setup=_reindex_on_boot))
-    # The resolver warmed for the principals served in the last day, on a thread of its own;
-    # /health is not ready until it is done or its bound passes (services.warmup).
+    # The resolver warmed for the people who hold grants before the node takes traffic: the server
+    # opens its port once this start-up ends, so the start-up holds until the warm-up is done or its
+    # bound passes (services.warmup).
     from mantle.services import warmup
     try:
-        warmup.start(store_db)
+        await warmup.hold(warmup.start(store_db))
     except Exception:  # noqa: BLE001 — a warm-up that cannot start leaves each first search to warm itself
         logger.warning("warm-up did not start", exc_info=True)
+    _clock.mark("warm-up")
     _clock.mark("background tasks")
     _clock.report()
 
@@ -724,11 +721,6 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Failed to stop indexing worker: {e}")
     try:
-        from mantle.services.audit_service import stop_audit_worker
-        await stop_audit_worker(store_db, drain=True)
-    except Exception as e:
-        logger.error(f"Failed to stop audit worker: {e}")
-    try:
         # Cancelled, not drained: an in-flight mirror write holds a claim, and `settle` compares on
         # `claimed_by`, so an attempt killed mid-flight simply never settles. That row returns to
         # `pending` once its lease lapses (`work_queue.sweep`) — so nothing is lost by stopping,
@@ -741,7 +733,7 @@ async def lifespan(app: FastAPI):
     shutdown_search()
 
     # Reclaiming the write-ahead log on the way out, last, deliberately: every writer above has
-    # been stopped by this point (index worker, audit worker, mirror drain, search), and a
+    # been stopped by this point (index worker, mirror drain, search), and a
     # checkpoint cannot pass an active reader's snapshot — so this is the one moment in the
     # process's life when a TRUNCATE checkpoint can actually reset the file.
     #
@@ -1366,6 +1358,9 @@ app.add_middleware(
 # authorized by the light cone, so there is no `/secrets` surface either.
 app.include_router(artifacts_router)
 app.include_router(events_router)
+# Requests first: `/grants/requests/...` is theirs, not a grant id's.
+from mantle.routers.grant_requests_router import router as grant_requests_router  # noqa: E402
+app.include_router(grant_requests_router)
 app.include_router(grants_router)
 app.include_router(held_reach_router)
 app.include_router(system_router)
@@ -1383,6 +1378,8 @@ app.include_router(oci_router)
 # MANTLE_GIT_ROOT is set. A node serving its own source; see the router for why the served set is
 # an allowlist rather than a directory listing, and for what this is not yet (lattice-native).
 app.include_router(git_router)
+# `/core` — the minimal single-custodian core (`mantle.core`), beside the routers above.
+app.include_router(core_router)
 
 # ----------------------------
 # `/mcp` above is Mantle's own database-layer MCP surface: the whole of it, addressed
@@ -1605,9 +1602,8 @@ async def check_backend_status():
 @app.get("/health", include_in_schema=False)
 async def health():
     """Readiness, with no token: 200 `{"status": "ok"}` when the type definitions are loaded, the store
-    answers and the start-up warm-up of recent principals is done or past its bound
-    (services.warmup), else 503 with why (types, warming, busy, or unreadable). `/status` gives the
-    detail."""
+    answers and the start-up warm-up is done or past its bound (services.warmup), else 503 with why
+    (types, warming, busy, or unreadable). `/status` gives the detail."""
     from mantle.services import type_offers, warmup
     unloaded = type_offers.load_error()
     if unloaded:

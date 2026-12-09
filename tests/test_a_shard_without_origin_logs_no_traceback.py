@@ -115,8 +115,10 @@ def shard_dir():
 def _work(shard: _Shard) -> None:
     status, _ = shard.call("GET", "/artifacts/visible")
     assert status == 200
-    made = shard.tool("create_artifact", {"name": "Kickoff notes", "content_type": "text/markdown",
-                                          "content": "We agreed to ship the lexical arm first."})
+    # Recall reads the title, description and tags, never the body.
+    made = shard.tool("create_artifact", {"name": "Kickoff: the lexical arm ships first",
+                                          "content_type": "text/markdown",
+                                          "content": "We agreed on the order."})
     found = shard.tool("recall", {"query_text": "lexical arm"})
     assert made["id"] in {h["id"] for h in found["hits"]}
 
@@ -131,7 +133,7 @@ def test_a_shard_that_names_no_origin_calls_none_and_logs_no_traceback(shard_dir
     log = shard.log()
     assert "Traceback" not in log, log
     assert "authority ledger: record" not in log and "ALARM" not in log
-    assert "Origin" not in "\n".join(l for l in log.splitlines() if "WARNING" in l or "ERROR" in l)
+    assert "Origin" not in "\n".join(line for line in log.splitlines() if "WARNING" in line or "ERROR" in line)
 
 
 def test_a_shard_whose_origin_is_down_keeps_working_and_logs_no_traceback(shard_dir):
@@ -145,7 +147,7 @@ def test_a_shard_whose_origin_is_down_keeps_working_and_logs_no_traceback(shard_
     log = shard.log()
     assert "Traceback" not in log, log
     assert "authority ledger: record" in log
-    assert sum("authority ledger feed: Origin is unreachable" in l for l in log.splitlines()) == 1
+    assert sum("authority ledger feed: Origin is unreachable" in line for line in log.splitlines()) == 1
 
 
 # -- the reporting, unit by unit ------------------------------------------------------------------

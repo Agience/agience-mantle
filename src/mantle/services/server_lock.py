@@ -73,8 +73,16 @@ def _unlock(fh) -> None:
 
 
 def _open(path: str):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    fh = open(path, "a+b")
+    """The lock file, opened for append. It sits in the store's directory and may be the first
+    thing written there (a key reset asks `held_elsewhere` before it writes its keys), so the
+    directory it makes is 0700 and the file 0600, whatever umask the shell started with."""
+    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+    fh = os.fdopen(os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600), "a+b")
+    if os.name != "nt":
+        try:
+            os.fchmod(fh.fileno(), 0o600)       # one an earlier release left open to the group
+        except OSError:
+            pass
     if os.path.getsize(path) == 0:
         fh.write(b"\0")
         fh.flush()

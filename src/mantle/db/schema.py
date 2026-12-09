@@ -425,23 +425,6 @@ SUPPORT_DDL: List[str] = [
     "CREATE INDEX IF NOT EXISTS ix_lk_lookup ON listkey(field, value, ct)",
     # The maintenance side: an upsert deletes this artifact's old postings first.
     "CREATE INDEX IF NOT EXISTS ix_lk_aid    ON listkey(aid)",
-
-    # ── access audit log (standalone-Mantle web service) ─────────────────────
-    # Append-only history rows — "who touched what, when, allowed or denied". Not edges:
-    # the edge table upserts by (src,dst,label), which would collapse repeated accesses of
-    # the same (principal, artifact, action) into one row and destroy the history an audit
-    # log exists to keep. Not vertices: log rows are operational bookkeeping (like `task`),
-    # not observations in the artifact universe. See `db/audit.py`.
-    """CREATE TABLE IF NOT EXISTS access_event (
-         principal_id TEXT,
-         artifact_id  TEXT NOT NULL,
-         action       TEXT NOT NULL,
-         result       TEXT NOT NULL,
-         ts           TEXT NOT NULL,
-         ctx          TEXT
-       )""",
-    # The one read shape: an artifact's history, newest first — a bounded index walk.
-    "CREATE INDEX IF NOT EXISTS ix_ae_artifact ON access_event(artifact_id, ts DESC)",
 ]
 
 PRAGMAS: List[str] = [

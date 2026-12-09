@@ -49,13 +49,11 @@ mirror anyone can fork from — is a further, deliberate act, and is not enabled
 from __future__ import annotations
 
 import logging
-import os
-from pathlib import Path
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 
-from mantle.db.backend import content_handle
+from mantle.db.backend import content_handle, content_keys_dir
 from mantle.oci.address import OciAddressError, parse_digest
 from mantle.oci.store import blob_size, read_blob
 from mantle.services.dependencies import AuthContext, get_auth, offload_sync
@@ -100,22 +98,6 @@ def _oci_error(status: int, code: str, message: str, detail=None) -> JSONRespons
     """
     body = {"errors": [{"code": code, "message": message, "detail": detail or {}}]}
     return JSONResponse(status_code=status, content=body, headers=API_VERSION_HEADER)
-
-
-def _keys_dir() -> Path:
-    """The same derivation `db.backend.content_handle` uses, and it must stay the same.
-
-    Two opinions about where the keys are is how a node comes up healthy and reads nothing: content
-    is encrypted under `content.key`, so a reader pointed at the wrong directory finds every blob
-    missing rather than unreadable, and reports 404 for content that is present.
-    """
-    lattice = os.getenv("MANTLE_LATTICE_PATH")
-    if os.getenv("KEYS_DIR"):
-        return Path(os.environ["KEYS_DIR"])
-    if lattice:
-        return Path(lattice).resolve().parent / "keys"
-    from mantle.db import lattice_api
-    return Path(lattice_api.DEFAULT_LATTICE_PATH).parent / "keys"
 
 
 @router.get("/", include_in_schema=False)
@@ -180,7 +162,10 @@ async def _serve(digest_ref: str, *, head_only: bool, kind: str, repository: str
         # twice. Only when the store cannot tell, or does not hold the blob locally, is it read.
         size = (await offload_sync(blob_size, content_store, digest)) if head_only else None
         if size is None:
-            body = await offload_sync(read_blob, content_store, str(_keys_dir()), digest,
+            # The directory `content_handle` opened the tier with, from the same resolver: a
+            # reader handed another directory would find every blob unreadable and report it
+            # missing.
+            body = await offload_sync(read_blob, content_store, content_keys_dir(), digest,
                                       collection=repository or None)
             size = len(body)
     except _ABSENT:

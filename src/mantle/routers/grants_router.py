@@ -1,7 +1,7 @@
 """Grant management endpoints (`/grants`) — sovereign, the lattice-backed.
 
 Direct user→user grants, invite creation + claim, list, read, revoke, accept.
-Mantle owns grants in its own lattice (see services/grant_store.py), so the whole
+Mantle owns grants in its own lattice (`db.backend`), so the whole
 sharing surface lives here; Origin stays identity-only. Authorization for managing
 grants is decided by `services.grant_service` (creator OR can_admin/can_share).
 """
@@ -16,7 +16,7 @@ from typing import Annotated, Callable, List, Literal, Optional
 from mantle.attenuation import ACTIONS
 from mantle.db import reach_journal
 from mantle.db.store import Database
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status, Path
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status, Path
 from pydantic import BaseModel, Field
 
 from mantle.services.dependencies import get_store_db, get_auth, AuthContext, offload_sync
@@ -461,7 +461,7 @@ def _require_artifact_grant(auth: AuthContext, body, store_db: Database) -> None
 
     def reaches(resource_id: str, action: str) -> bool:
         try:
-            check_access(auth, resource_id, action, store_db, witness=False)
+            check_access(auth, resource_id, action, store_db)
             return True
         except HTTPException:
             return False
@@ -658,21 +658,66 @@ async def claim_invite_endpoint(
     return _grant_response(created)
 
 
+#: A page of `GET /grants` holds this many grants unless the caller asks for fewer, and never more
+#: than `LIST_LIMIT_MAX`.
+LIST_LIMIT = 50
+LIST_LIMIT_MAX = 200
+
+
+def _grants_to_list(store_db: Database, auth: AuthContext, resource_id: Optional[str],
+                    grantee: Optional[str], grantee_type: str) -> list:
+    """The grants the caller may see listed, oldest first: every grant on a resource they
+    administer, or a grantee's grants on the resources among them that they administer."""
+    from mantle.db.backend import get_grants_for_collection, get_grants_for_grantee
+    from mantle.services import grant_service
+
+    if resource_id:
+        _require_admin(auth, resource_id, store_db)
+        grants = get_grants_for_collection(store_db, resource_id)
+    else:
+        held = get_grants_for_grantee(store_db, grantee, grantee_type)
+        administered: dict = {}
+        grants = [g for g in held if administered.setdefault(
+            g.resource_id, grant_service.can_admin(store_db, auth.user_id, g.resource_id))]
+        if not grants:
+            raise HTTPException(status_code=403,
+                                detail="You administer none of the resources this grantee holds grants on")
+    return sorted(grants, key=lambda g: (str(g.created_time or ""), str(g.id)))
+
+
 @router.get("",
-    responses=_errors(401, ok=List[GrantResponse]),
+    responses=_errors(400, 401, 403, ok=List[GrantResponse]),
 )
 async def list_grants_endpoint(
-    resource_id: str = Query(..., description="Resource ID to list grants for"),
+    response: Response = None,
+    resource_id: Annotated[Optional[str], Query(description="List the grants on this resource")] = None,
+    grantee: Annotated[Optional[str], Query(description="Or list the grants naming this grantee")] = None,
+    grantee_type: Annotated[str, Query(description="The grantee's type, with `grantee`")] = "user",
+    limit: Annotated[int, Query(ge=1, le=LIST_LIMIT_MAX, description="Grants per page")] = LIST_LIMIT,
+    after: Annotated[Optional[str], Query(description="The last grant id of the page before")] = None,
     auth: AuthContext = Depends(get_auth),
     store_db: Database = Depends(get_store_db),
 ):
-    """List all grants on a resource. Only the creator (or can_admin) may list."""
+    """List grants, one page at a time: those on a resource (`resource_id`), which only its
+    creator or an admin of it may list, or those naming a grantee (`grantee`), each on a resource
+    the caller administers; a caller who administers none of them is refused. Oldest first; when
+    more remain, the `Link` header names the next page (`rel="next"`, its `after`)."""
     if not auth.user_id:
         raise HTTPException(status_code=401, detail="User identification required")
-    await offload_sync(_require_admin, auth, resource_id, store_db)
-    from mantle.db.backend import get_grants_for_collection
-    grants = await offload_sync(get_grants_for_collection, store_db, resource_id)
-    return [_grant_response(g) for g in grants]
+    if bool(resource_id) == bool(grantee):
+        raise HTTPException(status_code=400, detail="Name one of resource_id or grantee")
+    grants = await offload_sync(_grants_to_list, store_db, auth, resource_id, grantee, grantee_type)
+    start = 0
+    if after:
+        ids = [str(g.id) for g in grants]
+        if after not in ids:
+            raise HTTPException(status_code=400, detail="after names no grant in this list")
+        start = ids.index(after) + 1
+    page = grants[start:start + limit]
+    if start + limit < len(grants) and response is not None:
+        by = f"resource_id={resource_id}" if resource_id else f"grantee={grantee}&grantee_type={grantee_type}"
+        response.headers["Link"] = f'</grants?{by}&limit={limit}&after={page[-1].id}>; rel="next"'
+    return [_grant_response(g) for g in page]
 
 
 #: No `responses=` here, and that is the measured answer, and it asks
@@ -736,10 +781,9 @@ async def my_access_endpoint(
     Serves crystal's op-level `requires_grant` gate: the gateway needs to ask "may the CALLER do X
     here", and grant listing alone can't answer it (it's admin-only, and effective access is a
     light-cone computation that must never be re-derived client-side). This delegates to
-    `check_access` — the SAME audited chokepoint every enforcing route uses, so the verdict here can
-    never drift from the verdict at the data path, and each probe is witnessed in the access audit
-    like any other decision. Denial and nonexistence both return allowed=false — no existence
-    oracle."""
+    `check_access` — the same chokepoint every enforcing route uses, so the verdict here can never
+    drift from the verdict at the data path. Denial and nonexistence both return allowed=false — no
+    existence oracle."""
     from mantle.services.dependencies import check_access
     try:
         await offload_sync(check_access, auth, resource_id, action, store_db)

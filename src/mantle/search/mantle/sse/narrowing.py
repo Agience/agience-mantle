@@ -102,6 +102,7 @@ from .tokenizer import bigrams as _stem_bigrams, tokenize
 # local copy would match nothing, on the failure path only. `..custody` holds these two names
 # and nothing else, so naming it costs this arm no dependency.
 from ..custody import MasterKeyMissing
+from . import limit
 
 logger = logging.getLogger(__name__)
 
@@ -305,6 +306,7 @@ class TokenNarrower:
         def lap() -> float:
             now = time.perf_counter()
             took, clock[0] = now - clock[0], now
+            limit.check()       # a search stops here once past its time limit
             return took
 
         laps: Dict[str, float] = {}
@@ -338,6 +340,7 @@ class TokenNarrower:
             pres = self._prefetch_across(opened, stems, is_phrase=is_phrase)
             laps["prefetch"] = lap()
             for principal_id, owner_opened in opened.items():
+                limit.check()   # and between owners, of which a reader may have thousands
                 pre = (pres.get(principal_id) if pres is not None
                        else self._prefetch(principal_id, owner_opened, stems, is_phrase=is_phrase))
                 for artifact_id, cover in self._owner_match(

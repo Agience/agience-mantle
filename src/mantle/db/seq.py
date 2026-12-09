@@ -741,6 +741,9 @@ def reach_moved(cur: sqlite3.Cursor, kind: str, src: Optional[str] = None,
                  1 if origin else 0))
     if gen % 256 == 0:
         cur.execute("DELETE FROM reach_change WHERE gen <= ?", (gen - REACH_LOG_KEEP,))
+    # The writing request's held grants, seeds and verdicts no longer describe the store.
+    from mantle.search.mantle import request_scope
+    request_scope.reach_moved()
 
 
 def vacate(cur: sqlite3.Cursor, origin: Any, *, rows_delta: int = -1) -> None:

@@ -34,6 +34,7 @@ SECRET_NAMES = (
     "inbound_nonce.secret",
     "mantle.private.pem",
     "content.key",
+    "core.key",
     "principal.secret",
     "platform_internal.secret",
     "setup.token",

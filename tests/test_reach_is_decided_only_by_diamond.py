@@ -38,6 +38,7 @@ NAMES = frozenset({
     "get_grants_for_collection",
     "get_active_grants_for_principal_resource",
     "get_active_grants_for_grantee",
+    "get_grants_for_grantee",
     "grants_by_resource",
 })
 
@@ -52,8 +53,10 @@ RESOLVER = frozenset({
 #: Functions that read grants to manage them, never to decide reach: `module::function` ->
 #: (names, reason).
 LISTING = {
-    "mantle/routers/grants_router.py::list_grants_endpoint":
-        ({"get_grants_for_collection"}, "lists a resource's grants for its admin to manage"),
+    "mantle/routers/grants_router.py::_grants_to_list":
+        ({"get_grants_for_collection", "get_grants_for_grantee"},
+         "lists a resource's grants, or a grantee's on the resources the caller administers, "
+         "for that admin to manage"),
     "mantle/services/grant_key_service.py::list_members":
         ({"get_active_grants_for_grantee"}, "lists a key's members for the person who holds it"),
     "mantle/services/grant_key_service.py::authenticate":
@@ -61,10 +64,6 @@ LISTING = {
          "finds a key's own grant by its token; what it reaches is resolved after, by diamond"),
     "mantle/services/grant_service.py::_lookup_active_invite":
         ({"get_active_grants_for_grantee"}, "finds an invite by its claim token"),
-    "mantle/services/grant_store.py::LocalBackend.list_grants_by_principal_resource":
-        ({"get_active_grants_for_principal_resource"}, "the grant store's own listing"),
-    "mantle/services/grant_store.py::LocalBackend.list_grants_by_grantee":
-        ({"get_active_grants_for_grantee"}, "the grant store's own listing"),
     "mantle/services/seed_provisioning/platform_operators.py::_root_at_origin":
         ({"get_active_grants_for_principal_resource"},
          "provisioning makes a grant only where none is held"),
@@ -77,6 +76,9 @@ LISTING = {
         ({"get_grants_for_collection"}, "finds which member an old People card was made for"),
     "mantle/system/people_to_signups.py::_member_grants":
         ({"get_grants_for_collection"}, "lists the grants the pass revokes on an old People card"),
+    "mantle/core/migrate.py::migrate":
+        ({"active_reach_grants"},
+         "copies a person's grants into the core once, collapsed; the core's reach decides after"),
     "mantle/services/work_queue.py::roles_held":
         ({"grants_by_resource"},
          "names the update grants the caller holds on a collection, once visible_of says it reaches it"),

@@ -97,8 +97,9 @@ def test_a_client_lists_the_tools_writes_an_artifact_and_recalls_it(client):
     tools = {t["name"] for t in client.ask("tools/list")["result"]["tools"]}
     assert {"create_artifact", "recall"} <= tools
 
-    made = client.call("create_artifact", {"content": "the vermilionquartz notes from stdio",
-                                           "name": "stdio note"})
+    # Recall reads the title, description and tags, never the body.
+    made = client.call("create_artifact", {"content": "notes from stdio",
+                                           "name": "the vermilionquartz note"})
     made_id = (made.get("structuredContent") or json.loads(_text(made)))["id"]
     found = client.call("recall", {"query_text": "vermilionquartz"})
     assert made_id in json.dumps(found), "recall did not find what the same client wrote"

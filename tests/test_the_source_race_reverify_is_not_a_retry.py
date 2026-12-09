@@ -30,6 +30,18 @@ def test_a_quiet_tree_moves_nothing():
     assert race.files_moved_since(now) == []
 
 
+def test_a_probe_the_suite_writes_while_the_quiet_tree_check_runs_moves_nothing():
+    """B-6852: a probe written into tests/ by a race test on another worker made the quiet-tree check fail."""
+    now = time.time()
+    time.sleep(0.05)
+    probe = pathlib.Path(__file__).parent / f"{race.PROBE}quiet_{_unique()}.py"
+    probe.write_text("x = 1\n", encoding="utf-8")
+    try:
+        assert race.files_moved_since(now) == []
+    finally:
+        probe.unlink(missing_ok=True)
+
+
 def test_a_touched_source_file_is_seen(tmp_path):
     """Proven able to fire, against a real file under a real root — not a stubbed clock."""
     target = race.workspace_root() / "agience-mantle" / "src" / "mantle" / "__init__.py"
@@ -141,7 +153,7 @@ def _unique() -> str:
 def test_a_confirmed_failure_still_fails():
     """Measured by running pytest, not by reading the hook. A test that fails both times must
     still fail the run — otherwise the mechanism converts every real defect into a green suite."""
-    probe = pathlib.Path(__file__).parent / f"_probe_always_fails_{_unique()}.py"
+    probe = pathlib.Path(__file__).parent / f"{race.PROBE}always_fails_{_unique()}.py"
     probe.write_text(
         "def test_always_fails():\n"
         "    assert False, 'planted'\n",
@@ -167,7 +179,7 @@ def test_a_failure_under_a_moving_tree_is_rescued_and_announced():
     fails on its first invocation, passing on its second. It must end green and print RESCUED — a
     rescue that is not announced is the failure mode this exists to avoid.
     """
-    probe = pathlib.Path(__file__).parent / f"_probe_moves_the_tree_{_unique()}.py"
+    probe = pathlib.Path(__file__).parent / f"{race.PROBE}moves_the_tree_{_unique()}.py"
     flag = probe.with_suffix(".flag")
     flag.unlink(missing_ok=True)
     probe.write_text(

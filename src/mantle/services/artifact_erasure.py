@@ -26,9 +26,8 @@ artifact's rows are gone, against the store itself (`ix_v_content_ref`); there i
 count to drift. A blob still named is counted in `kept.shared_blobs`.
 
 What is kept, on purpose, carries no content: the change-feed event (an id and a verb, emitted by
-the caller), the access history (`access_event`: who read which id, when) and the tombstone (the
-row's vacated sequence number, `seq.vacate`, which is how the mesh knows the row was deleted).
-The change feed's earlier rows for the artifact stay in `event_log`, so every cursor still reads
+the caller) and the tombstone (the row's vacated sequence number, `seq.vacate`, which is how the
+mesh knows the row was deleted). The change feed's earlier rows for the artifact stay in `event_log`, so every cursor still reads
 the same sequence, but each one's payload is cut to the artifact's id and root id
 (`_forget_events`): a created or updated descriptor names its version's content address, a hash of
 the plaintext, which would confirm a guessed body.

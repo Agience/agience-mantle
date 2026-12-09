@@ -5,6 +5,26 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- The core (`/core`): one store of nodes, edges and grants that a person's reads, lists, searches and writes go through, with its one-way migration from the current store, `python -m mantle.core.migrate --as PERSON [--dry-run]`, resumable and checked by counts.
+- Every node `/core` answers (a root, a list member, a search hit, a write) names the actions the person holds on it (`allowed_actions`), so a workspace from the roots shows what the person can do in it.
+- `python -m mantle.scripts.grant_census --path LATTICE [--json]` counts a node's grants, read-only: by grantee type, state and effect; the grantees holding the most; duplicates; orphans (a grant whose resource is gone); grants on containers and on members; member grants that the creator's admin grant on the origin container already covers; and the origin containers whose members carry the most grants. Ids show as their first eight characters, and no name or content is read.
+- A node names its identity provider in its protected resource metadata (RFC 9728). `IDP_PROVIDER` names the kind of prism adapter, and `IDP_ORG`, `IDP_AUTHORIZATION_SERVER` and `IDP_ISSUER` describe the provider, as Origin's settings do. The issuer the adapter derives is listed after any other authorization server. A provider the adapter refuses is left out and logged.
+- A token the node's identity provider issues for the node's resource (`MANTLE_URI` as its audience), such as one a gateway in front of its MCP endpoint obtains, is accepted, with the provider's own keys. A token the provider issues for another audience is refused, as is any token on a node with no declared `MANTLE_URI`. An `AGIENCE_TRUSTED_ISSUERS` entry for the same issuer takes precedence.
+- Grant and revoke requests: `POST /grants/requests` files a request for a grant (a role or actions on a resource, for the caller or a person or group they name) or to revoke a grant (`revokes`), by whoever holds something on the resource or holds the grant. It waits in the new `requested` state, conferring nothing, until an admin of the resource approves it (`POST /grants/requests/{id}/approve`: the grant becomes active, narrowed to what the approver holds, or the named grant is revoked and the request `applied`) or an admin or the asker refuses it (`/refuse`: `refused`). Each step is a grant entry in the authority ledger.
+- `GET /grants` lists by grantee as well as by resource: `grantee` (with `grantee_type`, `user` by default) lists the grants naming that grantee on the resources the caller administers, and is refused (403) when the caller administers none of them. Name one of `resource_id` or `grantee` (400 otherwise). A list comes a page at a time, oldest first: `limit` grants (50, at most 200), and `after` a grant id starts the page after it. While more remain, the `Link` header names the next page with `rel="next"`.
+
+### Fixed
+- A key reset (`mantle-init-keys`) into a new store leaves its `.data/` directory 0700 and the server lock 0600 whatever the shell's umask: the lock check, its first write there, made them group-readable (775 and 664) under umask 002.
+- A search has a time limit: 30 seconds from when it is asked, its wait for a search thread included (`MANTLE_SEARCH_LIMIT_S`). Past it the search stops between its stages, or inside the posting read it is in, and `POST /artifacts/recall` answers 503 with `Retry-After`. A search over thousands of collections ran for minutes and held the store reads every other request was waiting on.
+
+## [0.3.6] - 2026-12-07
+
+### Fixed
+- A signed-in request walks the caller's visible set once per action, whatever access paths it takes. Each MCP message is one read: access checks, allowed actions and the oracle's visibility answers reuse one walk and each target's answer, where each built its own walk again. With many grants, an MCP call held a request lane for minutes; every verdict is unchanged, and a grant or link written during the request answers its next check.
+- The authority ledger seed goes on past a row Origin already holds from an ordinary entry, counting it as held at Origin, where it stopped the whole pass and left the rows after it unsent.
+- The authority ledger seed sends an edge whose member Origin has not seen, even when its collection is one Origin holds, so a collection made before the ledger comes into Origin's replica and takes new edges.
+
 ## [0.3.5] - 2026-12-06
 
 ### Fixed
@@ -34,7 +54,10 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 - `MANTLE_AUTHORITY_SERVICE_URI` names an authority service in Origin's place as the node's co-signer and holder of share 2. The ledger and share calls go there by the same contract, signed for audience `authority`, and so do the reach comparison and closing a bootstrap window. Feed entries then verify under the authority manifest's `authority` anchor. Reach verdicts, delegations and people still come from Origin. Unset, nothing changes, and a node with no authority named sends nothing.
 
 ### Changed
+- A recall with a scope and no query text (vector-only, filter-only or fused) reads only the scope: its collections and their members are asked of the light cone and read, not every document the caller can see.
 - A context update from a writer that could not open the artifact's sealed keys (a narrowed delegation, such as a persona writing for the person) keeps the stored sealed blob, so the write's seal merges into it or refuses. Such a writer can no longer erase the title and other sealed keys by writing back the context it read.
+- `services/grant_store.py` is removed: grants are read and written through `db.backend` only.
+- Reading an artifact takes one count of its members; `has_children` is that count above zero, so a read with members asks the containment index once instead of twice.
 - An `X-Agience-Challenge` for a key flagged `requires_nonce` works once: the store spends each valid challenge (`spent_challenge`, kept until its window closes) and a second use is refused 403. A challenge stamped more than 60 seconds ahead of the node's clock is refused. A stamp may carry a random part after the time (`{ts}.{random}`), so two challenges issued in the same second are each good once. `POST /artifacts` no longer checks the challenge a second time: `get_auth` checks it for every route.
 - Raw recall candidates take each artifact's collection from the light-cone resolve and its cell principal from the authorized contexts, so a candidate costs no store read and a larger candidate budget reads no more.
 - Deleting a workspace detaches its members in one write: `remove_artifacts_from_collection` (the store's `delete_members`) unlinks them together and moves the reach generation by one `remove_all` step, so a large workspace no longer pushes held light cones out of the reach log. A held cone that does not hold the workspace is carried over that step; one that holds it is read again.
@@ -61,6 +84,10 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 - One access rule answers listing, search and a collection key. An item linked into a collection by someone who held Share on it now lists and appears in search for that collection's readers, as opening it already did. A deny on a collection holds against everything created under it, whatever each edge carries, and against what is linked into it by an edge that carries the action. It beats every allow.
 - `POST /artifacts` refuses an unknown field with 422 naming it (`extra_forbidden`), as the MCP tools do, instead of answering 201 and dropping it.
 - `mantle-serve` listens on `127.0.0.1` unless `--host` names another address, so a local shard is not reachable from the network by default. `--host 0.0.0.0` listens on every interface, as the default did before.
+
+### Fixed
+
+- A grant that expires while its holder's grants are being read stops authorizing at its expiry. The memo's expiry cap is read before the answer it bounds, so a slow read no longer holds an expired grant for the whole memo TTL.
 
 ### Added
 - `recall` takes `with_links`: each hit carries the typed links its artifact holds, each `{relationship, id}`, with any end the caller may not read left out. With `artifacts`, each artifact read whole carries them too. The MCP `recall` tool takes the same argument.
@@ -91,10 +118,14 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 - A request that takes 5 seconds or more (`MANTLE_SLOW_REQUEST_S`) is logged with its path, its thread lane and how many bulk-lane threads were busy, so a slow call can be read as queueing or as its own work.
 
 ### Removed
+- The `SEED_COLLECTION_SLUGS` setting (and its `platform.seed_collection_slugs` row), which took a value and changed nothing. Seeding reads `INBOX_SEEDS_COLLECTION_SLUG`.
 - `shard/curate.py`, an unused second way to file an artifact into a collection that wrote a `collections` field around access checks and `contains` edges. Membership is the `contains` edge alone.
 
 ### Fixed
 - A file a store write publishes (a note's bytes in the local content tier, an index record) is fsync'd once the store's write lock is released, before the write returns, so a disk slow to flush no longer holds every other write behind it until they answer 503.
+- The mesh demand cache gives no entry to a row this node authored, so its eviction sweep can never shed one.
+- `CONTENT_EDGE_ACCESS_KEY_ID` and `CONTENT_EDGE_SECRET_ACCESS_KEY` take effect after boot: the edge store's credentials come from one place at startup and at every client reset, and a MinIO stack's user is no longer assumed to be `agience` when `MINIO_ROOT_USER` is unset.
+- A link's mask is one rule wherever it is written: a person's link and the operator's restatement of an existing link both conduct the writer's actions less Share and Admin, and nothing without Share.
 - A link made on a narrowed delegation (Crystal's, a persona's, Ember's) conducts nothing, so Origin co-signs it. An owner's drop of their own artifact on their own collection, which Crystal files on its delegation, was answered 403 and filed nothing.
 - An upload's content PUT finishes the upload itself, so an upload whose client never sends `complete` (a reload, a closed tab, a lost answer) no longer stays `uploading`. A finished upload stays finished: a late progress report, `complete` or `failed` answers with the artifact and changes nothing.
 - `HEAD /v2/<name>/blobs/<digest>` and `/manifests/<digest>` answer `Content-Length` from the stored object's size, with nothing read or decrypted, when the local content tier holds the blob; otherwise the blob is read once, as before. OCI ingest reads each blob up to `MANTLE_MAX_CONTENT_BYTES` and refuses a larger one with `BlobTooLarge` (413) naming the cap, and asks the store whether it holds a blob once, without hiding the store's errors.

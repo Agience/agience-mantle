@@ -121,6 +121,17 @@ def test_the_pending_ids_are_what_origin_filters_and_only_those_are_stated(db):
     assert counts["left_out_grantees"] == {"bob": 1}       # g2 is bob's
 
 
+def test_a_collection_origin_has_not_seen_goes_under_one_it_has(db):
+    """W is a collection Origin holds, so it is not listed; C, made before the ledger, and its
+    card are. W->C states only C, so it goes with C->card, and C comes into Origin's replica with
+    its place: every later edge from C is then one Origin can co-sign."""
+    origin = FakeOrigin()
+    counts = ca.cosign(db, origin, "b", only={"C", "card"})
+    sent = sorted(json.loads(k)["dst"] for k in origin.held if json.loads(k)["kind"] == "edge.add")
+    assert sent == ["C", "card"]
+    assert counts["left_out_by_kind"]["edges"] == 0
+
+
 def test_a_member_with_two_creation_edges_goes_with_one(db):
     """A move written before the store kept one creation edge per member."""
     db.graph.add_edges([("W", "card", "contains", {"is_origin": 1})])
@@ -189,10 +200,36 @@ def test_a_malformed_row_is_counted_by_reason_and_the_run_goes_on(db):
 
     class Refusing(FakeOrigin):
         def submit_entry(self, entry, **kw):
-            raise AuthorityRefused(403, "an id the ledger already holds")
+            raise AuthorityRefused(403, "a bootstrap window that lists ids states those ids only")
 
     with pytest.raises(AuthorityRefused):
         ca.cosign(db, Refusing(), "b")
+
+
+def test_a_row_origin_already_holds_is_counted_and_the_run_goes_on(db, monkeypatch):
+    """2026-12-06, every production seed pass: a grant Origin holds from an ordinary entry, with no
+    receipt kept here, is refused as one the ledger already holds. Origin has it, so the run counts
+    it and states the rest, the rows after it in the same call included (Origin ends a call at
+    such a refusal)."""
+    from mantle.clients.origin_key_share_client import AuthorityRefused
+
+    class Holding(FakeOrigin):
+        held_grant = None
+
+        def submit_entry(self, entry, **kw):
+            if entry["kind"] == "grant" and self.held_grant in (None, entry["grant_id"]):
+                self.held_grant = entry["grant_id"]         # the first grant sent, then always
+                raise AuthorityRefused(403, "a grant the ledger already holds is not restated by "
+                                            "a bootstrap")
+            return super().submit_entry(entry, **kw)
+
+    origin = Holding()
+    counts = ca.cosign(db, origin, "b")
+    assert counts["held_at_origin"] == 1 and counts["held_at_origin_by_kind"]["grants"] == 1
+    assert counts["appended"] == 4
+    other = ({"g1", "g2"} - {origin.held_grant}).pop()
+    assert other in {json.loads(k).get("grant_id") for k in origin.held}
+    assert origin.batches == [5, 1]         # the grant after the held one went again
 
 
 def test_entries_go_to_origin_many_to_a_call(db, monkeypatch):

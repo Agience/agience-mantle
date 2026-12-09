@@ -48,12 +48,15 @@ def test_get_instance_namespace_writes_and_returns_uuid(tmp_path, monkeypatch):
     assert ns_a == ns_b
 
 
-def test_get_instance_namespace_rotates_when_unreadable(tmp_path, monkeypatch):
+def test_get_instance_namespace_keeps_an_unreadable_file(tmp_path, monkeypatch):
+    """Every platform id derives from it, so one that does not read is refused, never replaced
+    (B-7080)."""
+    from mantle.services.peer_signing import InstanceNamespaceUnreadable
     monkeypatch.setenv("KEYS_DIR", str(tmp_path))
     (tmp_path / "instance.uuid").write_text("not-a-uuid", encoding="utf-8")
-    ns = loader.get_instance_namespace()
-    assert isinstance(ns, uuid.UUID)
-    assert (tmp_path / "instance.uuid").read_text(encoding="utf-8").strip() == str(ns)
+    with pytest.raises(InstanceNamespaceUnreadable):
+        loader.get_instance_namespace()
+    assert (tmp_path / "instance.uuid").read_text(encoding="utf-8") == "not-a-uuid"
 
 
 def test_derive_uuid_is_deterministic():

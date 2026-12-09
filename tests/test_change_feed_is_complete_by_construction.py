@@ -314,7 +314,7 @@ def _receiver_is_artifact_store(node: ast.expr) -> bool:
 #: whose write sites the table below pins. A directory-wide skip would silently exempt them, and an
 #: exempted write site is indistinguishable from a covered one when you read the table.
 _SUBSTRATE_MODULES = frozenset({
-    "db/__init__.py", "db/access.py", "db/audit.py", "db/constants.py", "db/content_cache.py",
+    "db/__init__.py", "db/access.py", "db/constants.py", "db/content_cache.py",
     "db/content_tier.py", "db/edge.py", "db/plane.py", "db/s3_content.py", "db/schema.py",
     "db/seq.py", "db/typed_fetch.py", "db/vertex.py",
 })

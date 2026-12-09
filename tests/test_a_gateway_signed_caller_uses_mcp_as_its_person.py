@@ -8,13 +8,14 @@ itself in `act.sub` (RFC 8693). Over `/mcp`:
   `GET /mcp` answers 405 because the server opens no stream;
 - every tool runs as the person the gateway named, never as the gateway, so the person's own grants
   decide what it reaches;
-- each tool call is recorded as an observation whose principal is the person and whose actor is the
-  gateway's client;
+- each call of a tool the current store answers (`list_grants`, `claim_next`, ...) is recorded as an
+  observation whose principal is the person and whose actor is the gateway's client; the tools the
+  core answers record none;
 - search (`recall`) and link (`list_links`, `remove_links`) tools are offered;
 - a token from an issuer Mantle does not trust reaches nothing.
 
-The HTTP request goes through the real auth dependency; the tool's REST handler is replaced by one
-that records whom it was called for, since the store is not what this file tests.
+The HTTP request goes through the real auth dependency; the tool dispatch (`_call_tool`) is replaced
+by one that records whom it was called for, since the store is not what this file tests.
 """
 from __future__ import annotations
 
@@ -135,8 +136,12 @@ async def test_a_tool_runs_as_the_person_the_gateway_signed_for_and_is_recorded_
     assert "result" in r.json(), r.json()
     alice = _person("alice")
     assert seen["calls"] == [("recall", alice, alice, AGENT)], "the person, never the gateway"
+    assert seen["observed"] == [], "the core's tools record no observation"
+    r = await _post(token, _call("list_grants", {"resource_id": "a-1"}, req_id=2))
+    assert "result" in r.json(), r.json()
+    assert seen["calls"][-1] == ("list_grants", alice, alice, AGENT)
     [obs] = seen["observed"]
-    assert (obs["principal_id"], obs["actor"], obs["tool"]) == (alice, AGENT, "recall")
+    assert (obs["principal_id"], obs["actor"], obs["tool"]) == (alice, AGENT, "list_grants")
 
 
 @pytest.mark.asyncio

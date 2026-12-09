@@ -30,6 +30,9 @@ A search has a lane of its own (`SEARCH`, `SEARCH_THREADS` threads), whatever la
 held every bulk thread, and a single-artifact read over /mcp waited behind them. On its own lane a search
 never takes a thread another call needs, and while it runs it gives way at its checkpoints to every other
 store call in flight (`_others`), bulk ones included, so a read is not slowed by searches sharing the core.
+A search also has a time limit (`SEARCH_LIMIT_S`), counted from when it is offered to the lane, so time it
+queues for a thread counts. Past it the search stops at its next checkpoint, or inside the SQLite read it is
+in, and raises `SearchTimedOut` (`search.mantle.sse.limit`), which the route answers as a refusal to retry.
 
 The lane is a context variable set by `ThreadLanes`, a pure ASGI middleware, from the path and the scope type,
 before any dependency runs; `offload_sync` reads it. The search index queue already runs on its own thread pool and is not a
@@ -49,12 +52,17 @@ import anyio
 import anyio.to_thread
 from anyio.lowlevel import RunVar
 
+from mantle.search.mantle.sse import limit as _limit
+from mantle.search.mantle.sse.limit import SearchTimedOut  # noqa: F401 — the lane's refusal, named here
+
 #: Paths whose requests run on the bulk lane: machine traffic, not a person waiting on a page.
 BULK_PATHS = ("/mcp",)
 #: Threads on the bulk lane. Small on purpose: it bounds how many bulk calls run at once.
 BULK_THREADS = 4
 #: Threads on the search lane: at most this many searches run at once, and the rest queue.
 SEARCH_THREADS = 2
+#: The longest a search runs, in seconds, from when it is offered to the lane (MANTLE_SEARCH_LIMIT_S).
+SEARCH_LIMIT_S = float(os.getenv("MANTLE_SEARCH_LIMIT_S", "30") or 30)
 #: Websocket paths whose connections run on the events lane.
 EVENTS_PATHS = ("/events",)
 #: Threads on the events lane: handshakes queue on these and never take a default thread.
@@ -143,26 +151,33 @@ def interactive_call():
 
 
 def checkpoint() -> None:
-    """On a search's thread, give way to every other store call in flight; on a bulk call's thread, to the
-    interactive calls in flight. Each wait is at most `YIELD_S`, with the GIL released. Elsewhere a no-op. The
-    caller holds no write transaction."""
+    """On a search's thread, give way to every other store call in flight, and raise `SearchTimedOut` once
+    the search is past its time limit; on a bulk call's thread, give way to the interactive calls in flight.
+    Each wait is at most `YIELD_S`, with the GIL released. Elsewhere a no-op. The caller holds no write
+    transaction."""
     if getattr(_thread, "search", False):
+        _limit.check()
         if not _others_idle.is_set():
             _others_idle.wait(YIELD_S)
     elif getattr(_thread, "bulk", False) and not _idle.is_set():
         _idle.wait(YIELD_S)
 
 
-def search_call(fn):
+def search_call(fn, limit_s: float | None = None):
     """`fn` run as a search: it gives way at every checkpoint to the store calls in flight that are not
-    searches."""
+    searches, and stops once `limit_s` (`SEARCH_LIMIT_S` when None) has passed since this call, the time
+    it queues for a thread included."""
+    deadline = time.monotonic() + (SEARCH_LIMIT_S if limit_s is None else limit_s)
+
     def run(*args):
         _thread.search = True
+        _limit.begin(deadline)
         try:
             checkpoint()
             return fn(*args)
         finally:
             _thread.search = False
+            _limit.end()
     return run
 
 

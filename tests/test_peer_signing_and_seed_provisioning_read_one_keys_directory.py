@@ -61,11 +61,34 @@ def test_seed_file_templates_and_the_authority_manifest_read_the_same_directory(
     assert oidc._read_authority_manifest() == manifest
 
 
-def test_an_unreadable_instance_uuid_is_replaced_in_place(unset_keys_dir):
+def test_an_instance_uuid_that_does_not_read_is_never_replaced(unset_keys_dir, monkeypatch):
+    """Every platform id derives from the namespace, so a read that fails (text that is not a
+    UUID, or an OS error such as running out of file handles) is refused and the file kept: a new
+    namespace would move the system principal, and every type definition with it (B-7080)."""
+    import errno
+    import pathlib
+
+    import pytest
+
     unset_keys_dir.mkdir(parents=True)
-    (unset_keys_dir / "instance.uuid").write_text("not-a-uuid", encoding="utf-8")
+    path = unset_keys_dir / "instance.uuid"
+    path.write_text("not-a-uuid", encoding="utf-8")
+    with pytest.raises(peer_signing.InstanceNamespaceUnreadable):
+        peer_signing.get_instance_namespace()
+    assert path.read_text(encoding="utf-8") == "not-a-uuid"
 
-    ns = peer_signing.get_instance_namespace()
+    kept = "11111111-1111-4111-8111-111111111111"
+    path.write_text(kept, encoding="utf-8")
+    real = pathlib.Path.read_text
 
-    assert (unset_keys_dir / "instance.uuid").read_text(encoding="utf-8").strip() == str(ns)
-    assert loader.get_instance_namespace() == ns
+    def no_handles(self, *a, **k):
+        if self.name == "instance.uuid":
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", no_handles)
+    with pytest.raises(peer_signing.InstanceNamespaceUnreadable, match="Too many open files"):
+        peer_signing.get_instance_namespace()
+    monkeypatch.setattr(pathlib.Path, "read_text", real)
+    assert path.read_text(encoding="utf-8") == kept
+    assert str(loader.get_instance_namespace()) == kept

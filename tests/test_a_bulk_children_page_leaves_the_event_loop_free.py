@@ -1,25 +1,26 @@
 """A bulk children page does its per-row work off the event loop.
 
 The event loop serves every request on the process. The bulk lane's give-way (`services.thread_lanes`) reaches only
-work in worker threads, so per-row work on a page of up to 1000 rows that ran on the loop held every interactive
-request behind it, whatever the lanes did (B-987). An MCP `get_children` names each row, encodes the page, records
-the observation and renders the response: each of those runs in a worker thread.
+work in worker threads, so per-row work on a page of up to 1000 rows that ran on the loop would hold every
+interactive request behind it, whatever the lanes did (B-987). An MCP `get_children` reads its page from the core,
+encodes it and renders the response: each of those runs in a worker thread.
 """
 from __future__ import annotations
 
 import json
+import os
 import threading
 
 from starlette.requests import Request
 
-from mantle.entities.artifact import WORKSPACE_CONTENT_TYPE
+from mantle.core import artifacts as core_artifacts
+from mantle.core import router as core_router
+from mantle.core.service import Core
+from mantle.core.store import Store
 from mantle.routers import mcp_router
-from mantle.services import new_titles
-from mantle.services import workspace_service as ws
-from mantle.services.acting_principal import acting_as
 from mantle.services.dependencies import AuthContext
 
-from .test_there_is_no_promotion_state import USER, real_node
+USER = "user-loop"
 
 
 def _auth():
@@ -33,12 +34,14 @@ def _request(body: bytes):
 
 
 async def test_a_children_page_over_mcp_does_its_row_work_off_the_loop(tmp_path, monkeypatch):
-    db = real_node(tmp_path, monkeypatch)
-    with acting_as(USER, principal_type="user"):
-        col = ws.create_container(db, USER, content_type=WORKSPACE_CONTENT_TYPE, name="Board").id
-        for i in range(3):
-            ws.create_workspace_artifact(db, USER, col, context=json.dumps({"title": "t%d" % i}),
-                                         content="body %d" % i, content_type="text/markdown")
+    secret = os.urandom(32)
+    core = Core(Store(str(tmp_path / "core.db")), lambda: secret)
+    monkeypatch.setattr(core_router, "_core", core)
+    me = core.session(USER)
+    col = me.create(content_type="text/markdown", context={"title": "Board"})["id"]
+    for i in range(3):
+        me.create(content_type="text/markdown", context={"title": "t%d" % i},
+                  content="body %d" % i, parent=col)
 
     loop = threading.get_ident()
     on_loop = []
@@ -52,15 +55,18 @@ async def test_a_children_page_over_mcp_does_its_row_work_off_the_loop(tmp_path,
             return fn(*a, **kw)
         monkeypatch.setattr(owner, attr, run)
 
-    watch(new_titles, "name_as_shown")
-    for attr in ("_jsonable", "_observe", "_as_text"):
+    watch(core_artifacts, "call")
+    for attr in ("_jsonable", "_as_text"):
         watch(mcp_router, attr)
     watch(mcp_router.JSONResponse, "render")
 
     msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
            "params": {"name": "get_children", "arguments": {"artifact_id": col, "limit": 1000}}}
-    with acting_as(USER, principal_type="user"):
-        resp = await mcp_router.mcp_post(_request(json.dumps(msg).encode()), auth=_auth(), store_db=db)
+    try:
+        resp = await mcp_router.mcp_post(_request(json.dumps(msg).encode()), auth=_auth(),
+                                         store_db=None)
+    finally:
+        core.store.close()
 
     out = json.loads(resp.body)["result"]
     assert not out.get("isError"), out

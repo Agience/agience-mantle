@@ -363,11 +363,25 @@ class LightConeResolver:
                 c = None
             if c is not None:
                 return wanted & c.ids
-        from mantle.search.mantle.diamond import Visible
-        allow, deny = self._seeds_near(principal_id, principal_type, wanted, action)
-        if not allow:
-            return set()
-        return Visible(self._db, allow, deny, action).of(wanted)
+        # Inside one request (`one_read`) each target's answer is kept, so the checks of a request
+        # that ask about the same targets walk the cone once between them.
+        from .request_scope import _ONE_READ
+        scope = _ONE_READ.get()
+        known = None if scope is None else scope.setdefault(
+            (id(_store_of(self._db)), "\x00visible_of", principal_id, principal_type, action,
+             group_claims.of(principal_id)), {})
+        todo = wanted if known is None else {t for t in wanted if t not in known}
+        got: Set[str] = set()
+        if todo:
+            from mantle.search.mantle.diamond import Visible
+            allow, deny = self._seeds_near(principal_id, principal_type, todo, action)
+            if allow:
+                got = Visible(self._db, allow, deny, action).of(todo)
+        if known is None:
+            return got
+        for t in todo:
+            known[t] = t in got
+        return {t for t in wanted if known.get(t)}
 
     def _seeds_near(self, principal_id: str, principal_type: str, targets: Set[str],
                     action: str) -> Tuple[FrozenSet[str], FrozenSet[str]]:
@@ -1237,6 +1251,7 @@ def resolve_authorized_scope(
     principal_type: str = "user",
     artifact_predicate: Optional[Callable[[dict], bool]] = None,
     token_lookup: Optional[TokenLookup] = None,
+    scope: Optional[Iterable[str]] = None,
 ) -> AuthorizedScope:
     """Resolve the light cone into both search granularities.
 
@@ -1293,6 +1308,11 @@ def resolve_authorized_scope(
     about custody. The lookup is in fact handed those pairs, so it reads only indexes this
     principal already holds keys for.
 
+    ``scope`` is the collections a caller named (a recall's ``query.scope``). Unlike the filter
+    and the narrowing it narrows ``contexts`` too, and before the token lookup runs: the caller
+    asked for those collections and no others, so no other collection's index is opened and no
+    other collection's artifact is kept. ``None`` or empty means no scope.
+
     ``principal_type`` is the requester's acting-context entity kind. It defaults to
     ``"user"`` because the query call sites are user searches; the SYSTEM principal
     reaches this through the oracle's grant verifier with ``"service"``, and
@@ -1320,15 +1340,39 @@ def resolve_authorized_scope(
     # BEFORE any candidate exists — the lookup is keyed per `(principal, collection)`. See
     # `_custody_contexts`.
     #
-    # Without a `token_lookup` there is nothing to filter and the enumerating route below still
-    # runs. That path answers "everything I may see", which has no smaller form.
+    # Without a `token_lookup` there is nothing to filter. With a scope, the scope's collections
+    # and their members are the candidates, and only they are asked of the light cone
+    # (`_scope_candidates`), so the work follows the scope and not the cone. With neither, the
+    # enumerating route answers "everything I may see", which has no smaller form.
     from .request_scope import one_read
+    allowed = frozenset(str(c) for c in scope) if scope else None
+    predicate = _within(artifact_predicate, allowed)
     with one_read():
         if token_lookup is not None:
-            return _narrowed_scope(store_db, principal_id, lightcone, action, principal_type,
-                                   artifact_predicate, token_lookup)
-        return _enumerated_scope(store_db, principal_id, lightcone, action, principal_type,
-                                 artifact_predicate)
+            found = _narrowed_scope(store_db, principal_id, lightcone, action, principal_type,
+                                    predicate, token_lookup, allowed)
+        else:
+            found = _enumerated_scope(store_db, principal_id, lightcone, action, principal_type,
+                                      predicate, within=allowed)
+    if allowed is None:
+        return found
+    return found._replace(contexts=[(p, c) for p, c in found.contexts if c in allowed])
+
+
+def _within(predicate, allowed):
+    """`predicate` met with membership of a doc's collection in `allowed`; `predicate` itself
+    when `allowed` is None. A scope only narrows: a doc outside it is dropped whatever `predicate`
+    says, and a doc inside it still has to pass `predicate`."""
+    if allowed is None:
+        return predicate
+
+    def _scoped(doc) -> bool:
+        home = _home_of(doc)
+        if home is None or str(home) not in allowed:
+            return False
+        return predicate is None or bool(predicate(doc))
+
+    return _scoped
 
 
 def _home_of(doc) -> Optional[str]:
@@ -1373,7 +1417,7 @@ def _scope_docs(store_db, ids, artifact_predicate, authorized=None, read=None):
 
 
 def _narrowed_scope(store_db, principal_id, lightcone, action, principal_type,
-                    artifact_predicate, token_lookup) -> AuthorizedScope:
+                    artifact_predicate, token_lookup, allowed=None) -> AuthorizedScope:
     """`resolve_authorized_scope` with a token lookup: custody from the resolver, the lookup over
     it, and each candidate checked by the walk `check_access` uses."""
     # Each stage's time goes to the log with the counts (never the query), so a slow search on a
@@ -1391,6 +1435,8 @@ def _narrowed_scope(store_db, principal_id, lightcone, action, principal_type,
     lap("grants")
     contexts = _custody_contexts(store_db, lightcone, principal_id, action, principal_type,
                                  sets=(allow, deny))
+    if allowed is not None:
+        contexts = [(p, c) for p, c in contexts if c in allowed]
     lap("custody")
     if not contexts:
         return AuthorizedScope([], frozenset())
@@ -1454,15 +1500,53 @@ def _narrowed_scope(store_db, principal_id, lightcone, action, principal_type,
     return AuthorizedScope(contexts, frozenset(kept), stamps, homes)
 
 
+def _scope_candidates(store_db, collections) -> Set[str]:
+    """The ids a scope of `collections` can hold: each collection (a root artifact's home is
+    itself), each member of it (every outbound edge's target, the containment
+    `lattice_api.list_collection_artifacts` reads), and the id and root of every doc whose
+    `collection_id` names it, archived or not (the store's collection index), so an artifact that
+    keeps its home after its edge is gone is still a candidate. One hop: a doc in a nested
+    collection has that collection as its home, which is outside the scope unless it is named.
+
+    A read that fails gives nothing from that collection, so an unreadable one under-reaches."""
+    graph = getattr(store_db, "graph", None)
+    listing = getattr(getattr(store_db, "artifacts", None), "list_artifacts", None)
+    out: Set[str] = set()
+    for cid in collections:
+        cid = str(cid)
+        out.add(cid)
+        try:
+            if graph is not None:
+                out.update(str(e["dst"]) for e in graph.edges_of(cid, direction="out") or []
+                           if e.get("dst"))
+            if listing is not None:
+                for doc in listing(collection_id=cid, include_archived=True):
+                    out.update(str(v) for v in (doc.get("id"), doc.get("root_id")) if v)
+        except Exception:  # noqa: BLE001 — an unreadable collection gives no members
+            logger.warning("scope members of %s not read", cid, exc_info=True)
+    return out
+
+
 def _enumerated_scope(store_db, principal_id, lightcone, action, principal_type,
-                      artifact_predicate) -> AuthorizedScope:
+                      artifact_predicate, *, within=None) -> AuthorizedScope:
     """`resolve_authorized_scope` with no token lookup: everything the principal may see, read by
-    the same loop as the narrowed scope (`_scope_docs`)."""
+    the same loop as the narrowed scope (`_scope_docs`). With `within` (a scope's collections),
+    only the scope's candidates are asked of the light cone (`visible_of`) and read, so the work
+    is the scope's size; the answer is the same as the whole cone met with the scope."""
     from .principal import resolve_cell_principal
 
-    authorized = lightcone.resolve(
-        principal_id, action=action, principal_type=principal_type
-    )
+    if within is not None:
+        candidates = _scope_candidates(store_db, within)
+        visible_of = getattr(lightcone, "visible_of", None)
+        if visible_of is not None:
+            authorized = visible_of(principal_id, candidates, action, principal_type=principal_type)
+        else:                                   # a resolver with no targeted read
+            authorized = set(lightcone.resolve(principal_id, action=action,
+                                               principal_type=principal_type)) & candidates
+    else:
+        authorized = lightcone.resolve(
+            principal_id, action=action, principal_type=principal_type
+        )
     if not authorized:
         return AuthorizedScope([], frozenset())
 

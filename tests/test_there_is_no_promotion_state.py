@@ -265,17 +265,6 @@ def _write_seed_card(db, inbox, text, monkeypatch):
     return aid
 
 
-async def _write_mcp_create(db, inbox, text, monkeypatch):
-    from mantle.routers import mcp_router
-    request = Request({"type": "http", "method": "POST", "headers": [], "path": "/mcp"})
-    out = await mcp_router._call_tool(
-        "create_artifact",
-        {"container_id": inbox, "content": text, "content_type": "text/plain",
-         "context": {"content_type": "text/plain"}},
-        auth=_auth(), store_db=db, request=request)
-    return out.get("root_id") or out["id"]
-
-
 WRITE_PATHS = {
     "workspace_create": _write_workspace_create,
     "bulk": _write_bulk,
@@ -283,7 +272,6 @@ WRITE_PATHS = {
     "inbound_webhook": _write_inbound_webhook,
     "identity_upsert": _write_identity_upsert,
     "seed_card": _write_seed_card,
-    "mcp_create_artifact": _write_mcp_create,
 }
 
 
@@ -301,6 +289,36 @@ async def test_every_write_path_writes_live_and_is_found_by_default_recall(db, p
     assert {r.get("state") for r in rows} == {"live"}, [r.get("state") for r in rows]
     assert store.get_current_in_collection(db, inbox, root).state == "live"
     assert root in _recall(db, word), "%s wrote an artifact the default recall does not find" % path
+
+
+async def test_an_mcp_create_on_the_core_writes_live_and_is_found_by_default_recall(
+        tmp_path, monkeypatch):
+    import os
+
+    from mantle.core import router as core_router
+    from mantle.core.service import Core
+    from mantle.core.store import Store
+    from mantle.routers import mcp_router
+
+    secret = os.urandom(32)
+    core = Core(Store(str(tmp_path / "core.db")), lambda: secret)
+    monkeypatch.setattr(core_router, "_core", core)
+    inbox = core.session(USER).create(content_type=WORKSPACE_CONTENT_TYPE,
+                                      context={"title": "Inbox"})["id"]
+    request = Request({"type": "http", "method": "POST", "headers": [], "path": "/mcp"})
+
+    async def call(name, args):
+        return await mcp_router._call_tool(name, args, auth=_auth(), store_db=None,
+                                           request=request)
+    try:
+        made = await call("create_artifact", {
+            "container_id": inbox, "content": "harbour schedule", "content_type": "text/plain",
+            "context": {"title": "zephyrinemcp harbour schedule"}})
+        assert made["state"] == "live"
+        found = await call("recall", {"query_text": "zephyrinemcp"})
+        assert [h["root_id"] for h in found["hits"]] == [made["id"]]
+    finally:
+        core.store.close()
 
 
 async def test_patch_committed_restores_an_archived_artifact(db, monkeypatch):

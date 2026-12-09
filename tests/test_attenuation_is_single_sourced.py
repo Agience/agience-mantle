@@ -222,9 +222,6 @@ ALLOWED = {
         "DESERIALISATION, NOT A DECISION — reads the stored columns back onto the entity. It "
         "must be effect-blind: a deny grant's bits say WHICH actions it denies, so dropping "
         "them here would turn every stored deny into a deny of nothing.",
-    ("services/grant_store.py", "upsert_user_grant", "dict-flag"):
-        "SERIALISATION, NOT A DECISION — marshals a caller-supplied flags dict into the "
-        "upsert's keyword arguments. Nothing is read from a grant and nothing is composed.",
 }
 
 

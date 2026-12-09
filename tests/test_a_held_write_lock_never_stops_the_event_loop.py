@@ -100,34 +100,6 @@ def test_a_publish_from_a_thread_does_not_wait_the_loop_on_a_held_write_lock(sto
     assert [e.name for e in log.read_since("")] == ["artifact.updated"]
 
 
-def test_the_audit_flusher_does_not_wait_the_loop_on_a_held_write_lock(store):
-    from mantle.services import audit_service as audit
-    audit._reset_for_tests()
-    for i in range(3):
-        audit.record_access(principal_id=f"u{i}", artifact_id="art-1",
-                            action="read", result="allowed", context={})
-    _held, release, writer = _hold_the_write_lock(store)
-
-    async def main():
-        t0 = time.monotonic()
-        audit.start_audit_worker(store)
-        await asyncio.sleep(0.1)        # the flusher's first tick runs, and waits on the lock
-        took = time.monotonic() - t0
-        release.set()
-        await asyncio.wait_for(audit.stop_audit_worker(store), 10)
-        return took
-
-    try:
-        took = asyncio.run(main())
-    finally:
-        release.set()
-        writer.join(5)
-        audit._reset_for_tests()
-    assert took < ANSWER_S, f"the loop answered after {took:.1f}s while a writer held the lock"
-    rows = audit.get_artifact_access_log(store, "art-1", limit=10)
-    assert {r["principal_id"] for r in rows} == {"u0", "u1", "u2"}
-
-
 def test_a_loop_that_stops_answering_gets_its_stacks_written_and_the_process_stopped(tmp_path):
     stopped = threading.Event()
     out = open(tmp_path / "stacks.txt", "w+")

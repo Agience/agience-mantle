@@ -344,7 +344,6 @@ OPERATOR_ID: str = os.getenv("AGIENCE_OPERATOR_ID", "")
 
 # -- identity ---------------------------------------------------------------
 AUTHORITY_ISSUER: str = _origin_only(os.getenv("AUTHORITY_ISSUER") or ORIGIN_URI)
-AUTHORITY_DOMAIN: str = _urlparse(AUTHORITY_ISSUER).hostname or "localhost"
 
 #: Did a STORED `branding.origin_uri` row declare the authority? Set by `load_settings_from_db`,
 #: read by `authorization_servers()`. False until then, and False on a node with no store — which
@@ -408,13 +407,11 @@ CONTENT_MULTIPART_PART_URL_EXPIRY: int = 300
 # Nor is a search refresh interval: Mantle's search reads encrypted MANTLE/SSE blobs from the
 # content store directly, so there is no index to make freshly-visible and nothing to time.
 INDEX_QUEUE_MAX_WORKERS: int = 16
-SEED_COLLECTION_SLUGS: list = ["agience-inbox-seeds"]
 
 # -- features / misc --------------------------------------------------------
 BACKEND_LOG_LEVEL: str = "info"
 
 # -- set in Phase 1.5 from key files, never from env ------------------------
-PLATFORM_ENCRYPTION_KEY: str = ""
 INBOUND_NONCE_SECRET: str = ""
 
 
@@ -422,13 +419,11 @@ INBOUND_NONCE_SECRET: str = ""
 #  Phase 1.5: bootstrap settings from key files (after key_manager init)
 # ---------------------------------------------------------------------------
 def load_bootstrap_settings() -> None:
-    """Load the encryption key and inbound nonce secret from key files.
+    """Load the inbound nonce secret from its key file. The encryption key is read where it is
+    used (`prism.trust.key_manager.get_encryption_key`)."""
+    global INBOUND_NONCE_SECRET
+    from prism.trust.key_manager import get_nonce_secret
 
-    """
-    global PLATFORM_ENCRYPTION_KEY, INBOUND_NONCE_SECRET
-    from prism.trust.key_manager import get_encryption_key, get_nonce_secret
-
-    PLATFORM_ENCRYPTION_KEY = get_encryption_key()
     INBOUND_NONCE_SECRET = get_nonce_secret()
 
 
@@ -462,25 +457,19 @@ _SETTINGS_PROVIDER: Optional[Callable[[str], Optional[str]]] = None
 #:
 #: Layering, entire:  env var  >  stored row  >  Phase-1 default.
 #:
-#: Every key here must also EXIST in `DEFAULTS`: a key spelled any other way is invisible to
-#: `get_all_by_category`, so it never appears in the settings UI and an operator has no control
-#: to set the row with.
+#: Every key here must also EXIST in `DEFAULTS`, spelled the same: `settings.get()` answers a key
+#: it has no row or default for with None, so the store never supplies it.
 _SETTING_MAP: dict = {
     "branding.facet_uri": ("FACET_URI", str),
     "branding.origin_uri": ("ORIGIN_URI", str),
     "platform.log_level": ("BACKEND_LOG_LEVEL", lambda v: v.lower()),
     "platform.index_queue_max_workers": ("INDEX_QUEUE_MAX_WORKERS", int),
-    "platform.seed_collection_slugs": ("SEED_COLLECTION_SLUGS", None),
     "storage.content_uri": ("CONTENT_URI", str),
     "storage.content_bucket": ("CONTENT_BUCKET", str),
     "storage.content_download_url_expiry": ("CONTENT_DOWNLOAD_URL_EXPIRY", int),
     "storage.content_upload_url_expiry": ("CONTENT_UPLOAD_URL_EXPIRY", int),
     "storage.content_multipart_part_url_expiry": ("CONTENT_MULTIPART_PART_URL_EXPIRY", int),
 }
-
-#: CSV-list keys need special handling.
-_CSV_LIST_KEYS = {"platform.seed_collection_slugs"}
-
 
 def set_settings_provider(get: Callable[[str], Optional[str]]) -> None:
     """Inject the app's settings getter (key -> value or None). Called at boot, after the app has
@@ -489,18 +478,11 @@ def set_settings_provider(get: Callable[[str], Optional[str]]) -> None:
     _SETTINGS_PROVIDER = get
 
 
-def _csv_list(value: Optional[str]) -> list:
-    if not value:
-        return []
-    return [item.strip() for item in value.split(",") if item.strip()]
-
-
 def load_settings_from_db() -> None:
     """Rebind module-level variables from the settings cache. Call after the cache is loaded."""
-    global FACET_URI, ORIGIN_URI, AUTHORITY_ISSUER, AUTHORITY_DOMAIN
+    global FACET_URI, ORIGIN_URI, AUTHORITY_ISSUER
     global _AUTHORITY_DECLARED_IN_STORE
     global BACKEND_LOG_LEVEL, INDEX_QUEUE_MAX_WORKERS
-    global SEED_COLLECTION_SLUGS
     global CONTENT_URI, CONTENT_BUCKET
     global CONTENT_DOWNLOAD_URL_EXPIRY, CONTENT_UPLOAD_URL_EXPIRY, CONTENT_MULTIPART_PART_URL_EXPIRY
 
@@ -519,9 +501,7 @@ def load_settings_from_db() -> None:
     def _apply(var_name: str, setting_key: str, converter, value) -> None:
         """Assign one setting, converting as the map requires. Both the env and DB paths must
         route through here — a converter on one path only lets the two drift."""
-        if setting_key in _CSV_LIST_KEYS:
-            globals()[var_name] = _csv_list(value)
-        elif converter is not None:
+        if converter is not None:
             try:
                 globals()[var_name] = converter(value)
             except (ValueError, TypeError):
@@ -556,10 +536,6 @@ def load_settings_from_db() -> None:
     # Derived. The issuer is the PUBLIC origin URI (explicit env wins) — NOT the internal ORIGIN_URI
     # used to reach a service, which may carry a path prefix that must never appear in `iss`/`aud`.
     AUTHORITY_ISSUER = _origin_only(os.getenv("AUTHORITY_ISSUER") or ORIGIN_URI)
-    try:
-        AUTHORITY_DOMAIN = _urlparse(AUTHORITY_ISSUER).hostname or "localhost"
-    except ValueError:
-        AUTHORITY_DOMAIN = "localhost"
 
 
 # ---------------------------------------------------------------------------
@@ -670,6 +646,9 @@ def authorization_servers() -> list:
     `/.well-known/oauth-authorization-server`, no `/authorize`, no `/token`, no dynamic client
     registration — so no standards-compliant OAuth flow can complete against it, and a static
     `Authorization` header (see `scripts/dev_mint_token.py`, `mantle-token`) is the supported path.
+
+    The node's identity provider (`identity_provider_issuer`) comes last, after the issuers above
+    and only once, so naming one never moves index 0 away from an issuer already configured.
     """
     external = [
         str(i["issuer"]).rstrip("/")
@@ -677,8 +656,88 @@ def authorization_servers() -> list:
         if isinstance(i, dict) and i.get("issuer")
     ]
     if external:
-        return external
-    if not authority_is_declared():
-        return []
-    fallback = (AUTHORITY_ISSUER or ORIGIN_URI or "").rstrip("/")
-    return [fallback] if fallback else []
+        servers = external
+    elif authority_is_declared() and (AUTHORITY_ISSUER or ORIGIN_URI or "").rstrip("/"):
+        servers = [(AUTHORITY_ISSUER or ORIGIN_URI or "").rstrip("/")]
+    else:
+        servers = []
+    provider = identity_provider_issuer()
+    if provider and provider not in servers:
+        servers.append(provider)
+    return servers
+
+
+def identity_provider_block() -> Optional[dict]:
+    """The node's identity provider as a block for `prism.trust.identity.provider_for`, or None when
+    `IDP_PROVIDER` names no kind.
+
+    `IDP_PROVIDER` is the kind of prism adapter, and `IDP_ORG`, `IDP_AUTHORIZATION_SERVER` and
+    `IDP_ISSUER` are what that adapter turns into the issuer: the same settings, read the same way, as
+    Origin's `auth.idp.*`. They are read when asked, not at import, so a `.env` naming them takes
+    effect. An org given with no scheme is read as https.
+    """
+    kind = (os.getenv("IDP_PROVIDER") or "").strip().lower()
+    if not kind:
+        return None
+    org = (os.getenv("IDP_ORG") or "").strip().rstrip("/")
+    if org and "://" not in org:
+        org = "https://" + org
+    block = {
+        "provider": kind,
+        "org": org,
+        "authorization_server": (os.getenv("IDP_AUTHORIZATION_SERVER") or "").strip(),
+        "issuer": (os.getenv("IDP_ISSUER") or "").strip(),
+    }
+    return {k: v for k, v in block.items() if v}
+
+
+def identity_provider():
+    """The node's identity provider as prism's adapter for its kind builds it
+    (`prism.trust.identity.provider_for`), or None when none is named. A block the adapter refuses,
+    or a prism without the identity contract, gives None and is logged: what this node names or
+    trusts as its provider is only ever one that was resolved."""
+    block = identity_provider_block()
+    if block is None:
+        return None
+    try:
+        from prism.trust.identity import ProviderError, provider_for
+    except ImportError:
+        logging.getLogger(__name__).warning(
+            "IDP_PROVIDER is %r, but the installed prism has no identity contract", block["provider"])
+        return None
+    try:
+        return provider_for(block)
+    except ProviderError as exc:
+        logging.getLogger(__name__).warning("identity provider %r not resolved: %s", block["provider"], exc)
+        return None
+
+
+def identity_provider_issuer() -> str:
+    """The issuer of the node's identity provider (`identity_provider`), or "" when there is none."""
+    provider = identity_provider()
+    return provider.issuer.rstrip("/") if provider is not None else ""
+
+
+def identity_provider_trust() -> Optional[dict]:
+    """The node's identity provider as a trusted-issuer entry (the shape of an
+    `AGIENCE_TRUSTED_ISSUERS` item), or None.
+
+    Its audience is this node's resource, the declared `MANTLE_URI` its protected resource metadata
+    names: a token the provider (or a gateway it fronts) issues for this MCP resource is accepted, and
+    one issued for any other audience is not. A node with no declared `MANTLE_URI` has no resource to
+    bind, so it trusts no token from the provider, and says so. Its keys are the provider's own (an
+    inline JWKS, a JWKS URI, or discovery from the issuer)."""
+    provider = identity_provider()
+    if provider is None:
+        return None
+    resource = declared_public_uri()
+    if not resource:
+        logging.getLogger(__name__).warning(
+            "identity provider %s: no MANTLE_URI is declared, so no token from it is trusted",
+            provider.issuer)
+        return None
+    # The issuer exactly as the provider gives it: a token's `iss` is matched to it character for
+    # character.
+    entry = {"issuer": provider.issuer, "audience": resource,
+             "jwks_uri": provider.jwks_uri, "jwks": provider.jwks, "namespace": provider.namespace}
+    return {k: v for k, v in entry.items() if v}

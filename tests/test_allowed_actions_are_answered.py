@@ -33,17 +33,6 @@ def test_a_deny_leaves_nothing():
         assert allowed_actions(_user(), "a-1", db) == []
 
 
-def test_asking_is_not_recorded_as_an_access():
-    db = _lattice_with({"_key": "a-1", "root_id": "a-1"})
-    grants = _grants_side_effect({"a-1": [_make_grant("a-1", "read")]})
-    with patch(_STORE_GRANTS, side_effect=grants), patch(_STORE_PARENT, return_value=None), \
-            patch("mantle.services.audit_service.record_access") as rec:
-        allowed_actions(_user(), "a-1", db)
-        assert not rec.called
-        dependencies.check_access(_user(), "a-1", "read", db)
-        assert rec.called
-
-
 def _calls(name, fn):
     tree = ast.parse(io.open(artifacts_router.__file__, encoding="utf-8").read())
     [node] = [n for n in ast.walk(tree)

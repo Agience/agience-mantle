@@ -80,6 +80,35 @@ def _emit_event(collection_id: str, name: str, payload: dict, *, actor_id: Optio
         logger.debug("event bus emit failed", exc_info=True)
 
 
+def _deleted(artifact_id: str, doc: Any = None) -> dict:
+    """The payload of an `artifact.deleted` event: the id, with the type and creator of the doc
+    that went.
+
+    A delete is announced after the doc is gone, so the service reads them from the doc it held
+    before the delete. A subscriber that filters the feed by type, or keeps a record per creator,
+    then sees the deletes of the artifacts it saw made. A doc the service never read leaves them
+    out."""
+    if doc is not None and not isinstance(doc, dict):
+        doc = doc.to_dict() if hasattr(doc, "to_dict") else vars(doc)
+    doc = doc or {}
+    content_type = doc.get("content_type")
+    if content_type is None:
+        ctx = doc.get("context")
+        if isinstance(ctx, str):
+            try:
+                ctx = json.loads(ctx)
+            except ValueError:
+                ctx = None
+        if isinstance(ctx, dict):
+            content_type = ctx.get("content_type")
+    payload = {"artifact_id": artifact_id}
+    if content_type:
+        payload["content_type"] = content_type
+    if doc.get("created_by"):
+        payload["created_by"] = doc["created_by"]
+    return payload
+
+
 # ---------------------------------------------------------------------------
 # Workspace (= collection) CRUD
 # ---------------------------------------------------------------------------
@@ -560,7 +589,7 @@ def _delete_or_detach_members(
     # Members evicted from this container are unlinked together after the loop, in one write and
     # one reach step (`remove_artifacts_from_collection`); each is announced after that write.
     evict: List[str] = []
-    announce: List[str] = []
+    announce: List[Tuple[str, dict]] = []
     for row in rows:
         art_id = row.get("id")
         root_id = row.get("root_id") or art_id
@@ -596,18 +625,18 @@ def _delete_or_detach_members(
                 _erasure.add_counts(erased, erase_artifact(db, root_id, collection_id=container_id,
                                                            settle=False))
                 destroyed += 1
-                _emit_event(container_id, "artifact.deleted", {"artifact_id": root_id},
+                _emit_event(container_id, "artifact.deleted", _deleted(root_id, row),
                             actor_id=user_id)
                 continue
         else:
             evict.append(root_id)
             detached += 1
-        announce.append(root_id)
+        announce.append((root_id, row))
 
     if evict:
         store.remove_artifacts_from_collection(db, container_id, evict)
-    for root_id in announce:
-        _emit_event(container_id, "artifact.deleted", {"artifact_id": root_id},
+    for root_id, row in announce:
+        _emit_event(container_id, "artifact.deleted", _deleted(root_id, row),
                     actor_id=user_id)
 
     erased["destroyed"]["members"] = destroyed
@@ -635,7 +664,7 @@ def delete_workspace(
     Each emit follows the write it announces, so nothing is announced that did not happen, and
     `_emit_event` swallows its own failures — a feed that cannot be written to must not leave a
     workspace half-deleted."""
-    get_workspace(db, user_id, workspace_id, required="delete")
+    workspace = get_workspace(db, user_id, workspace_id, required="delete")
 
     rows = store.list_collection_artifacts(db, workspace_id, include_archived=True)
     counts = _delete_or_detach_members(db, workspace_id, user_id, rows, cascade=cascade,
@@ -647,7 +676,7 @@ def delete_workspace(
     _erasure.settle_store(db)
     # The container itself. A subscriber watching it learns the subscription's subject is gone,
     # rather than going quiet and looking merely idle.
-    _emit_event(workspace_id, "artifact.deleted", {"artifact_id": workspace_id},
+    _emit_event(workspace_id, "artifact.deleted", _deleted(workspace_id, workspace),
                 actor_id=user_id)
     return counts
 
@@ -2210,7 +2239,8 @@ def delete_artifact(
                         erase_artifact(db, artifact_id, collection_id=workspace_id, settle=False))
     _erasure.settle_store(db)
 
-    _emit_event(workspace_id, "artifact.deleted", {"artifact_id": artifact_id}, actor_id=user_id)
+    _emit_event(workspace_id, "artifact.deleted", _deleted(artifact_id, artifact),
+                actor_id=user_id)
     return counts
 
 
@@ -2368,7 +2398,8 @@ def remove_artifact_from_container(
                            "scoped there can still return it", root_id, container_id,
                            exc_info=True)
 
-    _emit_event(container_id, "artifact.deleted", {"artifact_id": artifact_id}, actor_id=user_id)
+    _emit_event(container_id, "artifact.deleted", _deleted(artifact_id, artifact or local),
+                actor_id=user_id)
     return artifact or ArtifactEntity(id=root_id, root_id=root_id)
 
 

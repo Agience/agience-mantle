@@ -18,6 +18,7 @@ import base64
 from mantle import config
 #: `cas/` — the one content-address prefix, imported rather than respelled.
 from mantle.db.constants import CAS_PREFIX
+from mantle.db.seq import StoreBusy
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +45,27 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 # Edge store: browser-visible origin. MinIO in local/self-host deployments.
 _EDGE_BUCKET = os.getenv("CONTENT_EDGE_BUCKET") or config.CONTENT_BUCKET
-_EDGE_ACCESS_KEY_ID = os.getenv("CONTENT_EDGE_ACCESS_KEY_ID") or os.getenv("CONTENT_ROOT_USER")
-_EDGE_SECRET_ACCESS_KEY = os.getenv("CONTENT_EDGE_SECRET_ACCESS_KEY") or os.getenv("CONTENT_ROOT_PASSWORD")
+
+
+def _edge_credentials() -> Tuple[Optional[str], Optional[str]]:
+    """The edge store's access key id and secret, the one answer for import and for
+    `reinit_edge_clients`. `CONTENT_EDGE_ACCESS_KEY_ID` and `CONTENT_EDGE_SECRET_ACCESS_KEY` win;
+    else the MinIO stack's own: `MINIO_ROOT_USER` or `CONTENT_ROOT_USER` for the id, and the
+    MinIO password from the key files (`prism.trust.key_manager.get_minio_pass`) or
+    `CONTENT_ROOT_PASSWORD` for the secret. An unset id stays unset."""
+    access = (os.getenv("CONTENT_EDGE_ACCESS_KEY_ID") or os.getenv("MINIO_ROOT_USER")
+              or os.getenv("CONTENT_ROOT_USER"))
+    secret = os.getenv("CONTENT_EDGE_SECRET_ACCESS_KEY")
+    if not secret:
+        try:
+            from prism.trust.key_manager import get_minio_pass
+            secret = get_minio_pass()
+        except (ImportError, RuntimeError):
+            secret = os.getenv("CONTENT_ROOT_PASSWORD")
+    return access or None, secret or None
+
+
+_EDGE_ACCESS_KEY_ID, _EDGE_SECRET_ACCESS_KEY = _edge_credentials()
 _EDGE_REGION = os.getenv("CONTENT_EDGE_REGION") or "us-east-1"
 _EDGE_ENDPOINT_URL_INTERNAL = (
     os.getenv("CONTENT_EDGE_ENDPOINT_URL_INTERNAL")
@@ -174,19 +194,21 @@ _CORS_UNSUPPORTED: bool = False
 
 
 def reinit_edge_clients() -> None:
-    """Re-create edge S3 clients using credentials from key_manager and current config.
+    """Re-create edge S3 clients with `_edge_credentials()` and the current config.
 
     Called at startup after key initialization, and again after platform settings are
     loaded from the DB, so the endpoint URL and credentials always reflect the live
     config rather than the module-level env-var snapshot.
     """
     global _s3_edge_internal, _s3_edge_public, _s3_edge_server, _BUCKET_CHECKED, _CORS_APPLIED, _CORS_UNSUPPORTED
-    try:
-        from prism.trust.key_manager import get_minio_pass
-        secret_key = get_minio_pass()
-    except RuntimeError:
+    global _EDGE_ACCESS_KEY_ID, _EDGE_SECRET_ACCESS_KEY
+    access_key, secret_key = _edge_credentials()
+    if not secret_key:
         return
-    access_key = os.getenv("MINIO_ROOT_USER") or os.getenv("CONTENT_ROOT_USER") or "agience"
+    if not access_key:
+        logger.warning("the edge store has a secret but no access key id: set "
+                       "CONTENT_EDGE_ACCESS_KEY_ID (or MINIO_ROOT_USER for a MinIO stack)")
+    _EDGE_ACCESS_KEY_ID, _EDGE_SECRET_ACCESS_KEY = access_key, secret_key
 
     # Use explicit env-var overrides first; fall back to config.CONTENT_URI so that
     # the endpoint is always populated after load_settings_from_db() runs.
@@ -366,18 +388,15 @@ _LOCAL_TIER_ABSENT_LOGGED = False
 
 
 def _lattice_root_and_keys() -> Tuple[Path, Path]:
-    """`(<store root>, <keys dir>)`, resolved exactly as `db.backend.content_handle` resolves them.
+    """`(<store root>, <service keys dir>)`, from `db.backend`, which `content_handle` reads too.
 
-    Both defaults come from `config` (`DEFAULT_LATTICE_PATH` is re-exported through
-    `db.lattice_api`, which is where `db.backend` reads it), so this never recomputes what
-    `AGIENCE_BASE_DIR` means — it reads the value the rest of the node is using. A node that moves
-    its store with `MANTLE_LATTICE_PATH` moves its CAS with it, in one place.
+    The keys directory is `KEYS_DIR`, else `<store root>/keys`. It is not necessarily where
+    `content.key` is: that is `db.backend.content_keys_dir()`. A node that moves its store with
+    `MANTLE_LATTICE_PATH` moves its CAS with it, in one place.
     """
-    from mantle.db import lattice_api as _lattice
-    db_path = Path(os.path.abspath(os.path.expanduser(
-        os.getenv("MANTLE_LATTICE_PATH", str(_lattice.DEFAULT_LATTICE_PATH)))))
-    root = db_path.parent
-    return root, Path(os.getenv("KEYS_DIR") or (root / "keys"))
+    from mantle.db import backend as _backend
+    _db_path, root, keys_dir = _backend.store_dirs()
+    return root, keys_dir
 
 
 def _bootstrap_local_content() -> None:
@@ -390,12 +409,18 @@ def _bootstrap_local_content() -> None:
     directory. An absent keys dir means the volume is not mounted, and minting a key into a fresh
     directory is how a node silently partitions itself from content it already holds. Reads never
     come through here: a read that finds no key has a configuration fault and must say so.
+
+    A key is minted only when `db.backend.content_keys_dir()` finds none. A `content.key` beside
+    the store, with none in `KEYS_DIR`, is the key the tier opens with; minting a second one into
+    `KEYS_DIR` would take precedence over it at the next start and leave the CAS unreadable.
     """
     root, keys_dir = _lattice_root_and_keys()
     if not keys_dir.is_dir():
         return
-    from mantle.shard.content import _content_key
-    _content_key(keys_dir, create=True)
+    from mantle.db.backend import content_keys_dir
+    if content_keys_dir() is None:
+        from mantle.shard.content import _content_key
+        _content_key(keys_dir, create=True)
     (root / "cas").mkdir(parents=True, exist_ok=True)
 
 
@@ -591,6 +616,8 @@ def put_bytes_encrypted(content_key: str, data: bytes, content_type: str,
                 owner_id, data, collection_id=collection_id, creator_id=creator_id)
         except OverflowError:
             raise                      # the cipher's own size bound — surfaced, not relabelled
+        except StoreBusy:
+            raise                      # the key's write waited out the lock: 503, sent again later
         except Exception as exc:
             logger.error(
                 "content encryption failed for %s — refusing to store plaintext",

@@ -1,10 +1,10 @@
 """`/mcp` — Model Context Protocol over Streamable HTTP.
 
-The load-bearing test here is `test_mcp_dispatches_into_the_same_handler_as_rest`. MCP is a second
-entry point onto the store, and the failure that matters is not a malformed JSON-RPC envelope — it
-is a second door that reaches further than the first. Every tool must dispatch into the REST handler
-that owns the operation, carrying the same `AuthContext`, so the light-cone decides once. A tool
-that ran its own query would pass every protocol test in this file and still be a bypass.
+MCP is a second entry point onto the store, and the failure that matters is not a malformed
+JSON-RPC envelope — it is a second door that reaches further than the first. The tools a client
+pages, reads and writes with (`core.artifacts.TOOLS`) answer from the core as the caller's person,
+held to what that person reaches; every other tool dispatches into the REST handler that owns the
+operation, carrying the same `AuthContext`, so the light cone decides once.
 
 The rest of the file pins the protocol edges that clients actually trip on: notifications must get
 no response body, a failed tool is a result with `isError` rather than a JSON-RPC error, and the
@@ -12,6 +12,7 @@ absent GET stream must refuse rather than hang.
 """
 from __future__ import annotations
 
+import os
 from unittest.mock import patch
 
 import pytest
@@ -65,109 +66,92 @@ async def test_unknown_method_is_a_jsonrpc_error(client):
 
 
 # ── the rule: one authorization path ──────────────────────────────────────────────────────────
+@pytest.fixture
+def core(tmp_path, monkeypatch):
+    """A core of its own, holding one note of the caller's (`user-123`) and one of another
+    person's."""
+    from mantle.core import router as core_router
+    from mantle.core.service import Core
+    from mantle.core.store import Store
+
+    secret = os.urandom(32)
+    made = Core(Store(str(tmp_path / "core.db")), lambda: secret)
+    monkeypatch.setattr(core_router, "_core", made)
+    mine = made.session("user-123").create(content_type="text/markdown",
+                                           context={"title": "mine"})["id"]
+    theirs = made.session("user-456").create(content_type="text/markdown",
+                                             context={"title": "theirs"})["id"]
+    yield made, mine, theirs
+    made.store.close()
+
+
 @pytest.mark.anyio
-async def test_mcp_dispatches_into_the_same_handler_as_rest(client):
-    """Patching the handler and asserting it was reached proves the dispatch is real. A tool that
-    talks to the store directly instead of the REST handler fails this test."""
-    with patch("mantle.routers.artifacts_router.read_artifact") as handler:
+async def test_a_core_tool_answers_as_the_callers_person_and_reaches_nothing_further(client, core):
+    """The caller's own note is read; another person's is a 404, as a note that does not exist
+    is."""
+    _, mine, theirs = core
+    got = (await client.post("/mcp", json=_rpc(
+        "tools/call", {"name": "get_artifact", "arguments": {"artifact_id": mine}}))).json()
+    assert got["result"]["structuredContent"]["name"] == "mine"
+    for missing in (theirs, "no-such-note"):
+        refused = (await client.post("/mcp", json=_rpc(
+            "tools/call", {"name": "get_artifact", "arguments": {"artifact_id": missing}}))).json()
+        assert refused["result"]["isError"] is True
+        assert refused["result"]["content"][0]["text"].startswith("404")
+
+
+@pytest.mark.anyio
+async def test_delete_artifact_erases_the_callers_note_on_the_core(client, core):
+    made, mine, _ = core
+    r = await client.post("/mcp", json=_rpc(
+        "tools/call", {"name": "delete_artifact", "arguments": {"artifact_id": mine}}))
+    assert r.json()["result"]["structuredContent"] == {"id": mine, "deleted": True}
+    from mantle.core.service import NotFound
+    with pytest.raises(NotFound):
+        made.session("user-123").read(mine)
+
+
+@pytest.mark.anyio
+async def test_a_tool_on_the_current_store_dispatches_into_the_same_handler_as_rest(client):
+    """Patching the handler and asserting it was reached proves the dispatch is real."""
+    with patch("mantle.routers.grants_router.list_grants_endpoint") as handler:
         async def _ok(**kwargs):
-            return {"id": kwargs["artifact_id"], "content_type": "text/plain"}
+            return {"items": []}
         handler.side_effect = _ok
         r = await client.post("/mcp", json=_rpc(
-            "tools/call", {"name": "get_artifact", "arguments": {"artifact_id": "art-1"}}))
+            "tools/call", {"name": "list_grants", "arguments": {"resource_id": "art-1"}}))
 
     assert r.status_code == 200
-    assert handler.called, "get_artifact did not reach the REST handler — MCP has its own query path"
+    assert handler.called, "list_grants did not reach the REST handler"
+    assert handler.call_args.kwargs["resource_id"] == "art-1"
     # and the caller's identity was handed through rather than re-derived
-    assert "auth" in handler.call_args.kwargs
-    assert handler.call_args.kwargs["auth"].principal_id == "user-123"
-
-
-@pytest.mark.anyio
-async def test_update_artifact_dispatches_into_the_same_handler_as_rest(client):
-    with patch("mantle.routers.artifacts_router.update_artifact") as handler:
-        async def _ok(**kwargs):
-            return {"id": kwargs["artifact_id"], "name": kwargs["body"].name}
-        handler.side_effect = _ok
-        r = await client.post("/mcp", json=_rpc(
-            "tools/call",
-            {"name": "update_artifact", "arguments": {"artifact_id": "art-1", "name": "renamed"}}))
-
-    assert r.status_code == 200
-    assert handler.called, "update_artifact did not reach the REST handler"
-    assert handler.call_args.kwargs["artifact_id"] == "art-1"
-    assert handler.call_args.kwargs["body"].name == "renamed"
-    assert handler.call_args.kwargs["auth"].principal_id == "user-123"
-
-
-@pytest.mark.anyio
-async def test_delete_artifact_dispatches_into_the_same_handler_as_rest(client):
-    with patch("mantle.routers.artifacts_router.delete_artifact") as handler:
-        async def _ok(**kwargs):
-            return {"id": kwargs["artifact_id"], "deleted": True}
-        handler.side_effect = _ok
-        r = await client.post("/mcp", json=_rpc(
-            "tools/call", {"name": "delete_artifact", "arguments": {"artifact_id": "art-1"}}))
-
-    assert r.status_code == 200
-    assert handler.called, "delete_artifact did not reach the REST handler"
-    assert handler.call_args.kwargs["artifact_id"] == "art-1"
-    assert handler.call_args.kwargs["auth"].principal_id == "user-123"
-    assert handler.call_args.kwargs["cascade"] is False, (
-        "cascade must default to False when the tool call omits it"
-    )
-
-
-@pytest.mark.anyio
-async def test_delete_artifact_forwards_cascade_true(client):
-    with patch("mantle.routers.artifacts_router.delete_artifact") as handler:
-        async def _ok(**kwargs):
-            return {"id": kwargs["artifact_id"], "deleted": True}
-        handler.side_effect = _ok
-        r = await client.post("/mcp", json=_rpc(
-            "tools/call",
-            {"name": "delete_artifact", "arguments": {"artifact_id": "art-1", "cascade": True}}))
-
-    assert r.status_code == 200
-    assert handler.call_args.kwargs["cascade"] is True
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("given, passed", [(None, "live"), ("live", "live"), ("archived", "archived")])
-async def test_get_children_forwards_state(client, given, passed):
-    with patch("mantle.routers.artifacts_router.list_children") as handler:
-        async def _ok(**kwargs):
-            return {"items": [], "has_more": False}
-        handler.side_effect = _ok
-        args = {"artifact_id": "box-1"}
-        if given:
-            args["state"] = given
-        r = await client.post("/mcp", json=_rpc("tools/call", {"name": "get_children", "arguments": args}))
-
-    assert r.status_code == 200
-    assert handler.call_args.kwargs["state"] == passed
     assert handler.call_args.kwargs["auth"].principal_id == "user-123"
 
 
 @pytest.mark.anyio
 async def test_every_tool_reaches_a_handler(client):
-    """No tool may be advertised without a handler behind it — the manifest-vs-implementation gap."""
+    """No tool may be advertised without a handler behind it — the manifest-vs-implementation gap.
+    A core tool's branch is in `core.artifacts.call`; every other tool's is in `_call_tool`."""
+    from mantle.core import artifacts as core_artifacts
     from mantle.routers import mcp_router as mcp
     import inspect
-    src = inspect.getsource(mcp._call_tool)
+    on_core = inspect.getsource(core_artifacts.call)
+    on_store = inspect.getsource(mcp._call_tool)
     for name in (t["name"] for t in mcp.TOOLS):
+        src = on_core if name in core_artifacts.TOOLS else on_store
         assert f'name == "{name}"' in src, f"{name} is advertised but has no dispatch branch"
 
 
 # ── tool results ──────────────────────────────────────────────────────────────────────────────
 @pytest.mark.anyio
-async def test_a_failing_tool_is_a_result_with_isError_not_a_protocol_error(client):
+async def test_a_failing_tool_is_a_result_with_isError_not_a_protocol_error(client, core):
     """A tool that raises must come back as a result the model can read and adapt to.
 
     Returning a JSON-RPC error instead hides the reason from the model and reads as a broken
     server rather than a failed call."""
-    with patch("mantle.routers.artifacts_router.read_artifact") as handler:
-        handler.side_effect = RuntimeError("store unavailable")
+    def _down(*_a, **_k):
+        raise RuntimeError("store unavailable")
+    with patch("mantle.core.artifacts.call", side_effect=_down):
         r = await client.post("/mcp", json=_rpc(
             "tools/call", {"name": "get_artifact", "arguments": {"artifact_id": "x"}}))
 

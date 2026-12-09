@@ -127,7 +127,17 @@ class OidcVerifier:
     _MIN_REFRESH_INTERVAL_S = 10.0
 
     def __init__(self, trusted_issuers: Optional[list] = None) -> None:
-        issuers = trusted_issuers if trusted_issuers is not None else getattr(config, "TRUSTED_ISSUERS", [])
+        if trusted_issuers is not None:
+            issuers = trusted_issuers
+        else:
+            issuers = list(getattr(config, "TRUSTED_ISSUERS", []) or [])
+            # The node's identity provider, through prism's provider contract, is one more
+            # configured external issuer, bound to this node's resource as its audience
+            # (`config.identity_provider_trust`). An explicit AGIENCE_TRUSTED_ISSUERS entry for
+            # the same issuer wins.
+            provider = config.identity_provider_trust()
+            if provider and provider["issuer"] not in {d.get("issuer") for d in issuers if isinstance(d, dict)}:
+                issuers.append(provider)
         # Env-sourced external issuers (AGIENCE_TRUSTED_ISSUERS) — the bootstrap seed.
         self._env_issuers: list = [
             d for d in (issuers or []) if isinstance(d, dict) and d.get("issuer")

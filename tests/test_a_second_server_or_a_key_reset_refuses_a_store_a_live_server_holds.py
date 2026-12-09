@@ -81,6 +81,24 @@ def test_a_key_reset_with_no_server_running_writes_the_keyset(tmp_path, monkeypa
     assert any(keys.iterdir())
 
 
+@pytest.mark.skipif(os.name == "nt", reason="file modes are POSIX")
+def test_a_key_reset_s_lock_check_leaves_the_store_owner_only_under_any_umask(tmp_path, monkeypatch):
+    """The lock check is the first write into a new store, before the keys: its directory is 0700
+    and the lock 0600 even under a shell umask of 002."""
+    from mantle.scripts import dev_init_keys
+
+    store = tmp_path / "shard" / ".data"
+    monkeypatch.setenv("MANTLE_SERVER_LOCK_PATH", str(store / "mantle-lattice.db.server.lock"))
+    monkeypatch.setattr("mantle.config.load_env", lambda *a, **k: None)
+    before = os.umask(0o002)
+    try:
+        assert dev_init_keys.main(["--keys-dir", str(store / "keys"), "--issuer", "http://node.test"]) == 0
+    finally:
+        os.umask(before)
+    assert store.stat().st_mode & 0o777 == 0o700
+    assert (store / "mantle-lattice.db.server.lock").stat().st_mode & 0o777 == 0o600
+
+
 def test_mantle_serve_holds_the_lock_itself_and_names_itself_to_its_workers(tmp_path, monkeypatch):
     pytest.importorskip("uvicorn")
     from mantle.scripts import serve

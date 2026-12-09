@@ -883,6 +883,18 @@ def enforce_job_reach_routes(auth: "AuthContext", request: Optional[Request]) ->
                         "was granted")
 
 
+def reach_seeds(action: str, reach: tuple, actions: Optional[frozenset] = None,
+                by: Optional[dict] = None) -> frozenset:
+    """The ids of `reach` a credential's `action` starts from: none for an action a reach never
+    conducts (`JOB_REACH_ACTIONS`) or one `actions` leaves out, and of the rest those `by` lets
+    conduct it. One rule for the current store and the core (`mantle.core.reach`)."""
+    if action not in JOB_REACH_ACTIONS or not reach:
+        return frozenset()
+    if actions is not None and action not in actions:
+        return frozenset()
+    return frozenset(str(r) for r in reach if r and (by is None or action in by.get(r, ())))
+
+
 def within_job_reach(store_db: Database, artifact_id: str, action: str, doc: dict,
                      reach: tuple, actions: Optional[frozenset] = None,
                      by: Optional[dict] = None, memo: Optional[dict] = None) -> bool:
@@ -891,11 +903,7 @@ def within_job_reach(store_db: Database, artifact_id: str, action: str, doc: dic
     cone exactly as a grant over those ids would be. `actions`, when given (`reach_actions`),
     narrows what the reach conducts further, and `by` (`reach_by`) what each id in it conducts.
     `memo` is the request's, keeping one walk per reach and action across a page."""
-    if action not in JOB_REACH_ACTIONS or not reach:
-        return False
-    if actions is not None and action not in actions:
-        return False
-    seeds = frozenset(str(r) for r in reach if r and (by is None or action in by.get(r, ())))
+    seeds = reach_seeds(action, reach, actions, by)
     if not seeds:
         return False
     from mantle.search.mantle.diamond import Reach
@@ -1561,12 +1569,8 @@ def check_access(
     *,
     read_memo: Optional[Dict[str, dict]] = None,
     consult_origin: bool = True,
-    witness: bool = True,
 ) -> GrantEntity:
     """Verify *auth* has permission to perform *action* on *artifact_id*.
-
-    ``witness=False`` asks without recording: `allowed_actions` uses it to say what the caller may
-    do, which is not an access. Every access still goes through the witnessed call.
 
     ``consult_origin=False`` decides by the store's co-signed grants alone, for a principal this
     request holds no credential of (a persona whose own Read a credential's use needs); the store
@@ -1622,43 +1626,6 @@ def check_access(
     if is_key and not auth.grants:
         raise HTTPException(status_code=404, detail="Not found")
 
-    # --- Access-audit "force": witness this authorization decision (allow or deny) ---
-    # Emitted here in the authz layer so auditability is a property of access itself.
-    # Wrapped so a failure in the audit path can NEVER deny or break legitimate access.
-    _audit_ctx = {
-        "via": auth.principal_type,
-        "principal_id": auth.principal_id or None,
-        "grant_key_id": auth.grant_key_id,
-        "tenant": auth.authority,
-        # WHICH machine acted for this subject, when one did — the OAuth client id for an
-        # `mcp_client`, the acting server for a delegation. `principal_id` above records
-        # only whose authority was used, and for both of those principal types that is a
-        # person who was not the one making the call. Recorded, never consulted: the
-        # decision below is made against the subject's grants alone.
-        "actor": auth.actor,
-    }
-
-    def _witness(result: str, reason: Optional[str] = None) -> None:
-        if not witness:
-            return
-        try:
-            from mantle.services import audit_service
-            ctx = dict(_audit_ctx)
-            if reason:
-                ctx["reason"] = reason
-            audit_service.record_access(
-                # A key acts on its own behalf, not the issuer's. Attributing its
-                # actions to the issuing user would make the audit log say a person
-                # did something a detached credential did.
-                principal_id=auth.user_id or auth.principal_id,
-                artifact_id=artifact_id,
-                action=action,
-                result=result,
-                context=ctx,
-            )
-        except Exception:  # auditing must never break access
-            logger.debug("access witness failed", exc_info=True)
-
     held: Optional[Dict[str, list]] = None
 
     def _grants_at(resource_id: str) -> list:
@@ -1702,7 +1669,6 @@ def check_access(
         except db_store.OriginChainUnterminated:
             inside = False
         if not inside:
-            _witness("denied", "outside_job_reach")
             raise HTTPException(status_code=404, detail="Not found")
 
     # --- The light cone, at this artifact ---
@@ -1740,12 +1706,16 @@ def check_access(
             # The inbound edges are the page prefetch's and the timer walk's, the same rows.
             cone_edges = read_memo.setdefault("cone_edges", {
                 "in": read_memo.setdefault("edges", {}), "out": {}})
-        visible = memo_visible[action] = Visible(store_db, _allow_set(held, action), denies,
-                                                 action, edge_memo=cone_edges)
+        from mantle.search.mantle import request_scope
+        allow = _allow_set(held, action)
+        # Held for the whole request (`one_read`), so every check it makes for these seeds, with
+        # its own read_memo or none, walks from them once and reuses what is settled.
+        visible = memo_visible[action] = request_scope.held(
+            (id(store_db), "\x00visible", action, frozenset(allow), frozenset(denies)),
+            lambda: Visible(store_db, allow, denies, action, edge_memo=cone_edges))
 
     own = {str(artifact_id), root}
     if str(artifact_id) in denies or visible.denied(own):
-        _witness("denied", "deny_grant")
         raise HTTPException(status_code=404, detail="Not found")
     allowed = _direct(artifact_id) or (_direct(root) if root != str(artifact_id) else None)
     if allowed is None and visible.of(own):
@@ -1759,9 +1729,7 @@ def check_access(
         # drifted from what Origin co-signed decides nothing alone (§51).
         from mantle.services.authority_ledger import origin_allows
         if consult_origin and not origin_allows(root, action):
-            _witness("denied", "origin_refused")
             raise HTTPException(status_code=404, detail="Not found")
-        _witness("allowed")
         return allowed
 
     # --- The commons: made public, so no grant is needed ---
@@ -1789,7 +1757,6 @@ def check_access(
             from mantle.db import access as _access
 
             if _access.is_made_public(store_db, doc):
-                _witness("allowed", "made_public")
                 return GrantEntity(
                     id="", resource_id=artifact_id,
                     grantee_type="user", grantee_id=_access.PUBLIC_PRINCIPAL,
@@ -1801,8 +1768,6 @@ def check_access(
             # The grant subsystem could not answer whether this is public. Fall through to the 404
             # below rather than allow: an unresolvable publicity question is not a publication.
             logger.debug("publicity check failed for %s", artifact_id, exc_info=True)
-
-    _witness("denied", "no_grant")
     raise HTTPException(status_code=404, detail="Not found")
 
 
@@ -1829,7 +1794,7 @@ def allowed_actions(auth: AuthContext, artifact_id: str, store_db: Database, *,
     for action in ACTIONS:
         try:
             check_access(auth, artifact_id, action, store_db, read_memo=read_memo,
-                         consult_origin=False, witness=False)
+                         consult_origin=False)
         except HTTPException:
             continue
         out.append(action)
@@ -1874,15 +1839,12 @@ def prefetch_access(auth: AuthContext, artifact_ids, store_db: Database, *,
             edges.update(store_db.graph.edges_of_many(todo, label="contains", direction="in"))
         except Exception:  # noqa: BLE001 — EdgesTruncated included: the walk reads and raises it
             pass
-#: Actions a link never conducts, whatever its writer holds: passing them on is a grant decision,
-#: made by a grant or an invite, never by placing an artifact somewhere.
-LINK_WITHHOLDS = ("share", "admin")
-
-
 def link_mask(auth: AuthContext, artifact_id: str, store_db: Database) -> List[str]:
-    """What a link to *artifact_id* written by *auth* may conduct: the actions *auth* holds on it,
-    less `LINK_WITHHOLDS`, and nothing unless *auth* holds Share, since only a Share holder may
-    pass the artifact on at all.
+    """What a link to *artifact_id* written by *auth* may conduct: `prism.trust.rules.link_mask`
+    over the actions *auth* holds on it, which is those actions less Share and Admin, and nothing
+    unless *auth* holds Share, since only a Share holder may pass the artifact on at all. The
+    operator's restatement of an existing link is decided by the same function, so a link conducts
+    the same whoever writes its mask.
 
     Never wider than its writer's own authority. A link conducts through the light cone like any
     containment edge, so a link with no mask carried every action to everyone who reaches the
@@ -1895,10 +1857,9 @@ def link_mask(auth: AuthContext, artifact_id: str, store_db: Database) -> List[s
     lists the artifact in the container, and it opens for those who already reach it."""
     if is_narrowed(auth):
         return []
-    held = allowed_actions(auth, artifact_id, store_db)
-    if "share" not in held:
-        return []
-    return [a for a in held if a not in LINK_WITHHOLDS]
+    from prism.trust.rules import link_mask as _link_mask
+
+    return _link_mask(allowed_actions(auth, artifact_id, store_db))
 
 
 def check_inbound_nonce(request: Optional[Request], auth: AuthContext, *,

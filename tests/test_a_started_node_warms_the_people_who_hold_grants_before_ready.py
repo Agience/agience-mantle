@@ -1,17 +1,13 @@
-"""A started node warms the resolver for the principals it served in the last day before it reports ready.
+"""A started node warms the resolver for the people who hold grants before it reports ready.
 
 `/health` answers 503 "warming" while the warm-up runs, and ready once it is done or its bound has
-passed, finished or not. The principals come from the access log, newest use first, each once, and
-none older than the day.
+passed, finished or not. The people are those who hold active grants, each once.
 """
 from __future__ import annotations
-
-from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 
-from mantle.db.audit import append_access_events
 from mantle.db.seq import LatticeConn
 from mantle.db.schema import ensure_schema
 from mantle.services import warmup
@@ -105,31 +101,33 @@ def test_a_node_with_no_one_to_warm_is_ready_at_once(client):
     assert client.get("/health").status_code == 200
 
 
-def test_the_recent_principals_are_the_last_days_newest_first_each_once(tmp_path):
+def _grants(db, rows):
+    with db.write() as cur:
+        cur.executemany("INSERT INTO grant_reach (grant_id, grantee_id, grantee_type, resource_id, "
+                        "state, effect, flags, expires_at) VALUES (?, ?, ?, ?, ?, 'allow', 0, NULL)",
+                        rows)
+
+
+def test_the_people_warmed_are_those_who_hold_active_grants_each_once(tmp_path):
     db = LatticeConn(str(tmp_path / "mantle-lattice.db"))
     with db.write() as cur:
         ensure_schema(cur.connection)
-    now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
-
-    def at(hours, who):
-        return {"principal_id": who, "artifact_id": "a-1", "action": "read", "result": "allowed",
-                "ts": (now - timedelta(hours=hours)).isoformat()}
-
-    append_access_events(db, [at(30, "u-old"), at(20, "u-a"), at(10, "u-b"), at(5, "u-a"),
-                              at(1, "u-c")])
+    _grants(db, [("g1", "u-a", "user", "r1", "active"), ("g2", "u-b", "user", "r1", "active"),
+                 ("g3", "u-b", "user", "r2", "active"), ("g4", "u-c", "user", "r3", "revoked"),
+                 ("g5", "k-1", "grant_key", "r1", "active")])
 
     class _Handle:
         conn = db
 
-    got = warmup.recent_principals(_Handle(), now=lambda: now.timestamp())
-    assert got == ["u-c", "u-a", "u-b"]
+    assert warmup.grant_holders(_Handle()) == ["u-a", "u-b"]
+    assert warmup.grant_holders(_Handle(), 1) == ["u-a"]
 
 
-def test_a_store_with_no_access_log_warms_no_one(tmp_path):
+def test_a_store_with_no_grants_warms_no_one(tmp_path):
     class _Handle:
         conn = LatticeConn(str(tmp_path / "empty.db"))
 
-    assert warmup.recent_principals(_Handle()) == []
+    assert warmup.grant_holders(_Handle()) == []
 
 
 def test_the_bound_is_read_from_the_environment(monkeypatch):
@@ -146,3 +144,15 @@ def test_no_more_are_warmed_than_the_resolver_holds(client):
                       warm=lambda db, p: warmed.append(p), thread=_Held)
     th.finish()
     assert len(warmed) == GRANTS_CACHE_SIZE and warmed[0] == "u-0"
+
+
+def test_the_warm_up_logs_how_long_it_took_and_its_slowest_holder(caplog):
+    import logging
+    ticks = iter([0.0, 1.0, 1.5, 2.0, 4.0, 4.0])      # began; u-1 from 1.0 to 1.5; u-2 from 2.0 to 4.0; end
+    try:
+        with caplog.at_level(logging.INFO, logger=warmup.logger.name):
+            warmup.run(object(), ["u-1", "u-2"], until=float("inf"), warm=lambda db, p: None,
+                       clock=lambda: next(ticks))
+        assert "2 of 2 grant holders warmed in 4.0 s, the slowest in 2.00 s" in caplog.text
+    finally:
+        warmup._state.update(until=None, done=True, warmed=0, of=0)

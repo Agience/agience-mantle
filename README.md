@@ -29,7 +29,7 @@ to fall back to, and recall logs no query. The change feed carries structure onl
 
 What the store reads is structure, which it needs before any key is issued: ids, content type,
 creator and timestamps, the content's storage addresses, graph edges and the grants it walks to
-decide who is issued a key, the access log, and the ids beside each blind token
+decide who is issued a key, and the ids beside each blind token
 (`db/doc_boundary.STRUCTURAL_CONTEXT_KEYS` names each readable key and why). Issuers, type
 definitions, anchors, crosswalks and subscriptions keep their context readable, because it is read
 before anyone signs in; their title is still sealed.
@@ -142,17 +142,15 @@ curl -s http://localhost:8081/mcp \
 ```json
 {"jsonrpc":"2.0","id":1,"result":{
  "structuredContent":{"id":"df65a79f-1a57-4a5b-b10d-62f4032557fc","name":"Kickoff notes",
-   "content_type":"text/markdown","state":"live","collection_id":"",
-   "created_by":"d99d859b-876e-57f6-b196-7b22fa54335c",
-   "created_time":"2026-08-12T01:56:01.828633+00:00"}}}
+   "content_type":"text/markdown","state":"live","collection_id":null,
+   "created_time":"2026-08-12T01:56:01Z"}}}
 ```
 
-`created_by` is the token's `subject`, so the credential really is the principal — the creator gets
-an owner grant, which is why the next call can find it.
+The token's `subject` is the principal, and an artifact made with no container is its own: it holds
+the one grant on it, which is why the next call can find it.
 
-**Send `content_type`.** Omitted, it defaults to `application/vnd.agience.collection+json`, the
-label for a *container*, so a stored conversation comes back as a collection and every `type:`
-filter that would have found it misses.
+**Send `content_type`.** Omitted, it is `text/markdown`, so anything else stored without it comes
+back as markdown and every `type:` filter that would have found it misses.
 
 **Send `identity` for anything you will store more than once.** It names the *thing* the artifact is
 of — `file:/repo/README.md`, `session:7c7bcb7b` — and the artifact's id is derived from it
@@ -176,9 +174,8 @@ lost still succeeds — leaving the next write to create a second root.
 The derivation includes the calling principal, so the same name from a different principal is a
 different artifact: two people capturing their own `README.md` cannot collide, and converging on one
 artifact stays a deliberate act — a grant. `identity` also works with `container_id` (the caller
-needs create permission on that collection): the identity then names the member's ROOT, derived
-the same way, and a repeat write overwrites that member's live version in place rather than
-filing a second member. An overwrite does not answer `201 Created`.
+needs create permission there): the first write makes the member, and a repeat write changes it in
+place rather than filing a second member.
 
 <!-- quickstart -->
 ```bash
@@ -186,23 +183,23 @@ curl -s http://localhost:8081/mcp \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"recall",
-       "arguments":{"query_text":"encrypted lexical arm"}}}'
+       "arguments":{"query_text":"kickoff"}}}'
 ```
 
 <!-- quickstart: output -->
 ```json
 {"jsonrpc":"2.0","id":2,"result":{"structuredContent":{
-  "hits":[{"id":"df65a79f-1a57-4a5b-b10d-62f4032557fc","score":3.0,
-           "root_id":"df65a79f-1a57-4a5b-b10d-62f4032557fc","collection_id":"",
-           "title":"Kickoff notes","description":null,
-           "content":"We agreed to ship the encrypted lexical arm first."}],
+  "hits":[{"id":"df65a79f-1a57-4a5b-b10d-62f4032557fc","score":1.0,
+           "root_id":"df65a79f-1a57-4a5b-b10d-62f4032557fc","collection_id":null}],
   "total":1,"ordering":"coverage","applied_filters":[],"corrections":[],
-  "query_text":"encrypted lexical arm","size":20,"from":0}}}
+  "query_text":"kickoff","size":20,"from_":0}}}
 ```
 
-Results are under **`hits`**. `ordering: "coverage"` is the lexical arm answering, and `score` is the
-count of distinct query stems that hit carries. The create sent no `title` in its `context` JSON,
-so the artifact is titled by its `name`.
+Results are under **`hits`**, and each hit's artifact, with its name and content, is under
+`artifacts` in the same order. `ordering: "coverage"` is the lexical match answering, and `score` is
+the count of the query's words the hit covers. A search reads an artifact's title, description and
+tags, not its content. The create sent no `title` in its `context` JSON, so the artifact is titled
+by its `name`.
 
 **`KEYS_DIR` is the root credential of a standalone node.** Read access to it is full access to the
 store, bounded by no grant, no revocation and no expiry. `mantle-token` names that exposure rather
@@ -212,7 +209,8 @@ than creating it. Back the directory up separately and under different custody.
 OAuth surface, `/.well-known/oauth-protected-resource`, and `config.authorization_servers()` names
 an authority once one has been declared — an `AUTHORITY_ISSUER` or `ORIGIN_URI` in the environment,
 a `branding.origin_uri` row that differs from the default, or a configured
-`AGIENCE_TRUSTED_ISSUERS`. Point a node at a real issuer and the document names it.
+`AGIENCE_TRUSTED_ISSUERS`. Point a node at a real issuer and the document names it. Every issuer,
+Origin included, is held to one contract: [EXTERNAL-ISSUERS.md](EXTERNAL-ISSUERS.md).
 
 ### Semantic recall, and seeding an AnchorSet
 
@@ -474,7 +472,6 @@ server recorded in `actor`, and the peer that issues it is the authority issuer.
 | [`clients/`](src/mantle/clients/) | the wire outward. `origin_client.py` is the one outbound peer client; `artifact_helpers.py` is the consumer's side, mapping `content_type` ⇄ `mimeType` |
 | [`ui/`](src/mantle/ui/) | server-rendered browse pages |
 | [`scripts/`](src/mantle/scripts/) | the console-script implementations plus `manage_erasure.py`, CAS rekey and usage snapshots |
-| [`tools/`](src/mantle/tools/) | one-shot migrations |
 | [`tests/e2e/`](tests/e2e/) | the blackbox HTTP suite, driving a live stack over the wire — see [tests/e2e/README.md](tests/e2e/README.md) |
 | [`.env.example`](.env.example) | config template. Only `MANTLE_LATTICE_PATH` and `KEYS_DIR` are set outright, so an untouched copy runs on defaults |
 

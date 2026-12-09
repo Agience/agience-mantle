@@ -25,7 +25,7 @@ import pytest
 _MAIN = pathlib.Path(__file__).resolve().parents[1] / "src" / "mantle" / "main.py"
 
 #: The identity constants. Each binds at import and is rebound by `load_settings_from_db`.
-_CONSTANTS = ("AUTHORITY_ISSUER", "AUTHORITY_DOMAIN", "ORIGIN_URI", "MANTLE_URI")
+_CONSTANTS = ("AUTHORITY_ISSUER", "ORIGIN_URI", "MANTLE_URI")
 
 
 def _lines():
@@ -100,8 +100,6 @@ def test_the_log_reports_resolved_values_not_raw_environment(const: str) -> None
     m = re.search(r'logger\.info\(\s*\n?\s*"Identity resolved.*?\)\n', text, re.S)
     assert m, "could not locate the Identity resolved call"
     call = m.group(0)
-    if const == "AUTHORITY_DOMAIN":
-        return          # not reported by this line; listed above only for the read-before-rebind check
     assert re.search(r"config\.%s\b|getattr\(config, \"%s\"" % (const, const), call), (
         "the Identity resolved log no longer reports %s from `config` — if it now reads os.getenv, "
         "it is reporting an input rather than the resolved value the verifier uses" % const)

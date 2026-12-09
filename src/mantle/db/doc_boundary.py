@@ -22,6 +22,11 @@ try:                                        # plain path first — the canonical
     from mantle.services.acting_principal import KeyCustodyDenied    # mantle service (matches db.store,
 except ImportError:                          # and what the test suite patches)
     from mantle.services.acting_principal import KeyCustodyDenied
+from mantle.db.seq import StoreBusy
+
+#: What a seal or an open raises that is not a sealing failure, and so goes to the caller as it is:
+#: a key the caller may not hold, and a store whose write lock was held too long (retry after it).
+NOT_A_SEAL_FAILURE = (KeyCustodyDenied, StoreBusy)
 
 logger = logging.getLogger(__name__)
 
@@ -223,7 +228,7 @@ def seal_content_fields(doc: dict) -> None:
     if prior:
         try:
             opened = _open(prior.get("p"), prior.get("blob"), doc)
-        except KeyCustodyDenied:
+        except NOT_A_SEAL_FAILURE:
             raise
         except Exception as exc:
             raise ContentEncryptionError(
@@ -252,7 +257,7 @@ def seal_content_fields(doc: dict) -> None:
             blob = content_crypto.encrypt_content(
                 principal, json.dumps(payload).encode("utf-8"),
                 collection_id=content_key_scope(doc), creator_id=doc.get("created_by"))
-    except KeyCustodyDenied:
+    except NOT_A_SEAL_FAILURE:
         raise
     except Exception as exc:
         logger.error("context field encryption failed (id=%s) — refusing to store plaintext",
@@ -444,7 +449,7 @@ def encrypt_artifact_content(doc: dict) -> None:
         doc["content"] = base64.b64encode(blob).decode("ascii")
         doc["content_encrypted"] = True
         doc[CONTENT_KEY_PRINCIPAL] = principal
-    except KeyCustodyDenied:
+    except NOT_A_SEAL_FAILURE:
         raise
     except Exception as exc:
         logger.error(
@@ -606,7 +611,7 @@ def _decrypt_body(raw: dict, *, strict: bool = True) -> None:
             require_encrypted=True,
         ).decode("utf-8")
         raw["content_encrypted"] = False
-    except KeyCustodyDenied:
+    except NOT_A_SEAL_FAILURE:
         raise
     except Exception as exc:
         logger.error("failed to decrypt artifact content (id=%s)",

@@ -34,15 +34,17 @@ from .seq import LatticeConn, SeqAllocator
 import logging as _logging
 
 #: What to run once a write of a row of a content type commits, by content type: a derivation
-#: built from a whole type (`type_offers`' definitions) hears its source changed (`on_commit_of`).
-_ON_COMMIT: Dict[str, List[Callable[[], None]]] = {}
+#: built from a whole type (`type_offers`' definitions) hears its source changed, and a copy of
+#: a row elsewhere hears the row as written (`on_commit_of`). `(fn, with_row)`.
+_ON_COMMIT: Dict[str, List[Tuple[Callable[..., None], bool]]] = {}
 
 
-def on_commit_of(content_type: str, fn: Callable[[], None]) -> None:
-    """Run `fn` once each write of a row of `content_type` (`_write_row`) commits."""
+def on_commit_of(content_type: str, fn: Callable[..., None], *, with_row: bool = False) -> None:
+    """Run `fn` once each write of a row of `content_type` (`_write_row`) commits: with the row as
+    written when `with_row`, else with nothing. A write that rolls back runs nothing."""
     hooks = _ON_COMMIT.setdefault(content_type, [])
-    if fn not in hooks:
-        hooks.append(fn)
+    if (fn, with_row) not in hooks:
+        hooks.append((fn, with_row))
 
 _log = _logging.getLogger(__name__)
 
@@ -457,8 +459,8 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
             (aid, cols["ct"], cols["offer"], cols["content_ref"], cols["created_by"],
              cols["created_time"], cols["origin_root"], cols["root_id"], origin, seq_val, leaf,
              json.dumps(d)))
-        for hook in _ON_COMMIT.get(cols["ct"] or "", ()):
-            self.db.after_commit(hook)
+        for hook, with_row in _ON_COMMIT.get(cols["ct"] or "", ()):
+            self.db.after_commit((lambda fn=hook, row=dict(d): fn(row)) if with_row else hook)
 
         # ── incremental merkle: XOR out the old identity, XOR in the new ──
         if prev is not None:     # out of the leaf it went into, which a reshard re-stamps with the row

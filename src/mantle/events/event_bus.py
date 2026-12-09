@@ -700,7 +700,7 @@ def publish_event_in(conn: Any, event: Event) -> None:
 
 def _extract_artifact_fields(data: Dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
     """Best-effort extraction of (artifact_id, content_type) from a service-layer
-    payload of shape `{artifact: {...}}` or `{artifact_id: "..."}`."""
+    payload of shape `{artifact: {...}}` or `{artifact_id: "...", content_type: "..."}`."""
     artifact_obj = data.get("artifact")
     artifact_id: Optional[str] = None
     content_type: Optional[str] = None
@@ -718,6 +718,8 @@ def _extract_artifact_fields(data: Dict[str, Any]) -> tuple[Optional[str], Optio
             content_type = artifact_obj.get("content_type")
     if artifact_id is None:
         artifact_id = data.get("artifact_id")
+    if content_type is None:
+        content_type = data.get("content_type")
     return artifact_id, content_type
 
 

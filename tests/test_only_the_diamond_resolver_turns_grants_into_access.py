@@ -34,8 +34,6 @@ ALLOWED = {
     "db/backend.py",
     # Grant management: issue, revoke, list, invites and grant keys.
     "services/grant_service.py::_lookup_active_invite",
-    "services/grant_store.py::LocalBackend.list_grants_by_principal_resource",
-    "services/grant_store.py::LocalBackend.list_grants_by_grantee",
     "services/grant_key_service.py",
     # Provisioning makes a grant only where none is held, and revokes the seed grants.
     "services/seed_provisioning/platform_operators.py",
@@ -43,6 +41,9 @@ ALLOWED = {
     "system/manage_seed.py",
     # A home node is sent its owner's grant rows as rows: replication, not a decision.
     "mesh/home_lane.py::lane_rows",
+    # The one-way copy into the core reads a person's grants to carry them over: a copy, not a
+    # decision.
+    "core/migrate.py::migrate",
     # Whether a new collection has any grant yet, for the create base case: existence, not reach.
     "search/mantle/oracle.py::LightConeGrantVerifier.has_grants",
 }

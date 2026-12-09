@@ -1,4 +1,5 @@
-"""An observation is recorded for every MCP tool call, and it cannot carry a body or a leak.
+"""An observation is recorded for every call of an MCP tool the current store answers, and it
+cannot carry a body or a leak. The tools the core answers (`core.artifacts.TOOLS`) record none.
 
 Three claims, each of which fails silently if it is only intended:
 
@@ -7,7 +8,8 @@ Three claims, each of which fails silently if it is only intended:
    already bodiless AND that they sit under the key redaction reads.
 2. `artifact_id` is None, which is what keeps one principal's query out of the event feed of
    everyone holding a grant on whatever it matched.
-3. The emit covers every tool, and covers them because there is ONE site rather than one per tool.
+3. The emit covers every tool on the current store, and covers them because there is ONE site
+   rather than one per tool.
 """
 from __future__ import annotations
 
@@ -173,12 +175,18 @@ def test_every_tool_is_covered_because_there_is_one_emit_site():
         "_observe must run before the result is returned, or a crash loses the record"
 
 
-def test_the_emit_names_every_declared_tool_by_covering_the_dispatch():
-    """The funnel `_observe` sits on is the one every declared tool leaves through."""
+def test_the_emit_names_every_declared_tool_on_the_current_store_by_covering_the_dispatch():
+    """The funnel `_observe` sits on is the one every declared tool leaves through; it observes
+    each tool the current store answers, and none the core answers."""
+    from mantle.core import artifacts as core_artifacts
+
     assert len(mcp_router._TOOLS_BY_NAME) == 16, "tool count changed — re-check the funnel claim"
-    for tool in mcp_router._TOOLS_BY_NAME:
+    assert set(core_artifacts.TOOLS) <= set(mcp_router._TOOLS_BY_NAME)
+    for tool in set(mcp_router._TOOLS_BY_NAME) - set(core_artifacts.TOOLS):
         assert f'name == "{tool}"' in _SRC or f"name == '{tool}'" in _SRC, \
             f"{tool} is declared but not dispatched in _call_tool"
+    assert re.search(r"if name not in core_artifacts\.TOOLS:\s+_observe\(", _SRC), (
+        "_observe is not skipped for exactly the core's tools")
 
 
 @pytest.mark.parametrize("shape,expected", [

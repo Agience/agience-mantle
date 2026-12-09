@@ -29,7 +29,6 @@
 #   PATCH  /artifacts/{id}/children/order       → Reorder a container's children
 #   POST   /artifacts/{id}/warm                 → Materialize a collection's latent artifacts
 #   GET    /artifacts/store-keys                → The context keys the store owns
-#   GET    /artifacts/{id}/access-log           → The artifact's own access history
 #
 # There is no move verb: an artifact's home is its membership edges, so moving one is
 # `POST /artifacts` (link into the target) plus `DELETE /artifacts/{artifact_id}/children/{child_id}`.
@@ -76,7 +75,7 @@ from pydantic.functional_serializers import SerializerFunctionWrapHandler
 
 from mantle.services.dependencies import get_store_db
 import mantle.db.backend as store
-from mantle.db.backend import has_children as db_has_children, count_children as db_count_children
+from mantle.db.backend import count_children as db_count_children
 from mantle.services.dependencies import (
     get_auth,
     AuthContext,
@@ -88,6 +87,7 @@ from mantle.services.dependencies import (
     prefetch_access,
 )
 from mantle.search.field_filters import filterable_field_names as _filterable_field_names
+from mantle.search.mantle.sse.limit import SearchTimedOut
 from mantle.api.errors import ERROR_DESCRIPTIONS as _ERROR_DESCRIPTIONS
 from mantle.api.unknown_fields import CountsUnknownFields
 
@@ -1429,8 +1429,8 @@ class ArtifactDetailResponse(ArtifactResponse):
     has_children: bool = Field(
         False, description="Whether this artifact holds any members. Computed per read.")
     child_count: int = Field(
-        0, description="How many members it holds — `0` when it holds none, and `0` without a "
-                       "count being taken when `has_children` is false.")
+        0, description="How many members it holds; `has_children` is whether this is above `0`. "
+                       "Computed per read, by one count.")
 
 
 #: The read side's key set, adding the two fields a read computes. Derived from the subclass the
@@ -1500,13 +1500,6 @@ class PutContentResponse(BaseModel):
 
 class ReorderResponse(BaseModel):
     order_version: int
-
-
-class AccessLogResponse(PageResponse):
-    """A page, plus the artifact it is about. `get_artifact_access_log` returns
-    `{"artifact_id":..., **_page(...)}`, and inheriting says that rather than restating it."""
-
-    artifact_id: str
 
 
 #: The two roles `{artifact_id}` plays. Every path parameter is spelled `{artifact_id}` and never
@@ -2786,17 +2779,6 @@ def _decrypted_for_use(db: Database, artifact_id: str) -> Optional[dict]:
     return _find_artifact(db, artifact_id)
 
 
-def _context_of(doc: dict) -> dict:
-    raw = doc.get("context")
-    if isinstance(raw, dict):
-        return raw
-    try:
-        parsed = json.loads(raw or "{}")
-    except (TypeError, ValueError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
 #: What a secret may be used FOR: the card type, and the one persona that serves it and may
 #: receive the secret. Which secret a card names is the persona's own reading of the card (its
 #: context is sealed, and Mantle opens no key here); where the secret may go is the credential's
@@ -2956,24 +2938,12 @@ async def read_artifact(
 ):
     """Read a single artifact by ID.
 
-    This GET writes. Two side effects, both deliberate, neither guessable from the verb:
-
-    1. **Every read is witnessed.** `check_access` walks origin edges upward and records the
-       authorization decision — allow or deny — to the access-audit log. That is several queries
-       plus a write on the front of every read, and it is by design: auditability is a property of
-       access itself here, not an option.
-    2. **The first authorized read can INDEX the artifact.** Under `MANTLE_LAZY_INDEX` a latent
-       vertex is materialized on first genuine access, so the read that finds it is the write that
-       makes it searchable. A no-op once materialized, and a no-op with lazy indexing off.
-
-    So a client polling this endpoint is generating audit records, and a client reading a latent
-    artifact is triggering an index write. Neither is an error; both are worth knowing before
-    building a poll loop.
+    The first authorized read can index the artifact: under `MANTLE_LAZY_INDEX` a latent vertex is
+    materialized on first genuine access, so the read that finds it is the write that makes it
+    searchable. A no-op once materialized, and a no-op with lazy indexing off.
 
     The response also carries two computed fields that are not stored: `has_children` and
     `child_count`, resolved per read from the containment index."""
-    # `check_access` walks origin edges upward and witnesses the decision to the audit log —
-    # several queries plus a write, on the front of every read.
     await offload_sync(check_access, auth, artifact_id, "read", store_db)
 
     doc = await offload_sync(_find_artifact, store_db, artifact_id)
@@ -2994,8 +2964,8 @@ async def read_artifact(
     # `ix_e_src` (the first with `LIMIT 1`), which is cheaper than the thread hop that would
     # wrap them.
     root_id = doc.get("root_id") or doc.get("id") or artifact_id
-    doc["has_children"] = db_has_children(store_db, root_id)
-    doc["child_count"] = db_count_children(store_db, root_id) if doc["has_children"] else 0
+    doc["child_count"] = db_count_children(store_db, root_id)
+    doc["has_children"] = doc["child_count"] > 0
 
     # Lazy indexing: first genuine (authorized) access materializes a latent vertex.
     # No-op unless MANTLE_LAZY_INDEX is on and the vertex isn't already materialized —
@@ -3097,8 +3067,8 @@ async def warm_collection_endpoint(
         "Universal container model: any artifact may have children. Paginated — a collection "
         "has no bounded size, and the per-child membership enrichment below costs a query each. "
         "`total` is always `null` here. The authorized count is knowable only by authorizing "
-        "every member, and each authorization is several queries plus an access-audit write, "
-        "so reporting a number would make one page of an N-member collection cost N of both "
+        "every member, and each authorization is several queries, "
+        "so reporting a number would make one page of an N-member collection cost N of them "
         "whatever `limit` said. Page with `has_more` rather than by arithmetic on `total`. "
         "Cost scales with how much of this container you may read rather than with its size: "
         "members are authorized a page at a time until the page is full. `has_more` means "
@@ -4003,6 +3973,16 @@ async def remove_links(
 
 # ---------- POST /artifacts/recall — Recall ----------
 
+def _search_timed_out() -> HTTPException:
+    """The answer to a search that ran past its time limit (`thread_lanes.SEARCH_LIMIT_S`): it stopped
+    rather than hold the store for minutes, and a narrower query, or the same one later, may answer."""
+    return HTTPException(
+        status_code=503,
+        detail="The search ran past its time limit. Narrow the query or try again shortly.",
+        headers={"Retry-After": "30"},
+    )
+
+
 # `response_model` is declared per-branch rather than on the decorator: the two modes
 # return different shapes, and a single declared model would coerce one into the other
 # — silently dropping every candidate field. The ranked branch still builds an
@@ -4239,7 +4219,10 @@ async def recall_artifacts(
         )
     # Wiring the accessor opens the lattice segment and the key oracle — synchronous, and on
     # the first request of a process it is the whole cost of the call.
-    accessor = await offload_search(build_sse_search_accessor, store_db, segment=segment)
+    try:
+        accessor = await offload_search(build_sse_search_accessor, store_db, segment=segment)
+    except SearchTimedOut:
+        raise _search_timed_out()
     if accessor is None:
         raise HTTPException(
             status_code=503,
@@ -4261,6 +4244,8 @@ async def recall_artifacts(
                 accessor.candidates,
                 query, candidate_budget=body.candidate_budget, include_vectors=False,
             )
+        except SearchTimedOut:
+            raise _search_timed_out()
         except ValueError as e:
             # `candidates` rejects an empty parse as malformed rather than as a search
             # that matched nothing. That is a 400, not a 500. `QueryFilterError` is a
@@ -4273,6 +4258,8 @@ async def recall_artifacts(
 
     try:
         result = await offload_search(accessor.search, query)
+    except SearchTimedOut:
+        raise _search_timed_out()
     except FusedNeedsBoth as e:
         raise HTTPException(status_code=400, detail=str(e))
     except QueryFilterError as e:
@@ -4549,8 +4536,8 @@ async def _fill_readable_page(rows: Iterable, offset: int, limit: int, auth: Aut
     # "not in this container, for you" rather than becoming an existence oracle over the members.
     #
     # The authorization runs on the page rather than on the whole container. `check_access` is
-    # several queries plus an access-audit write per decision, so authorizing every member first
-    # costs a 10,000-child container 10,000 of each to return 100 rows. Here the cost is
+    # several queries per decision, so authorizing every member first costs a 10,000-child
+    # container 10,000 of them to return 100 rows. Here the cost is
     # proportional to how densely readable the container is for this caller. The worst case is a
     # caller who may read almost nothing: that walks the members and returns empty.
     #
@@ -5763,62 +5750,6 @@ async def reorder_children(
 
 
 # =============================================================================
-# Access record
-# =============================================================================
-
-@router.get("/{artifact_id}/access-log",
-    responses=_errors(401, 404, 500, ok=AccessLogResponse),
-)
-async def get_artifact_access_log(
-    artifact_id: Annotated[str, Path(description=_ARTIFACT_PARAM)],
-    limit: int = Query(100, ge=1, le=1000, description="Page size."),
-    offset: int = Query(0, ge=0, description="How many log entries to skip."),
-    since: Optional[str] = Query(
-        None,
-        description=(
-            "Only events at or after this ISO-8601 timestamp. The log is append-only and grows"
-            " with use, so a time bound is how an old event is reached without paging through"
-            " everything newer than it."
-        ),
-    ),
-    until: Optional[str] = Query(
-        None,
-        description="Only events at or before this ISO-8601 timestamp. Inclusive, like `since`.",
-    ),
-    result: Optional[Literal["allowed", "denied"]] = Query(
-        None,
-        description=(
-            "Filter to one outcome. Omit for both. The filter is applied in the query,"
-            " BEFORE the page is taken, so `items` is a page of the filtered set."
-        ),
-    ),
-    auth: AuthContext = Depends(get_auth),
-    store_db: Database = Depends(get_store_db),
-):
-    """The artifact's own access history — who touched it, when, allowed or denied
-    (the access-audit "force"). Requires ``admin`` on the artifact; reading it is
-    itself witnessed (recursively) via the same check_access gate."""
-    await offload_sync(check_access, auth, artifact_id, "admin", store_db)
-    from mantle.services import audit_service
-    rows = await offload_sync(
-        audit_service.get_artifact_access_log,
-        store_db, artifact_id, limit=limit + 1, offset=offset, result=result,
-        since=since, until=until,
-    )
-    #: `events`/`count` retired for the one shape. `artifact_id` stays: it names WHAT was listed,
-    #: which the envelope does not carry and the caller cannot always reconstruct.
-    # One row over the page is fetched so `has_more` is exact rather than guessed from a full
-    # page. `total` is `None`, which is what `_page` documents `None` for: the count is genuinely
-    # unknown without a second COUNT query over an append-only log, and a reader can tell "not
-    # counted" from "none" only while the two have different values.
-    has_more = len(rows) > limit
-    events = rows[:limit]
-    return {"artifact_id": artifact_id,
-            **_page(await offload_sync(_named, events), total=None, has_more=has_more)}
-
-
-
-# =============================================================================
 # Versions
 # =============================================================================
 #
@@ -6148,6 +6079,7 @@ class FinaliseStreamRequest(BaseModel):
 
 
 def _context_of(doc: dict) -> dict:
+    """A document's context as a dict of its own: a change to it leaves the document as it was."""
     ctx = (doc or {}).get("context")
     if isinstance(ctx, str):
         try:

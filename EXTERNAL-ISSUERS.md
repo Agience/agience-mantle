@@ -31,6 +31,13 @@ At startup each configured issuer becomes an issuer artifact in the store. The n
 issuer while it is configured and its artifact is live, so archiving the artifact withdraws trust
 without a restart.
 
+## One contract for every issuer
+
+Origin is one issuer among them. Its tokens go through the same verifier as a configured issuer's,
+with its keys from the node's authority manifest instead of a fetch, and are addressed to the node
+(`aud` `mantle`). A node that trusts only configured issuers runs with no Origin: who a person is
+comes from the token alone, and the node asks no identity service.
+
 ## What the node checks
 
 Every request's token must:

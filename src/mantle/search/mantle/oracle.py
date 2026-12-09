@@ -522,13 +522,15 @@ class LightConeGrantVerifier:
         from .lightcone import LightConeResolver, resolve_authorized_contexts
 
         resolver = self._resolver or LightConeResolver(self._db)
+        # The clamp is read before what it bounds: a grant that expires between the two reads
+        # is then gone from both, never only from the clamp.
+        ttl = self._memo_ttl(resolver, requester_id, requester_type)
         pairs = frozenset(
             resolve_authorized_contexts(
                 self._db, requester_id, lightcone=resolver, action=action,
                 principal_type=requester_type,
             )
         )
-        ttl = self._memo_ttl(resolver, requester_id, requester_type)
         if ttl > 0:
             self._memo(ck, now + ttl, pairs, now)
         return pairs
@@ -543,8 +545,9 @@ class LightConeGrantVerifier:
         the "which grants does this principal hold" rule, which for a grant key means
         walking a bundle and would be a second copy free to disagree with the first.
 
-        Costs one grant lookup, on the memo MISS only, on a path that has just walked the
-        whole light cone. Grants without an ``expires_at`` — the common case — cap
+        Read before the answer it bounds, so a grant that expires between the two reads is
+        gone from both rather than only from the cap. Costs one grant lookup, on the memo MISS
+        only, ahead of a walk of the whole light cone. Grants without an ``expires_at`` — the common case — cap
         nothing, so the common case pays only that lookup.
 
         Falls back to the full TTL when the seed set cannot be read: the TTL is still a
@@ -716,6 +719,10 @@ class LightConeGrantVerifier:
                 hit = self._cache.get(ck)
                 if hit is not None and hit[0] > now:
                     return hit[1]
+            # Read before the grants it bounds, as `_contexts` reads it.
+            from .lightcone import LightConeResolver
+            resolver = self._resolver or LightConeResolver(self._db)
+            ttl = self._memo_ttl(resolver, requester_id, requester_type)
 
         allow, deny = [], set()
         for g in self._grants(requester_id, requester_type):
@@ -741,9 +748,6 @@ class LightConeGrantVerifier:
         # The TTL is computed the way `_grants` computes it, from the same resolver, so the two
         # entries expire together rather than drifting apart.
         if ttl_s > 0:
-            from .lightcone import LightConeResolver
-            resolver = self._resolver or LightConeResolver(self._db)
-            ttl = self._memo_ttl(resolver, requester_id, requester_type)
             if ttl > 0:
                 self._memo(ck, now + ttl, result, now)
         return result
@@ -841,10 +845,10 @@ class LightConeGrantVerifier:
         from .lightcone import LightConeResolver
 
         resolver = self._resolver or LightConeResolver(self._db)
+        ttl = self._memo_ttl(resolver, requester_id, requester_type)  # before the read it bounds
         grants = tuple(resolver._grants_for(requester_id, requester_type) or ())
         if scope is not None:
             scope[sk] = grants
-        ttl = self._memo_ttl(resolver, requester_id, requester_type)
         if ttl > 0:
             self._memo(ck, now + ttl, grants, now)
         return grants
@@ -981,10 +985,23 @@ class OracleService:
         self._cache.clear()
 
     def _remember(self, principal_id: str, key: bytes) -> None:
-        """Hold `key` for `cache_ttl_s`. Keys past their TTL go now, whoever they belong to, and
-        past `cache_max` the oldest go, so no key outlives its TTL by more than one remember."""
+        """Hold `key` for `cache_ttl_s`, once the store's write open on this thread commits (now,
+        when none is open). A key minted or read inside a write that rolls back is never held: its
+        row went with the write, and a held copy would seal content under a key no store keeps.
+        A co-signed write runs its block twice, the first run rolled back, so this is every
+        first write into a new collection."""
         if self._cache_ttl <= 0:
             return
+        factory = getattr(self._store, "_db_factory", None)
+        lattice = getattr(getattr(factory(), "artifacts", None), "db", None) if factory else None
+        if lattice is not None and hasattr(lattice, "after_commit"):
+            lattice.after_commit(lambda: self._hold(principal_id, key))
+        else:
+            self._hold(principal_id, key)
+
+    def _hold(self, principal_id: str, key: bytes) -> None:
+        """Keys past their TTL go now, whoever they belong to, and past `cache_max` the oldest go,
+        so no key outlives its TTL by more than one remember."""
         now = self._clock()
         with self._lock:
             cache = self._cache

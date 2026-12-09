@@ -203,31 +203,6 @@ class TestTheClientIsRetainedAsTheActor:
             "auth.actor is consulted to decide something, which makes the machine's identity an "
             "authorization input: %s" % deciding)
 
-    def test_the_audit_record_names_the_client(self):
-        """A person who was not present must not be the whole story in the access log."""
-        recorded: list = []
-        auth = _resolve(_mcp_payload())
-        store = MagicMock()
-        store.get_active_grants_for_principal_resource = MagicMock(return_value=[])
-
-        from mantle.services.dependencies import check_access
-        from fastapi import HTTPException
-
-        with patch("mantle.db.backend.get_raw_artifact", return_value={"_key": "art-1"}), \
-             patch("mantle.db.backend.get_origin_parent", return_value=None), \
-             patch("mantle.db.backend.get_active_grants_for_principal_resource",
-                   return_value=[]), \
-             patch("mantle.services.audit_service.record_access",
-                   side_effect=lambda **kw: recorded.append(kw)):
-            with pytest.raises(HTTPException):
-                check_access(auth, "art-1", "read", store)
-
-        assert recorded, "the decision was not witnessed at all"
-        ctx = recorded[-1]["context"]
-        assert ctx["actor"] == CLIENT
-        assert ctx["principal_id"] == USER
-        assert ctx["via"] == "mcp_client"
-
 
 # ── the blast radius ──────────────────────────────────────────────────────────────────────────
 class TestEveryOtherPrincipalTypeIsUnchanged:
@@ -357,8 +332,7 @@ class TestItWidensNothing:
 
         with patch("mantle.db.backend.get_raw_artifact", return_value={"_key": "art-1"}), \
              patch("mantle.db.backend.get_origin_parent", return_value=None), \
-             patch("mantle.db.backend.get_active_grants_for_grantee", side_effect=_lookup), \
-             patch("mantle.services.audit_service.record_access"):
+             patch("mantle.db.backend.get_active_grants_for_grantee", side_effect=_lookup):
             with pytest.raises(HTTPException):
                 check_access(auth, "art-1", "read", MagicMock())
 

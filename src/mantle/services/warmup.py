@@ -1,32 +1,28 @@
-"""A started node warms the resolver for the principals it served recently, before it reports ready.
+"""A started node warms the resolver for the people who hold grants, before it reports ready.
 
 The resolver holds each principal's grants, seed sets, cone and custody answers per store at the reach
 generation (`search.mantle.lightcone`), and a fresh process holds none of them: the first search of
 each principal after a restart reads and works them all out, which on a prod-sized account held a
 first search for tens of seconds after every deploy.
 
-`start` runs `run` on a thread of its own, off every request: the principals the access log
-(`access_event`) names in the last `RECENT_S`, newest use first and no more than the resolver holds
-(`most`), each warmed in turn (`warm_one`) until all are done or `bound_s` has passed. `ready` is what `/health` asks: True once the warm-up is
-done or its bound is reached, whether or not it finished, so a slow warm-up never keeps a node out of
-service. A node that started none is ready.
+`start` runs `run` on a thread of its own, off every request: the people who hold active grants,
+each once and no more than the resolver holds (`most`), each warmed in turn (`warm_one`) until all are done or `bound_s` has
+passed. `hold` is what the start-up awaits before the node takes traffic: the server opens its port
+only once the start-up ends, so no request reaches a cold resolver. `ready` is what `/health` asks:
+True once the warm-up is done or its bound is reached, whether or not it finished, so a slow warm-up
+never keeps a node out of service. A node that started none is ready.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import threading
 import time
-from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-#: How far back the access log is read for the principals to warm.
-RECENT_S = 24 * 3600
-#: The most access-log rows read, newest first: the log is append-only and has no index on time, so
-#: the read is a bounded walk back from its newest row.
-SCAN_ROWS = 50_000
 #: The longest the warm-up holds the node out of ready, in seconds (MANTLE_WARM_BOUND_S).
 WARM_BOUND_S = 60.0
 
@@ -48,25 +44,17 @@ def most() -> int:
     return GRANTS_CACHE_SIZE
 
 
-def recent_principals(db: Any, since_s: float = RECENT_S, rows: int = SCAN_ROWS,
-                      now: Callable[[], float] = time.time) -> List[str]:
-    """The principals the access log names in the last since_s seconds, most recent use first."""
-    cutoff = (datetime.fromtimestamp(now(), timezone.utc) - timedelta(seconds=since_s)).isoformat()
+def grant_holders(db: Any, limit: int = 0) -> List[str]:
+    """The people who hold active grants, each once, at most limit of them (0: all). Read from the
+    grantee index alone, counting nothing. A store with no grants warms no one."""
     try:
         cur = db.conn.read().execute(
-            "SELECT principal_id, ts FROM access_event ORDER BY rowid DESC LIMIT ?", (int(rows),))
-        got = cur.fetchall()
-    except Exception:  # noqa: BLE001 — a store with no access log warms no one
-        logger.debug("warm-up: the access log could not be read", exc_info=True)
+            "SELECT grantee_id FROM grant_reach WHERE state = 'active' AND grantee_type = 'user' "
+            "AND grantee_id IS NOT NULL GROUP BY grantee_id ORDER BY grantee_id LIMIT ?", (int(limit) if limit > 0 else -1,))
+        return [str(p) for (p,) in cur.fetchall()]
+    except Exception:  # noqa: BLE001 — a store with no grants warms no one
+        logger.debug("warm-up: the grants could not be read", exc_info=True)
         return []
-    out: List[str] = []
-    seen: set = set()
-    for principal, ts in got:
-        if not principal or principal in seen or not isinstance(ts, str) or ts < cutoff:
-            continue
-        seen.add(principal)
-        out.append(str(principal))
-    return out
 
 
 def warm_one(db: Any, principal_id: str) -> None:
@@ -81,35 +69,40 @@ def warm_one(db: Any, principal_id: str) -> None:
 
 
 def run(db: Any, principals: List[str], until: float, now: Callable[[], float] = time.monotonic,
-        warm: Callable[[Any, str], None] = warm_one) -> int:
-    """Warm each of principals in turn until all are done or now() reaches until; the number warmed."""
-    n = 0
+        warm: Callable[[Any, str], None] = warm_one, clock: Callable[[], float] = time.perf_counter) -> int:
+    """Warm each of principals in turn until all are done or now() reaches until; the number warmed.
+    It logs how long the warm-up took and how long its slowest holder took, by `clock`."""
+    n, slowest = 0, 0.0
+    began = clock()
     try:
         for principal in principals:
             if now() >= until:
                 break
+            started = clock()
             try:
                 warm(db, principal)
                 n += 1
             except Exception:  # noqa: BLE001 — one principal that cannot be warmed is warmed by its search
                 logger.debug("warm-up: %s not warmed", principal, exc_info=True)
+            slowest = max(slowest, clock() - started)
             with _lock:
                 _state["warmed"] = n
     finally:
         with _lock:
             _state["done"] = True
-    logger.info("warm-up: %d of %d recent principals warmed%s", n, len(principals),
-                "" if n == len(principals) else ", the rest at their first search")
+    logger.info("warm-up: %d of %d grant holders warmed in %.1f s, the slowest in %.2f s%s", n,
+                len(principals), clock() - began, slowest,
+                "" if n == len(principals) else "; the rest at their first search")
     return n
 
 
 def start(db: Any, bound: Optional[float] = None, now: Callable[[], float] = time.monotonic,
           principals: Optional[List[str]] = None, warm: Callable[[Any, str], None] = warm_one,
           thread: Callable[..., Any] = threading.Thread) -> Any:
-    """Start the warm-up of the recent principals on a thread of its own; `ready` is False until it is
+    """Start the warm-up of the people who hold grants on a thread of its own; `ready` is False until it is
     done or bound seconds have passed. Returns the thread, or None when there is no one to warm."""
     bound = bound_s() if bound is None else bound
-    who = (recent_principals(db) if principals is None else principals)[:most()]
+    who = (grant_holders(db, most()) if principals is None else principals)[:most()]
     until = now() + bound
     with _lock:
         _state.update(until=until, done=not who or bound <= 0, warmed=0, of=len(who))
@@ -119,6 +112,16 @@ def start(db: Any, bound: Optional[float] = None, now: Callable[[], float] = tim
                 name="mantle-warmup")
     th.start()
     return th
+
+
+async def hold(th: Any, now: Callable[[], float] = time.monotonic) -> None:
+    """Wait, off the event loop, until the warm-up th is done or its bound passes. None waits for nothing."""
+    if th is None:
+        return
+    with _lock:
+        until = _state["until"]
+    left = 0.0 if until is None else max(0.0, until - now())
+    await asyncio.to_thread(th.join, left)
 
 
 def ready(now: Optional[Callable[[], float]] = None) -> bool:

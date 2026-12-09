@@ -6,7 +6,8 @@ edge. This module is the one place it is walked: `cone` walks it whole, for the 
 `lightcone.LightConeResolver` holds, and `Visible` answers it at chosen artifacts. A list query that
 already names its candidates (a typed listing, say) only needs the cone at those candidates.
 `Reach` answers that from two ends: a walk down from the grant seeds and a walk up from the
-candidates, each over the same edges the cone reads (`lattice_api.cone_neighbours`), and each step taken on the smaller frontier. The walk that closes first
+candidates, each over the same edges the cone reads (`lattice_api.cone_neighbours`), and each step taken on the smaller frontier, the up walk on a tie: a node has few parents
+and a container may have many members. The walk that closes first
 settles the answer:
 
 - the down walk closes: a candidate is reached when the down walk holds it;
@@ -65,7 +66,7 @@ class Reach:
         parents: Dict[str, List[str]] = {}
         front = sorted(pending)
         while True:
-            if not self._closed and not self._stuck and len(self._front) <= len(front):
+            if not self._closed and not self._stuck and len(self._front) < len(front):
                 self._step_down()
                 hit = {t for t in pending if t in self._down}
                 if hit:

@@ -45,6 +45,11 @@ class _FakeArtifactStore:
     def get_many(self, artifact_ids) -> dict[str, dict]:
         return {a: self._docs[a] for a in dict.fromkeys(artifact_ids) if a in self._docs}
 
+    def list_artifacts(self, *, collection_id=None, include_archived=False, **_):
+        """The store's collection index: a scoped recall finds its candidates by it."""
+        return [d for d in self._docs.values()
+                if collection_id is None or d.get("collection_id") == collection_id]
+
     def versions_of(self, root_id: str) -> list[dict]:
         return list(self._versions.get(root_id, []))
 
@@ -868,6 +873,22 @@ class TestScopeFiltering:
             candidate_budget=1,
         )
         assert [c["artifact_id"] for c in out["candidates"]] == ["art-A"]
+
+    def test_the_resolve_returns_its_contexts_already_scoped(self):
+        """The scope is applied once, inside the resolve: its contexts and its artifacts both
+        come back narrowed, so no caller filters them again."""
+        from mantle.search.mantle.lightcone import resolve_authorized_scope
+        docs = self._make_docs_two_collections()
+        scoped = resolve_authorized_scope(
+            _FakeStoreDB(docs), "user-1",
+            lightcone=_FakeLightCone(authorized=["art-A", "art-B"]), scope=["col-A"],
+        )
+        assert {c for _, c in scoped.contexts} == {"col-A"}
+        assert scoped.artifact_ids == frozenset({"art-A"})
+        whole = resolve_authorized_scope(
+            _FakeStoreDB(docs), "user-1", lightcone=_FakeLightCone(authorized=["art-A", "art-B"]),
+        )
+        assert {c for _, c in whole.contexts} == {"col-A", "col-B"}
 
     def test_scope_none_searches_all_contexts(self):
         docs = self._make_docs_two_collections()

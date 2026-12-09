@@ -152,7 +152,9 @@ def _no_content_in(events: list) -> None:
     deleted = [e for e in events if getattr(e, "name", "") == "artifact.deleted"]
     assert deleted, "the delete was not announced"
     for e in deleted:
-        assert set(e.payload) <= {"artifact_id", "id", "collection_id"}, e.payload
+        # Ids, the type and the creator: what a subscriber filters on, never the body.
+        assert set(e.payload) <= {"artifact_id", "id", "collection_id", "content_type",
+                                  "created_by"}, e.payload
 
 
 async def test_a_deleted_artifact_takes_every_version_and_every_blob(shard, monkeypatch):

@@ -30,7 +30,8 @@ Only what Origin has not co-signed goes: an edge or grant whose receipt the stor
 (written when the change was journaled, or by an earlier run) is left out (`pending`). Once
 changes are journaled as they happen, Origin accepts a bootstrap only for ids it has not seen, and
 only for ids the operator listed when opening the window, so a run is told which ids it may state
-(`--ids-stdin`, one id per line): an entry touching any other id is left out. `--ids` prints the
+(`--ids-stdin`, one id per line): an entry stating any other id is left out, where an edge
+states only its member, so a collection made before the ledger comes in under one made since. `--ids` prints the
 ids the pending entries touch, for Origin to filter and list (`origin.scripts.authority_bootstrap
 --unseen`, then `--ids-stdin`). With `--ids-stdin` the plan reads only what touches a listed id:
 the containment edges with a listed end (by the edge indexes, in chunks of `IDS_CHUNK`), the roots
@@ -38,7 +39,9 @@ of listed principals and the grants naming a listed id. A pass then spends its b
 posting, not rescanning the store.
 
 A row Origin refuses as malformed (400: a grant with no grantee, an id longer than Origin keeps)
-reaches no one; it is counted by reason and the run goes on. Any other refusal stops the run.
+reaches no one; it is counted by reason and the run goes on. A row Origin refuses because the
+ledger already holds it (an ordinary entry made it, and this store kept no receipt) is counted as
+held at Origin and the run goes on. Any other refusal stops the run.
 
 Paced (`mantle.system.pace`): each call waits for the job's rate (`--rate`, or `MANTLE_JOB_RATE`,
 entries a second), a 5xx or an unreachable Origin is tried again after a back-off, and a slow
@@ -220,6 +223,16 @@ def entry_ids(entry: dict) -> list:
     return [entry["principal_id"]]
 
 
+def stated_ids(entry: dict) -> list:
+    """The ids a bootstrap entry must find unseen at Origin (`authority_ledger._bootstrap_allowed`):
+    an edge states only its member, since a collection made before the ledger may sit under one
+    made since; every other entry states each id it names. The listed ids are the unseen ones, so
+    an edge whose member is listed goes, and Origin refuses it when the member is seen after all."""
+    if entry["kind"] == "edge.add":
+        return [entry["dst"]]
+    return entry_ids(entry)
+
+
 def pending(db, p: Optional[dict] = None) -> dict:
     """The plan without the edges and grants whose receipt the store keeps: Origin co-signed
     those already. A key root keeps no receipt, so every root stays; Origin's filter of the ids
@@ -249,10 +262,19 @@ def _key(entry: dict) -> str:
     return f"edge:{entry['src']} {entry['dst']}"
 
 
+#: Origin's words for a bootstrap row it already holds from an ordinary entry
+#: (`authority_ledger._bootstrap_allowed`): a grant, an edge or an id the ledger already holds.
+_HELD_AT_ORIGIN = "the ledger already holds"
+
+
+def _already_held(answer: dict) -> bool:
+    return answer.get("status") == 403 and _HELD_AT_ORIGIN in str(answer.get("detail") or "")
+
+
 def cosign(db, custodian, bootstrap_credential: str, only: Optional[set] = None,
            pace=None) -> dict:
     """Submit the pending entries as bootstrap entries and keep the receipts; with `only`, just
-    the entries whose ids are all in it. Returns the counts. Each call goes at `pace`
+    the entries whose stated ids are all in it (`stated_ids`). Returns the counts. Each call goes at `pace`
     (`mantle.system.pace.Pace`; unpaced when None), which tries a 5xx again after a back-off.
     Stops at the first refusal, naming it: a partial replica is safe to extend by running again."""
     from mantle.clients.origin_key_share_client import (BOOTSTRAP_CHUNK, AuthorityRefused,
@@ -270,11 +292,12 @@ def cosign(db, custodian, bootstrap_credential: str, only: Optional[set] = None,
     counts = {"edges": 0, "roots": 0, "grants": 0, "appended": 0, "unchanged": 0,
               "secondary": p["secondary"], "held": p["held"], "left_out": 0, "malformed": 0,
               "left_out_by_kind": {"edges": 0, "roots": 0, "grants": 0}, "left_out_grantees": {},
-              "malformed_by_reason": {}, "malformed_by_kind": {"edges": 0, "roots": 0, "grants": 0}}
+              "malformed_by_reason": {}, "malformed_by_kind": {"edges": 0, "roots": 0, "grants": 0},
+              "held_at_origin": 0, "held_at_origin_by_kind": {"edges": 0, "roots": 0, "grants": 0}}
     todo = []
     for group in ("edges", "roots", "grants"):
         for entry in p[group]:
-            if only is not None and not set(entry_ids(entry)) <= only:
+            if only is not None and not set(stated_ids(entry)) <= only:
                 counts["left_out"] += 1
                 counts["left_out_by_kind"][group] += 1
                 if group == "grants":
@@ -285,8 +308,9 @@ def cosign(db, custodian, bootstrap_credential: str, only: Optional[set] = None,
     progress = Progress(len(todo))
     logger.info("co-signing %d entr%s; %d left out as touching ids Origin has seen", len(todo),
                 "y" if len(todo) == 1 else "ies", counts["left_out"])
-    for at in range(0, len(todo), BOOTSTRAP_CHUNK):
-        chunk = todo[at:at + BOOTSTRAP_CHUNK]
+    queue = todo
+    while queue:
+        chunk, queue = queue[:BOOTSTRAP_CHUNK], queue[BOOTSTRAP_CHUNK:]
         pace.tick(len(chunk))
         answers = pace.call(custodian.submit_bootstrap_entries, [e for _, e in chunk],
                             credential=bootstrap_credential)
@@ -295,8 +319,14 @@ def cosign(db, custodian, bootstrap_credential: str, only: Optional[set] = None,
             progress.step(group)
             if answer.get("outcome") == "refused":
                 # A malformed row (a grant with no grantee, an id past Origin's length) is refused
-                # as a 400 and reaches no one: it is counted by reason and the run goes on. Any
-                # other refusal is Origin's authority speaking, and stops the run.
+                # as a 400 and reaches no one: it is counted by reason and the run goes on. So is
+                # a row Origin already holds from an ordinary entry, whose receipt this store does
+                # not keep: Origin has it, so nothing is missing. Any other refusal is Origin's
+                # authority speaking, and stops the run.
+                if _already_held(answer):
+                    counts["held_at_origin"] += 1
+                    counts["held_at_origin_by_kind"][group] += 1
+                    continue
                 if answer.get("status") != 400:
                     stop = AuthorityRefused(int(answer.get("status") or 403),
                                             answer.get("detail") or "refused")
@@ -321,7 +351,11 @@ def cosign(db, custodian, bootstrap_credential: str, only: Optional[set] = None,
         if stop is not None:
             raise stop
         if len(answers) < len(chunk):
-            raise CustodianUnavailable(f"Origin answered {len(answers)} of {len(chunk)} entries")
+            if not (answers and _already_held(answers[-1])):
+                raise CustodianUnavailable(f"Origin answered {len(answers)} of {len(chunk)} entries")
+            # Origin ends a call at a refusal that is not a malformed row: the rows after a held
+            # one go again.
+            queue = chunk[len(answers):] + queue
     progress.done()
     counts["retries"] = pace.retries
     return counts
@@ -410,7 +444,9 @@ def main(argv=None) -> int:
           f"left out, touching ids Origin has seen: {counts['left_out_by_kind']['edges']} edge(s), "
           f"{counts['left_out_by_kind']['roots']} root(s), {counts['left_out_by_kind']['grants']} grant(s); "
           f"malformed, refused: {counts['malformed_by_kind']['edges']} edge(s), "
-          f"{counts['malformed_by_kind']['roots']} root(s), {counts['malformed_by_kind']['grants']} grant(s)")
+          f"{counts['malformed_by_kind']['roots']} root(s), {counts['malformed_by_kind']['grants']} grant(s); "
+          f"held at Origin already, by an ordinary entry: {counts['held_at_origin_by_kind']['edges']} edge(s), "
+          f"{counts['held_at_origin_by_kind']['roots']} root(s), {counts['held_at_origin_by_kind']['grants']} grant(s)")
     for who, n in sorted(counts["left_out_grantees"].items()):
         print(f"left out: {n} grant(s) to {who}")
     for reason, n in sorted(counts["malformed_by_reason"].items()):

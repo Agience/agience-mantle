@@ -1,7 +1,7 @@
 """Unit tests for services.platform_settings_service.
 
 Covers the in-memory cache + DEFAULTS fallback chain, type coercion helpers,
-secret encryption, needs_setup gate, batch writes, and per-category grouping.
+secret encryption and batch writes.
 """
 
 from __future__ import annotations
@@ -119,39 +119,9 @@ class TestCoercion:
         svc._cache["k"] = "not-a-number"
         assert svc.get_int("k", default=99) == 99
 
-    def test_get_float_parses_valid(self, svc):
-        svc._cache["k"] = "3.14"
-        assert svc.get_float("k") == 3.14
-
-    def test_get_float_default_on_garbage(self, svc):
-        svc._cache["k"] = "x"
-        assert svc.get_float("k", default=1.0) == 1.0
-
-    def test_get_csv_list_splits_and_strips(self, svc):
-        svc._cache["k"] = "a, b ,c,,d"
-        assert svc.get_csv_list("k") == ["a", "b", "c", "d"]
-
-    def test_get_csv_list_default_when_empty(self, svc):
-        assert svc.get_csv_list("missing", default=["x"]) == ["x"]
-
 
 # ---------------------------------------------------------------------------
-# needs_setup
-# ---------------------------------------------------------------------------
-
-class TestNeedsSetup:
-    def test_true_when_setup_complete_not_set(self, svc):
-        # Default in DEFAULTS is "false"
-        assert svc.needs_setup() is True
-
-    def test_false_when_setup_complete_true(self, svc):
-        svc._cache["platform.setup_complete"] = "true"
-        svc._secret_flags["platform.setup_complete"] = False
-        assert svc.needs_setup() is False
-
-
-# ---------------------------------------------------------------------------
-# set_setting / set_many / delete_keys
+# set_setting / set_many
 # ---------------------------------------------------------------------------
 
 class TestWriters:
@@ -220,25 +190,6 @@ class TestWriters:
         # The reload was triggered (cache cleared by load_all on empty rows).
         assert svc.is_loaded is True
 
-    def test_delete_keys_removes_from_db_and_reloads(self, svc, tmp_path):
-        # Real temp lattice: settings live on the identity plane of the ONE store.
-        from mantle.db import lattice_api as api
-        from mantle.db import lattice_identity
-
-        db = api.open_database(str(tmp_path / "t.db"), origin="test-settings")
-        lattice_identity.set_platform_setting(db, key="k1", value="v1", category="c")
-        lattice_identity.set_platform_setting(db, key="k2", value="v2", category="c")
-
-        count = svc.delete_keys(db, ["k1", "k2", "missing"])
-        # Only the keys that existed count as deleted.
-        assert count == 2
-        assert lattice_identity.get_platform_setting(db, "k1") is None
-        assert lattice_identity.get_platform_setting(db, "k2") is None
-        # The cache was reloaded from the (now empty) store.
-        assert svc.is_loaded is True
-        assert svc._cache == {}
-
-
 # ---------------------------------------------------------------------------
 # Encryption round-trip + invalid token tolerance
 # ---------------------------------------------------------------------------
@@ -253,40 +204,6 @@ class TestEncryption:
         import pytest
         with pytest.raises(Exception):
             svc._decrypt("not-a-fernet-token")
-
-
-# ---------------------------------------------------------------------------
-# get_all_by_category
-# ---------------------------------------------------------------------------
-
-class TestGetAllByCategory:
-    def test_db_values_take_precedence_over_defaults(self, svc):
-        svc._cache["branding.title"] = "Custom"
-        svc._secret_flags["branding.title"] = False
-        grouped = svc.get_all_by_category()
-        branding = next(g for g in grouped["branding"] if g["key"] == "branding.title")
-        assert branding["value"] == "Custom"
-
-    def test_secret_values_are_masked(self, svc):
-        svc._cache["api.token"] = "ciphertext"
-        svc._secret_flags["api.token"] = True
-        grouped = svc.get_all_by_category(category="api")
-        token = next(g for g in grouped["api"] if g["key"] == "api.token")
-        assert token["value"] is None
-        assert token["is_secret"] is True
-
-    def test_defaults_filled_in_for_missing_keys(self, svc):
-        grouped = svc.get_all_by_category(category="branding")
-        keys = {g["key"] for g in grouped["branding"]}
-        # branding.title comes from DEFAULTS even with empty cache.
-        assert "branding.title" in keys
-
-    def test_invalidate_cache_resets(self, svc):
-        svc._cache["x"] = "y"
-        svc._loaded = True
-        svc.invalidate_cache()
-        assert svc._cache == {}
-        assert svc.is_loaded is False
 
 
 class TestSettingMapAgreesWithDefaults:
@@ -309,10 +226,6 @@ class TestSettingMapAgreesWithDefaults:
             var for var, _conv in config._SETTING_MAP.values() if not hasattr(config, var))
         assert absent == [], f"_SETTING_MAP targets non-existent config variables: {absent}"
 
-    def test_csv_list_keys_are_mapped_keys(self):
-        from mantle import config
-
-        assert config._CSV_LIST_KEYS <= set(config._SETTING_MAP)
 
 
 def _phase1_config():
@@ -368,9 +281,7 @@ class TestTheStoreNeverOverridesAConfigDefault:
         for key, (var, converter) in config._SETTING_MAP.items():
             raw = svc.get(key)
             assert raw is not None, f"{key!r} is unreachable from the store"
-            if key in config._CSV_LIST_KEYS:
-                value = config._csv_list(raw)
-            elif converter is not None:
+            if converter is not None:
                 value = converter(raw)
             else:
                 value = raw

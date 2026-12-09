@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 import uuid
 from typing import Any, Dict, Optional
@@ -55,24 +56,37 @@ def _pem() -> str:
 
 # -- instance / host identity (read from the shared instance.uuid) -----------
 
+class InstanceNamespaceUnreadable(RuntimeError):
+    """`instance.uuid` exists and does not read as a UUID: it is never replaced, since every id
+    derived from it would change with it."""
+
+
 def get_instance_namespace() -> uuid.UUID:
     """The per-deployment UUID4 that host, system-principal and seed ids are derived from (UUID5).
 
-    Stored at `config.keys_dir()/instance.uuid`, minted there on first call, and replaced if the
-    file is not a UUID. The seed loader uses this function too, so the system principal it seeds
-    is the one `get_system_principal_id` names.
+    Stored at `config.keys_dir()/instance.uuid` and minted there only when no such file exists.
+    A file that exists and does not read (an OS error such as "Too many open files", or text that
+    is not a UUID) raises `InstanceNamespaceUnreadable` and is left as it is: a new namespace
+    would move every derived id, the system principal's among them (B-7080). The seed loader uses this function too, so the system principal it seeds is the
+    one `get_system_principal_id` names.
     """
     path = config.keys_dir() / "instance.uuid"
-    if path.is_file():
+    if os.path.lexists(path):
         try:
-            return uuid.UUID(path.read_text(encoding="utf-8").strip())
-        except (ValueError, OSError):
-            logger.warning("instance.uuid at %s was unreadable — rotating", path)
-    new_ns = uuid.uuid4()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(str(new_ns), encoding="utf-8")
-    logger.info("Minted new instance namespace %s at %s", new_ns, path)
-    return new_ns
+            ns = uuid.UUID(path.read_text(encoding="utf-8").strip())
+        except (ValueError, OSError) as exc:
+            raise InstanceNamespaceUnreadable(
+                f"instance.uuid at {path} does not read ({exc}); it is left as it is") from exc
+    else:
+        ns = uuid.uuid4()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(path, "x", encoding="utf-8") as f:
+                f.write(str(ns))
+            logger.info("Minted new instance namespace at %s", path)
+        except FileExistsError:                 # minted meanwhile by another process: theirs
+            ns = uuid.UUID(path.read_text(encoding="utf-8").strip())
+    return ns
 
 
 def get_host_id() -> str:

@@ -203,6 +203,17 @@ def reading_prior() -> Iterator[None]:
         _prior.reset(token)
 
 
+def known_prior(artifact_id: str, context: Optional[Dict[str, Any]]) -> None:
+    """Tell the guards inside the current `reading_prior` block what ``artifact_id``'s stored
+    version holds (``None``: it does not exist), for a store that opens its own versions
+    (`mantle.core`). They then read no other store for it."""
+    memo = _prior.get()
+    if memo is None:
+        raise RuntimeError("known_prior is called inside reading_prior")
+    memo[str(artifact_id)] = ((context is not None),
+                              None if context is None else {"context": dict(context)})
+
+
 def opened_prior(db: Any, artifact_id: Optional[str]) -> Tuple[bool, Optional[Dict[str, Any]]]:
     """(exists, the stored version opened, or None when it cannot be opened here). Each caller gets
     its own copy."""
@@ -354,15 +365,22 @@ def _write_provider(db: Any, doc: Dict[str, Any], pctx: Dict[str, Any], as_strin
                                           conn=db.conn)
 
 
-def _number(db: Any, entity: Any, field: str, rule: dict, provider_id: str,
-            doc: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Callable[[], None]]]:
-    pctx, p_string = _ctx_of(doc.get("context"))
+def number_values(pctx: Dict[str, Any], field: str, rule: dict) -> Dict[str, Any]:
+    """The values a ``number`` create stamps, taking the provider's next number into ``pctx``,
+    which the caller writes back in the create's transaction."""
     number = _last_of(pctx) + 1
     pctx["last"] = number
-    _write_provider(db, doc, pctx, p_string)
     values: Dict[str, Any] = {field: number}
     if rule.get("key"):
         values[rule["key"]] = _key_of(pctx, number)
+    return values
+
+
+def _number(db: Any, entity: Any, field: str, rule: dict, provider_id: str,
+            doc: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Callable[[], None]]]:
+    pctx, p_string = _ctx_of(doc.get("context"))
+    values = number_values(pctx, field, rule)
+    _write_provider(db, doc, pctx, p_string)
     return values, []
 
 
@@ -456,18 +474,19 @@ def _stored_number(value: Decimal) -> Any:
     return int(value) if value == value.to_integral_value() else float(value)
 
 
-def _add(db: Any, entity: Any, field: str, rule: dict, provider_id: str,
-         doc: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Callable[[], None]]]:
+def add_values(ctx: Dict[str, Any], pctx: Dict[str, Any], field: str, rule: dict,
+               provider_id: str) -> Dict[str, Any]:
+    """The value an ``add`` create stamps, adding its amount (from ``ctx``, the created
+    artifact's context) to the provider's ``pctx``, which the caller writes back in the create's
+    transaction. Past the limit, or with no limit, it is refused."""
     amount_field, to, limit_field = rule.get("amount"), rule.get("to"), rule.get("limit")
     if not (amount_field and to and limit_field):
         raise CreateRefused(409, f"the rule on {field} must name amount, to and limit to add to "
                                  f"{provider_id}; nothing was created")
-    ctx, _ = _ctx_of(getattr(entity, "context", None))
     amount = _quantity(ctx.get(amount_field))
     if amount is None:
         raise CreateRefused(422, f"{amount_field} must be a number of zero or more; nothing was "
                                  "created")
-    pctx, p_string = _ctx_of(doc.get("context"))
     limit = _quantity(pctx.get(limit_field))
     if limit is None:
         raise CreateRefused(409, f"{provider_id} has no {limit_field} to add against; nothing "
@@ -477,8 +496,16 @@ def _add(db: Any, entity: Any, field: str, rule: dict, provider_id: str,
         raise CreateRefused(409, f"adding {amount} to {to} on {provider_id} would pass its "
                                  f"{limit_field} ({total} of {limit}); nothing was created")
     pctx[to] = _stored_number(total + amount)
+    return {field: provider_id}
+
+
+def _add(db: Any, entity: Any, field: str, rule: dict, provider_id: str,
+         doc: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Callable[[], None]]]:
+    ctx, _ = _ctx_of(getattr(entity, "context", None))
+    pctx, p_string = _ctx_of(doc.get("context"))
+    values = add_values(ctx, pctx, field, rule, str(doc.get("root_id") or provider_id))
     _write_provider(db, doc, pctx, p_string)
-    return {field: str(doc.get("root_id") or provider_id)}, []
+    return values, []
 
 
 #: What a create does at an edged artifact, by the verb its type declares.
@@ -489,15 +516,19 @@ _VERBS: Dict[str, Callable[..., Tuple[Dict[str, Any], List[Callable[[], None]]]]
 }
 
 
-def _verb_of(provider_id: str, doc: Dict[str, Any]) -> Callable[..., Any]:
+def verb_of(provider_id: str, content_type: str) -> str:
+    """The verb a create does at ``provider_id``, by the type it declares."""
     from mantle.services import type_offers
-    pctx, _ = _ctx_of(doc.get("context"))
-    ct = doc.get("content_type") or pctx.get("content_type") or ""
-    does = type_offers.on_create_does(ct)
+    does = type_offers.on_create_does(content_type)
     if does not in _VERBS:
-        raise CreateRefused(409, f"the type of {provider_id} ({ct or 'none'}) declares nothing "
-                                 "to do on create; nothing was created")
-    return _VERBS[does]
+        raise CreateRefused(409, f"the type of {provider_id} ({content_type or 'none'}) declares "
+                                 "nothing to do on create; nothing was created")
+    return does
+
+
+def _verb_of(provider_id: str, doc: Dict[str, Any]) -> Callable[..., Any]:
+    pctx, _ = _ctx_of(doc.get("context"))
+    return _VERBS[verb_of(provider_id, doc.get("content_type") or pctx.get("content_type") or "")]
 
 
 # ── the stamp `token` ────────────────────────────────────────────────────────────────────────

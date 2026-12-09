@@ -33,9 +33,10 @@ def action_params():
              if isinstance(op, dict)
              for param in (op.get("parameters") or [])
              if param.get("name") == "action"]
-    # Both known routes that take a caller-supplied action. If this number moves, a route was
-    # added or removed — decide deliberately whether it belongs, do not just re-pin.
-    assert len(found) == 2, "expected 2 `action` parameters, found %d: %r" % (
+    # The known routes that take a caller-supplied action: /artifacts/visible, /grants/my-access
+    # and /core/visible. If this number moves, a route was added or removed — decide
+    # deliberately whether it belongs, do not just re-pin.
+    assert len(found) == 3, "expected 3 `action` parameters, found %d: %r" % (
         len(found), [(m, p) for m, p, _ in found])
     return found
 

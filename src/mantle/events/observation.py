@@ -15,11 +15,6 @@ The two halves of "observation" pull apart, and only one of them is an edge.
 * **The occurrence** — *at 13:44:58 this observer looked, having asked X, and got back Y* — must
   NOT collapse. Every occurrence is a distinct fact and the whole content of an audit.
 
-`db/schema.py` states the same thing from the other side, as its reason for keeping `access_event`
-out of the edge table: an upsert by `(src, dst, label)` "would collapse repeated accesses of the
-same (principal, artifact, action) into one row and destroy the history an audit log exists to
-keep."
-
 So the occurrence goes to the durable `EventLog`, which is append-only and ordered by
 `(origin, seq)` — occurrences are what it holds natively. Nothing here forecloses the standing
 edge: when one is wanted, it is derived from these, and the two agree by construction because one

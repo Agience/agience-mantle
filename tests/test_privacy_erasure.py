@@ -20,7 +20,6 @@ What is asserted here, and why each assertion has a refusal beside it:
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -33,7 +32,6 @@ if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
 from mantle.db import lattice_identity  # noqa: E402
-from mantle.db import audit as lattice_audit  # noqa: E402
 from mantle.db.lattice_api import LatticeDatabase  # noqa: E402
 from mantle.routers.system_router import router  # noqa: E402
 from mantle.services.dependencies import AuthContext, get_auth, get_store_db  # noqa: E402
@@ -287,56 +285,3 @@ def test_create_person_error_does_not_log_the_email(db, caplog, monkeypatch):
         assert lattice_identity.create_person(db, {"id": "p-9", "email": "jane@example.com"}) is None
     assert "jane@example.com" not in caplog.text
     assert "p-9" in caplog.text
-
-
-# ---------------------------------------------------------------------------
-# Audit retention — unlimited by default, bounded when asked
-# ---------------------------------------------------------------------------
-
-def _append(db, artifact_id: str, *, ts: str) -> None:
-    lattice_audit.append_access_events(db.conn, [{
-        "principal_id": "p-1", "artifact_id": artifact_id, "action": "read",
-        "result": "allowed", "ts": ts, "ctx": {}}])
-
-
-def _count(db) -> int:
-    return db.conn.read().execute("SELECT COUNT(*) AS n FROM access_event").fetchone()["n"]
-
-
-def test_retention_is_unlimited_by_default(db, monkeypatch):
-    monkeypatch.delenv("MANTLE_AUDIT_RETENTION_DAYS", raising=False)
-    old = (datetime.now(timezone.utc) - timedelta(days=4000)).isoformat()
-    _append(db, "a-1", ts=old)
-
-    assert lattice_audit.retention_days() == 0
-    assert lattice_audit.retention_cutoff() is None
-    assert lattice_audit.prune_access_events(db.conn) == 0
-    assert _count(db) == 1                      # nothing was deleted
-
-
-def test_retention_prunes_only_what_is_older_than_the_bound(db, monkeypatch):
-    monkeypatch.setenv("MANTLE_AUDIT_RETENTION_DAYS", "30")
-    now = datetime.now(timezone.utc)
-    _append(db, "a-old", ts=(now - timedelta(days=90)).isoformat())
-    _append(db, "a-new", ts=(now - timedelta(days=1)).isoformat())
-
-    assert lattice_audit.prune_access_events(db.conn) == 1
-    assert _count(db) == 1
-    assert lattice_audit.access_log_of(db.conn, "a-new")      # the recent one survives
-    assert lattice_audit.access_log_of(db.conn, "a-old") == []
-
-
-def test_an_unparseable_retention_setting_retains_rather_than_guesses(db, monkeypatch):
-    """Deleting an audit trail because a setting was mistyped is the worse failure."""
-    monkeypatch.setenv("MANTLE_AUDIT_RETENTION_DAYS", "thirty")
-    _append(db, "a-1", ts=(datetime.now(timezone.utc) - timedelta(days=9999)).isoformat())
-    assert lattice_audit.retention_days() == 0
-    assert lattice_audit.prune_access_events(db.conn) == 0
-    assert _count(db) == 1
-
-
-def test_prune_is_idempotent(db, monkeypatch):
-    monkeypatch.setenv("MANTLE_AUDIT_RETENTION_DAYS", "1")
-    _append(db, "a-1", ts=(datetime.now(timezone.utc) - timedelta(days=10)).isoformat())
-    assert lattice_audit.prune_access_events(db.conn) == 1
-    assert lattice_audit.prune_access_events(db.conn) == 0

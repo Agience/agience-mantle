@@ -24,7 +24,8 @@ PATH = "/.well-known/oauth-protected-resource"
 def _reload(monkeypatch, **env):
     """Rebuild config with a controlled environment. Returns the config module."""
     for k in ("AGIENCE_TRUSTED_ISSUERS", "ORIGIN_URI", "AUTHORITY_ISSUER",
-              "MANTLE_URI", "MANTLE_OIDC_SCOPE"):
+              "MANTLE_URI", "MANTLE_OIDC_SCOPE",
+              "IDP_PROVIDER", "IDP_ORG", "IDP_AUTHORIZATION_SERVER", "IDP_ISSUER"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("AGIENCE_NO_DOTENV", "1")
     for k, v in env.items():
@@ -342,3 +343,54 @@ def test_explicit_headers_on_an_HTTPException_are_no_longer_discarded(monkeypatc
     r = TestClient(main.app).get("/_test_headers")
     assert r.status_code == 429
     assert r.headers.get("retry-after") == "42"
+
+
+# ---------------------------------------------------------------------------
+# The node's identity provider, read through prism's provider contract
+# ---------------------------------------------------------------------------
+def _fake_kind():
+    """A fake adapter kind, registered through the contract as a vendor adapter is: it derives its
+    issuer from the org and the authorization server, so the metadata can only name the issuer the
+    contract gave."""
+    from prism.trust.identity import IdentityProvider, ProviderError, register
+
+    @register("fake-idp")
+    class FakeIssuer(IdentityProvider):
+        @classmethod
+        def from_config(cls, cfg):
+            if not cfg.get("org"):
+                raise ProviderError("the fake issuer needs an org")
+            return cls(issuer=f"{cfg['org']}/oauth2/{cfg.get('authorization_server') or 'default'}")
+
+    return FakeIssuer
+
+
+def test_the_metadata_names_the_configured_identity_provider(monkeypatch):
+    _fake_kind()
+    client, _ = _client(monkeypatch, MANTLE_URI="https://mantle.example.test", IDP_PROVIDER="fake-idp",
+                        IDP_ORG="idp.example.test", IDP_AUTHORIZATION_SERVER="mcp")
+    doc = client.get(PATH).json()
+    assert doc["authorization_servers"] == ["https://idp.example.test/oauth2/mcp"]
+
+
+def test_the_identity_provider_comes_after_the_issuer_a_browser_is_sent_to(monkeypatch):
+    _fake_kind()
+    cfg = _reload(monkeypatch, ORIGIN_URI="https://origin.example.test", IDP_PROVIDER="fake-idp",
+                  IDP_ORG="https://idp.example.test")
+    assert cfg.authorization_servers() == ["https://origin.example.test",
+                                           "https://idp.example.test/oauth2/default"]
+
+
+def test_a_generic_provider_is_named_by_its_explicit_issuer(monkeypatch):
+    cfg = _reload(monkeypatch, IDP_PROVIDER="oidc", IDP_ISSUER="https://idp.example.test/realm/")
+    assert cfg.authorization_servers() == ["https://idp.example.test/realm"]
+
+
+def test_a_provider_block_the_contract_refuses_names_no_server(monkeypatch):
+    """A kind prism does not know, or a block its adapter refuses, publishes nothing rather than a
+    guess: metadata that names a provider must name one that was resolved."""
+    _fake_kind()
+    assert _reload(monkeypatch, IDP_PROVIDER="no-such-kind",
+                   IDP_ISSUER="https://idp.example.test").authorization_servers() == []
+    assert _reload(monkeypatch, IDP_PROVIDER="fake-idp").authorization_servers() == []
+    assert _reload(monkeypatch, IDP_PROVIDER="oidc").authorization_servers() == []

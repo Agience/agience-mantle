@@ -118,25 +118,6 @@ def _collection_of(doc) -> Optional[str]:
     return str(collection_id) if collection_id else None
 
 
-def _within_scope(predicate, allowed):
-    """``predicate`` met with membership in the ``allowed`` collections.
-
-    ``None`` for ``allowed`` means no scope and returns ``predicate`` unchanged, so an unscoped
-    recall resolves exactly as it would with no scope named. A scope only ever narrows: a doc
-    outside it is dropped whatever ``predicate`` says, and a doc inside it still has to pass
-    ``predicate``.
-    """
-    if allowed is None:
-        return predicate
-
-    def _scoped(doc) -> bool:
-        if _collection_of(doc) not in allowed:
-            return False
-        return predicate is None or bool(predicate(doc))
-
-    return _scoped
-
-
 def _warn_unprovisioned_once() -> None:
     """Report the unprovisioned node once, at WARNING.
 
@@ -477,18 +458,16 @@ class MantleSseSearchAccessor:
         # is a function of the CONTEXTS, which are what that loop produces, so it meets in a
         # second phase inside the same call. Either way the set that comes back is a subset of
         # what the light cone returned, by construction rather than by discipline.
-        # An explicit scope (body.scope -> query.scope) narrows the artifact set as a predicate on
-        # each doc's collection, so `artifact_ids` and its timestamps narrow with `contexts`: every
-        # ordering ranks within `artifact_ids`, and a scope applied to the contexts alone leaves
-        # out-of-scope hits in that set.
-        scope = getattr(query, "scope", None)
-        allowed = {str(c) for c in scope} if scope else None
+        # An explicit scope (body.scope -> query.scope) goes to the resolve, which narrows
+        # `artifact_ids`, its timestamps and `contexts` to it together: every ordering ranks within
+        # `artifact_ids`, and a scope applied to the contexts alone leaves out-of-scope hits there.
         authorized = resolve_authorized_scope(
             self._store_db,
             principal_id=query.user_id,
             lightcone=self._lightcone,
-            artifact_predicate=_within_scope(plan.predicate, allowed),
+            artifact_predicate=plan.predicate,
             token_lookup=token_lookup,
+            scope=getattr(query, "scope", None),
         )
         contexts = authorized.contexts
 
@@ -502,15 +481,6 @@ class MantleSseSearchAccessor:
         # same `total`, and nothing in the response distinguishes them.
         if not authorized.artifact_ids:
             return _nothing()
-
-        # Respect explicit scope from the router (body.scope → query.scope).
-        # When scope is set, restrict to only the requested containers.
-        # This is distinct from collection_ids (which carries the full authorized
-        # set); scope is set only for user-explicit or principal-restricted searches.
-        scope = getattr(query, "scope", None)
-        if scope:
-            allowed = set(scope)
-            contexts = [(principal, col) for principal, col in contexts if col in allowed]
 
         # The counts, never the query: what a person searched for is theirs (2026-10-29, sealing).
         logger.info(
@@ -582,16 +552,14 @@ class MantleSseSearchAccessor:
             raise FusedNeedsBoth(
                 "sort=fused fuses the query's terms with its vector, so it needs both: send "
                 "`query_text` with at least one search term and `vector` with its `space_id`")
-        scope = getattr(query, "scope", None)
-        allowed = {str(c) for c in scope} if scope else None
-
         def _resolve(lookup):
             return resolve_authorized_scope(
                 self._store_db,
                 principal_id=query.user_id,
                 lightcone=self._lightcone,
-                artifact_predicate=_within_scope(plan.predicate, allowed),
+                artifact_predicate=plan.predicate,
                 token_lookup=lookup,
+                scope=getattr(query, "scope", None),
             )
 
         readable = _resolve(None)
@@ -602,8 +570,6 @@ class MantleSseSearchAccessor:
                    if matched is not None and matched.artifact_ids and coverage else [])
 
         contexts = list(readable.contexts)
-        if allowed:
-            contexts = [(principal, col) for principal, col in contexts if col in allowed]
         vector = self._by_cosine(query, contexts, list(embedding), readable) if contexts else []
         if vector is None:
             # The router refused a vector this node cannot place, so the arm failing here is a
@@ -1267,14 +1233,13 @@ class MantleSseSearchAccessor:
             )
 
         token_lookup, _coverage = self._narrowing(query, plan)
-        scope = getattr(query, "scope", None)
-        allowed = {str(c) for c in scope} if scope else None
         authorized = resolve_authorized_scope(
             self._store_db,
             principal_id=query.user_id,
             lightcone=self._lightcone,
-            artifact_predicate=_within_scope(plan.predicate, allowed),
+            artifact_predicate=plan.predicate,
             token_lookup=token_lookup,
+            scope=getattr(query, "scope", None),
         )
         contexts = authorized.contexts
         if not authorized.artifact_ids:
@@ -1283,9 +1248,6 @@ class MantleSseSearchAccessor:
             # either named something this principal cannot read. Reached without opening an
             # index beyond the ones the narrowing already read.
             return {"candidates": [], "model_id": None}
-        if allowed is not None:
-            contexts = [(p, c) for p, c in contexts if c in allowed]
-
         logger.info(
             "raw query: narrowed to %d artifacts over %d contexts (budget=%d)",
             len(authorized.artifact_ids), len(contexts), candidate_budget,

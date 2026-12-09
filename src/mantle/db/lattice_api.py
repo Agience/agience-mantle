@@ -2213,6 +2213,14 @@ def active_reach(db: LatticeDatabase, grantee_id: str, grantee_type: str = "user
     return [(g.resource_id, g.mask, g.id) for g in active_reach_grants(db, grantee_id, grantee_type)]
 
 
+def get_grants_for_grantee(db: LatticeDatabase, grantee_id: str, grantee_type: str = "user") -> list:
+    """ALL grants naming a grantee, any state but archived (the admin view, as
+    `get_grants_for_collection` is for a resource)."""
+    return [from_lattice_doc(d, GrantEntity)
+            for d in _grant_docs_by(db, "grantee_id", grantee_id)
+            if d.get("grantee_type") == grantee_type and state_of(d) != "archived"]
+
+
 def get_grants_for_collection(db: LatticeDatabase, collection_id: str) -> list:
     """ALL grants on a resource, any state (the admin/share management view).
 

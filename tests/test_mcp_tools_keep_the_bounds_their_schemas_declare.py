@@ -1,12 +1,13 @@
 """An MCP tool keeps every bound its schema declares, before any handler runs.
 
-A list tool hands its page straight to the handler, so a limit of 100000 read and decrypted the
-whole cone in one call and a negative offset sliced from the end. One check reads the bounds the
-TOOLS schemas declare, for every tool, and refuses a call that breaks one with INVALID_PARAMS.
+A list tool hands its page straight to what answers it (the core, for `list_artifacts`,
+`get_children` and `list_links`), so a limit of 100000 would read and decrypt the whole cone in one
+call and a negative offset would slice from the end. One check reads the bounds the TOOLS schemas
+declare, for every tool, and refuses a call that breaks one with INVALID_PARAMS.
 """
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -23,9 +24,16 @@ def _call(name, arguments):
 
 
 @pytest.fixture(autouse=True)
-def _signed_in():
+def _signed_in(monkeypatch):
+    from mantle.core import router as core_router
     app.dependency_overrides[get_auth] = lambda: AuthContext(
         principal_id="u-1", principal_type="user", user_id="u-1")
+    monkeypatch.setattr(core_router, "_core", MagicMock())
+
+
+def _core_call(**kw):
+    """The core's answer to a tool, replaced by a recorder."""
+    return patch("mantle.core.artifacts.call", new=MagicMock(**kw))
 
 
 REFUSED = [
@@ -48,9 +56,7 @@ REFUSED = [
 @pytest.mark.anyio
 @pytest.mark.parametrize("name,arguments", REFUSED)
 async def test_a_call_past_a_declared_bound_is_refused_before_the_handler(client, name, arguments):
-    handlers = {"list_artifacts": "list_visible", "get_children": "list_children",
-                "list_links": "list_links"}
-    with patch.object(mcp_router.artifacts, handlers[name], new=AsyncMock()) as handler:
+    with _core_call() as handler:
         body = (await client.post("/mcp", json=_call(name, arguments))).json()
     assert body.get("error", {}).get("code") == INVALID_PARAMS, body
     key = next(k for k in arguments if k != "artifact_id")
@@ -66,12 +72,11 @@ async def test_a_call_past_a_declared_bound_is_refused_before_the_handler(client
     ("list_links", {"artifact_id": "a-1", "relationship": "cites"}),
 ])
 async def test_a_call_inside_the_bounds_reaches_the_handler(client, name, arguments):
-    handlers = {"list_artifacts": "list_visible", "list_links": "list_links"}
-    with patch.object(mcp_router.artifacts, handlers[name],
-                      new=AsyncMock(return_value={"items": []})) as handler:
+    with _core_call(return_value={"items": []}) as handler:
         body = (await client.post("/mcp", json=_call(name, arguments))).json()
     assert "error" not in body, body
-    handler.assert_awaited_once()
+    handler.assert_called_once()
+    assert handler.call_args.args[1:] == (name, arguments)
 
 
 def test_every_bound_a_tool_schema_declares_is_one_the_check_reads():

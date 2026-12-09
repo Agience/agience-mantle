@@ -34,7 +34,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from mantle.core import artifacts as core_artifacts
 from mantle.db.store import Database
+from mantle.search.mantle.request_scope import one_read
 from mantle.services.dependencies import AuthContext, get_auth, get_store_db, job_reach_of, offload_sync
 from mantle.routers import artifacts_router as artifacts
 from mantle.routers import grants_router as grants
@@ -759,80 +761,8 @@ async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
         # (`dependencies.JOB_REACH_ROUTES`); a held credential addresses what it reaches by id.
         raise HTTPException(status_code=403, detail=f"{name} answers from the person's whole "
                             "reach; this credential reaches only the items it was granted")
-    if name == "list_artifacts":
-        return await artifacts.list_visible(
-            content_type=args.get("content_type"),
-            action=args.get("action", "read"),
-            sort=args.get("sort"),
-            limit=int(args.get("limit", 100)),
-            offset=int(args.get("offset", 0)),
-            auth=auth,
-            store_db=store_db,
-        )
-    if name == "get_artifact":
-        # MCP carries no headers, so the `ETag` the handler sets rides in the result as `version`.
-        response = Response()
-        body = await artifacts.read_artifact(
-            artifact_id=args["artifact_id"], response=response, auth=auth, store_db=store_db,
-        )
-        return _with_version(body, response)
-    if name == "get_children":
-        return await artifacts.list_children(
-            artifact_id=args["artifact_id"], request=request,
-            content_type=args.get("content_type"), workspace_id=None,
-            state="archived" if args.get("state") == "archived" else "live",
-            limit=int(args.get("limit", 100)), offset=int(args.get("offset", 0)),
-            cursor=args.get("cursor") if isinstance(args.get("cursor"), str) else None,
-            links=None, with_links=args.get("with_links") is True, auth=auth, store_db=store_db,
-        )
-    if name == "list_links":
-        return await artifacts.list_links(
-            artifact_id=args["artifact_id"], direction=args.get("direction", "both"),
-            relationship=args.get("relationship"),
-            limit=int(args.get("limit", 100)), offset=int(args.get("offset", 0)),
-            store_db=store_db, auth=auth,
-        )
-    if name == "remove_links":
-        return await artifacts.remove_links(
-            artifact_id=args["artifact_id"], relationship=args["relationship"],
-            auth=auth, store_db=store_db,
-        )
-    if name == "create_artifact":
-        # The arguments are the REST body. `CreateArtifactRequest` is what validates them, one
-        # frame down, exactly as it does for a POST — so there is no MCP-side shaping to drift
-        # from the API's, and the self-grant, the index enqueue, the event and the state default
-        # are the ones `workspace_service` applies to every write.
-        #
-        # This call bypasses FastAPI entirely and hands the handler its argument directly, so it
-        # must track the handler's signature by hand: passing a raw dict where the handler expects
-        # `CreateArtifactRequest` (matching `update_artifact` and `recall` two calls below) raises
-        # a `TypeError` at call time rather than a type error at import time — this seam has
-        # broken that way twice.
-        #: `response=` is a throwaway, and it must be passed. The handler lowers its status to
-        #: 200 when the write turned out not to create anything/C7) by writing to the
-        #: `Response` FastAPI injects. MCP carries no HTTP status, so the object is discarded here
-        #: — but the parameter is required, and omitting it is a `TypeError` at call time, not a
-        #: type error at import time.
-        return await artifacts.create_artifact(
-            request=request, response=Response(),
-            body=artifacts.CreateArtifactRequest(**dict(args)),
-            auth=auth, store_db=store_db,
-        )
-    if name == "update_artifact":
-        # Same split as the REST body: `artifact_id` is a path parameter over HTTP, so it comes
-        # out of `args` before what remains is validated as the request model, exactly as
-        # FastAPI's own path/body split does for `PATCH /artifacts/{artifact_id}`.
-        # `if_match` is the `If-Match` header over HTTP, so it comes out of `args` the same way.
-        rest = dict(args)
-        artifact_id = rest.pop("artifact_id")
-        if_match = rest.pop("if_match", None)
-        response = Response()
-        body = await artifacts.update_artifact(
-            artifact_id=artifact_id,
-            body=artifacts.UpdateArtifactRequest(**rest),
-            response=response, auth=auth, store_db=store_db, if_match=if_match,
-        )
-        return _with_version(body, response)
+    if name in core_artifacts.TOOLS:
+        return await offload_sync(_on_core, name, args, auth)
     if name == "claim_next":
         # MCP carries no status, so "nothing to take" (204 over HTTP) is said in the result.
         response = Response()
@@ -864,11 +794,6 @@ async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
             response=response, auth=auth, store_db=store_db, runtime=args.get("runtime"),
         )
         return _with_version(body, response)
-    if name == "delete_artifact":
-        return await artifacts.delete_artifact(
-            artifact_id=args["artifact_id"], cascade=bool(args.get("cascade", False)),
-            auth=auth, store_db=store_db,
-        )
     if name == "list_grants":
         return await grants.list_grants_endpoint(
             resource_id=args["resource_id"], auth=auth, store_db=store_db)
@@ -877,15 +802,23 @@ async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
             body=grants.CreateGrantRequest(**args), auth=auth, store_db=store_db)
     if name == "revoke_grant":
         return await grants.revoke_grant(grant_id=args["grant_id"], auth=auth, store_db=store_db)
-    if name == "recall":
-        # Same request model FastAPI builds from the POST body, so `query_text` vs `query`,
-        # the `from` alias and the unknown-fields-are-ignored rule all resolve identically —
-        # and the handler beyond it is the one that builds the accessor, which is where the
-        # field filters, `applied_filters`, the coverage `ordering` and the 503 live.
-        return await artifacts.recall_artifacts(
-            body=artifacts.ArtifactRecallRequest(**args), auth=auth, store_db=store_db,
-        )
     raise KeyError(name)
+
+
+def _on_core(name: str, args: Dict[str, Any], auth: AuthContext) -> Any:
+    """The tool answered from the core, as ``auth``'s person held to its reach, with its type's
+    stamps run as ``auth``. A token a create issues is answered under ``issued``."""
+    from mantle.core.router import get_core, session_of
+    from mantle.services import on_create
+    from mantle.services.dependencies import job_reach_of
+    if args.get("state") is not None and job_reach_of(auth) is not None:
+        # As the current store rules it: a Key writes what it runs, and archiving is its person's.
+        raise HTTPException(403, "a credential held to a reach does not archive or restore; "
+                                 "its person does")
+    with on_create.creating_as(auth):
+        out = core_artifacts.call(session_of(auth, get_core()), name, args)
+        issued = on_create.issued_tokens()
+    return {**out, "issued": issued} if issued and isinstance(out, dict) else out
 
 
 def _with_version(body: Any, response: Response) -> Any:
@@ -1028,7 +961,8 @@ def _answer(name: str, args: Dict[str, Any], data: Any, *, auth: AuthContext,
     # actually handed, and that is this shape. It is also why the refusal paths in `_dispatch` do
     # not reach here — a refused tool call produced no answer to describe, and the refusal is
     # already the audited event on the access path.
-    _observe(name, args, data, auth=auth, store_db=store_db)
+    if name not in core_artifacts.TOOLS:
+        _observe(name, args, data, auth=auth, store_db=store_db)   # the core keeps none yet
     return {
         "content": [{"type": "text", "text": _as_text(data)}],
         "structuredContent": data if isinstance(data, dict) else {"result": data},
@@ -1265,8 +1199,12 @@ async def mcp_post(request: Request,
                 _error(None, INVALID_REQUEST, f"batch of {len(body)} exceeds the limit of {MAX_BATCH}"),
                 status_code=400,
             )
-        out = [r for r in
-               [await _dispatch(m, auth=auth, store_db=store_db, request=request) for m in body] if r is not None]
+        out = []
+        for m in body:
+            with one_read():
+                r = await _dispatch(m, auth=auth, store_db=store_db, request=request)
+            if r is not None:
+                out.append(r)
         # A batch of nothing but notifications gets 202 and no body — same rule as a single one.
         if not out:
             return Response(status_code=202, headers=headers)
@@ -1276,7 +1214,10 @@ async def mcp_post(request: Request,
         return JSONResponse(_error(None, INVALID_REQUEST, "expected an object or array"),
                             status_code=400)
 
-    resp = await _dispatch(body, auth=auth, store_db=store_db, request=request)
+    # One message is one request for the access checks: the caller's grants, seeds and cone
+    # verdicts are read once for it, however many checks its handler makes (`one_read`).
+    with one_read():
+        resp = await _dispatch(body, auth=auth, store_db=store_db, request=request)
     if resp is None:
         return Response(status_code=202, headers=headers)
     return await _respond(resp, headers)

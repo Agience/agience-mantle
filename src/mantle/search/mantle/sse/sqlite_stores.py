@@ -47,6 +47,7 @@ from contextlib import contextmanager
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from mantle.db.seq import HeldConnection
+from mantle.search.mantle.sse.limit import bounded
 
 logger = logging.getLogger(__name__)
 
@@ -289,10 +290,12 @@ class SqlitePostingStore:
         The identity travels with the bytes so the reader can authenticate each entry against its
         own AAD; see the Protocol for why returning it is what makes that binding real.
         """
-        rows = self._conn().execute(
-            "SELECT artifact_id, collection_id, blob FROM posting_entry "
-            "WHERE principal_id = ? AND blind_token = ?",
-            (principal_id, blind_token)).fetchall()
+        c = self._conn()
+        with bounded(c):
+            rows = c.execute(
+                "SELECT artifact_id, collection_id, blob FROM posting_entry "
+                "WHERE principal_id = ? AND blind_token = ?",
+                (principal_id, blind_token)).fetchall()
         return [(r["artifact_id"], r["collection_id"], bytes(r["blob"])) for r in rows]
 
     def get_entries_many(self, principal_id: str, blind_tokens) -> Dict[str, List[Tuple[str, str, bytes]]]:
@@ -319,16 +322,21 @@ class SqlitePostingStore:
         one parameter however many pairs there are; one parameter per pair overruns SQLite's limit
         on bound variables once a reader asks for enough tokens. The `CROSS JOIN` keeps the pairs
         as the outer loop, so each is one keyed probe of the primary key's first two columns and
-        the statement visits exactly the slots asked for."""
+        the statement visits exactly the slots asked for.
+
+        On a search's thread the statement is held to the search's time limit (`limit.bounded`):
+        over thousands of owners it is the one statement that ran for minutes."""
         want = list(dict.fromkeys((str(p), str(t)) for p, t in pairs))
         if not want:
             return []
         picked = ", ".join("t." + col.strip() for col in cols.split(","))
-        return self._conn().execute(
-            "SELECT t.principal_id, t.blind_token, %s FROM json_each(?) AS w "
-            "CROSS JOIN %s AS t ON t.principal_id = json_extract(w.value, '$[0]') "
-            "AND t.blind_token = json_extract(w.value, '$[1]')" % (picked, table),
-            (json.dumps(want),)).fetchall()
+        c = self._conn()
+        with bounded(c):
+            return c.execute(
+                "SELECT t.principal_id, t.blind_token, %s FROM json_each(?) AS w "
+                "CROSS JOIN %s AS t ON t.principal_id = json_extract(w.value, '$[0]') "
+                "AND t.blind_token = json_extract(w.value, '$[1]')" % (picked, table),
+                (json.dumps(want),)).fetchall()
 
     def get_entries_across(self, pairs) -> Dict[Tuple[str, str], List[Tuple[str, str, bytes]]]:
         """`get_entries` for many `(principal_id, blind_token)` pairs over many owners:

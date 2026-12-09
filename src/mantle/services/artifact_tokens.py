@@ -15,6 +15,9 @@ It authenticates as the person who created the artifact (the subject), acted by 
 ``acts`` field names (the actor) or, when that is empty, as the person's own key, held to the ``reach`` ids and the ``actions`` the rule names (`AGENT_SCOPE`). Those
 bounds are checked on every request by `check_access`, which also never goes past what the person
 holds. A token that does not resolve is refused; it never falls through to another credential.
+
+A token whose artifact the current store has never held resolves from the core
+(`mantle.core.Core.document`), where every node is live and the rule's ``ends`` field bounds it.
 """
 from __future__ import annotations
 
@@ -70,6 +73,13 @@ def _chain_live(store_db: Any, root_id: str) -> bool:
             return False
 
 
+def _core_doc(root_id: str) -> Optional[Dict[str, Any]]:
+    """The core's node ``root_id`` as a document, or None; a node with no core file has none."""
+    from mantle.core import router as core_router
+    core = core_router.open_core()
+    return None if core is None else core.document(root_id)
+
+
 def resolve(store_db: Any, token: str) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], dict]]:
     """``(artifact, context, rule)`` for a live token, else None."""
     from mantle.services import on_create, type_offers
@@ -77,7 +87,8 @@ def resolve(store_db: Any, token: str) -> Optional[Tuple[Dict[str, Any], Dict[st
     if m is None:
         return None
     prefix, root_id = m.group(1), m.group(2)
-    doc = _current(store_db, root_id)
+    in_core = not store_db.artifacts.versions_of(root_id)
+    doc = _core_doc(root_id) if in_core else _current(store_db, root_id)
     if doc is None:
         return None
     ctx = _ctx(doc)
@@ -94,7 +105,7 @@ def resolve(store_db: Any, token: str) -> Optional[Tuple[Dict[str, Any], Dict[st
         until = on_create.parse_time(ctx.get(rule["ends"]))
         if until is None or until <= datetime.now(timezone.utc):
             return None
-    if not _chain_live(store_db, root_id):
+    if not in_core and not _chain_live(store_db, root_id):
         return None
     return doc, ctx, rule
 

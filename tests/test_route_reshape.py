@@ -102,11 +102,10 @@ def test_the_gate_is_the_shared_one():
     ("GET", "/artifacts/visible"),
     ("GET", "/artifacts/{artifact_id}/children"),
     ("GET", "/system/users"),
-    ("GET", "/artifacts/{artifact_id}/access-log"),
 ])
 def test_the_unbounded_listings_now_take_a_page(method, path):
     """An unbounded listing is work proportional to how much exists, not to what was
-    asked for. `/access-log` already had the shape; the other three copy it."""
+    asked for."""
     route = next(r for r in api_routes(app) if r.path == path and method in r.methods)
     params = {p.name: p for p in route.dependant.query_params}
     assert "limit" in params and "offset" in params, f"{path} takes no page"

@@ -1,5 +1,5 @@
 """A type that declares a workflow moves its state only by a transition whose guard holds, through
-the REST handler and MCP alike, and a rule wakes what waits on an artifact when it closes.
+the REST handler, and a rule wakes what waits on an artifact when it closes.
 
 The test type has four states and three guards: a field it needs, a pattern a field matches, and
 a role the mover holds. Runs on a real node: real store, real light cone, real sealing."""
@@ -122,17 +122,6 @@ async def test_a_write_that_leaves_the_state_out_keeps_it(db):
     space = _space(db)
     t = (await _create(db, space))["id"]
     await _update(db, t, title="renamed")
-    assert _status(db, t) == "open"
-
-
-async def test_mcp_meets_the_same_refusal(db):
-    from mantle.routers import mcp_router as mcp
-    space = _space(db)
-    t = (await _create(db, space))["id"]
-    args = {"artifact_id": t, "context": {"content_type": TICKET, "title": "t", "status": "done"}}
-    with acting_as(USER, principal_type="user"):
-        await _refused(mcp._call_tool("update_artifact", args, auth=_auth(), store_db=db, request=_req()),
-                       "no transition")
     assert _status(db, t) == "open"
 
 

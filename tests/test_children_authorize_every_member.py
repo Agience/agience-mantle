@@ -18,9 +18,8 @@ Two member shapes reach that hole, and both are ordinary:
     grant reaches it at all. That edge shape exists precisely to carry no authority, and the
     route published its contents anyway.
 
-MCP `get_children` calls `list_children` directly (`routers/mcp_router.py:452-458`), so it had the
-same hole and is closed by the same filter — which is why these tests call the handler rather than
-the HTTP surface.
+These tests call the handler (`list_children`) rather than the HTTP surface. MCP `get_children`
+answers from the core, whose reach is tested in `tests/core`.
 """
 from __future__ import annotations
 

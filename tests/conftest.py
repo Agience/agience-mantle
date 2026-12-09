@@ -85,6 +85,16 @@ def _seed_platform_registry():
 
 
 @pytest.fixture(autouse=True)
+def _no_core_left_open():
+    """Each test starts with no core open and leaves none: a core one test opens at the shared path
+    would otherwise take the grant mirror's writes (`core.grants`) in the tests after it."""
+    from mantle.core import router as core_router
+    held = core_router._core
+    yield
+    core_router._core = held
+
+
+@pytest.fixture(autouse=True)
 def _reset_acting_principal():
     """Clear the acting-principal contextvar around every test.
 

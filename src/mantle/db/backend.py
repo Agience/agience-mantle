@@ -28,6 +28,51 @@ def init_store():
 _CONTENT = None                           # the tiered content handle, opened once per process
 
 
+def store_dirs():
+    """`(<lattice file>, <store root>, <service keys dir>)` as this node resolves them.
+
+    The lattice default comes from `lattice_api`, which takes it from `config`, so the content tier
+    and the store it belongs to cannot point at two different directories. The keys directory is
+    `KEYS_DIR`, else `<store root>/keys`.
+    """
+    import os
+    from pathlib import Path
+
+    db_path = Path(os.path.abspath(os.path.expanduser(
+        os.getenv("MANTLE_LATTICE_PATH", str(_impl.DEFAULT_LATTICE_PATH)))))
+    root = db_path.parent
+    return db_path, root, Path(os.getenv("KEYS_DIR") or (root / "keys"))
+
+
+def content_keys_dir():
+    """The directory that holds `content.key`, or None when no candidate holds one.
+
+    Every reader of the content cipher asks here (`content_handle`, the `/v2` router, the write
+    path's key bootstrap), so none of them can be handed a different directory from the one the
+    content tier was opened with.
+
+    Two key directories, because they hold two kinds of key. `KEYS_DIR` is the node's service
+    identity (`mantle.private.pem`, `origin.private.pem`, the nonce secret). The content cipher
+    belongs with the store it encrypts, because a store moved without its key is unreadable, so its
+    default is `<store>/keys`. Setting `KEYS_DIR` for the service keys must not redirect the content
+    lookup: on a node whose `content.key` sits beside the lattice and whose `KEYS_DIR` holds none,
+    that makes the local tier unopenable and every stored body unreachable, the object-store mirror
+    included.
+
+    So the directory is found by looking, not by preferring: `KEYS_DIR` first, then
+    `<store>/keys`, and whichever holds `content.key` wins. A deployment that keeps the cipher in
+    `KEYS_DIR` is served from there. The key may be a file or an entry under the key provider
+    (`key_provider.key_ref`).
+    """
+    from mantle.key_provider import key_ref
+
+    _db_path, root, keys_dir = store_dirs()
+    for cand in (keys_dir, root / "keys"):
+        if key_ref(cand, "content.key").exists():
+            return cand
+    return None
+
+
 def content_handle():
     """The process-wide content handle — local CAS first, an S3/CDN mirror behind it when set.
 
@@ -40,47 +85,21 @@ def content_handle():
     shape. Callers must treat None as "this node cannot serve content", never as "not found":
     the two are different answers and only one of them is about the request.
 
-    A missing `content.key` is not a missing tier: `_open_lattice_content` returns None when the
-    key is absent, which here would read as "index-only node" for what is actually a mis-provisioned
-    one. The key is checked first and refused loudly, because a missing key is a silent partition
-    (see `content_encryption`) and the whole point of this layer is that it fails where the cause is.
+    The cipher is read from `content_keys_dir()`. A missing `content.key` is not a missing tier:
+    `_open_lattice_content` returns None when the key is absent, which here would read as
+    "index-only node" for what is actually a mis-provisioned one. The key is checked first and
+    refused loudly, because a missing key is a silent partition (see `content_encryption`) and the
+    whole point of this layer is that it fails where the cause is.
     """
     global _CONTENT
     if _CONTENT is not None:
         return _CONTENT
 
     import os
-    from pathlib import Path
 
-    # The default comes from `lattice_api`, which takes it from `config` — spelling it again here
-    # would let the content tier and the store it belongs to point at two different directories.
     _impl.refuse_default_under_pytest(bool(os.getenv("MANTLE_LATTICE_PATH")))
-    db_path = Path(os.path.abspath(os.path.expanduser(
-        os.getenv("MANTLE_LATTICE_PATH", str(_impl.DEFAULT_LATTICE_PATH)))))
-    root = db_path.parent
-    keys_dir = Path(os.getenv("KEYS_DIR") or (root / "keys"))
-
-    # ── two key directories, because they hold two different kinds of key ───────────────────────
-    # `KEYS_DIR` is the node's SERVICE identity — `mantle.private.pem`, `origin.private.pem`, the
-    # nonce secret. The CONTENT CIPHER is a different thing: it belongs with the store it encrypts,
-    # because a store moved without its key is unreadable, which is the silent-partition failure
-    # the key layout guards against. So the default has always been `<store>/keys`.
-    #
-    # Setting `KEYS_DIR` for the service keys silently redirected the content lookup too. Measured
-    # on 71/home 2026-08-24: `content.key` sat in `C:/agience-data/shard/keys/` beside the lattice,
-    # `KEYS_DIR` pointed at `agience-home/keys` which has no such file, so `local_content_tier()`
-    # returned None, the whole `cas_ref` branch of `get_bytes_decrypted` was skipped, and the S3
-    # mirror behind it was NEVER CONSULTED — 310,003 artifacts reported as having no retrievable
-    # body while their bodies sat in the bucket, decryptable, the whole time.
-    #
-    # Resolved by looking, not by preferring: whichever directory actually holds `content.key`.
-    # `KEYS_DIR` is tried first, so a deployment that does keep the cipher there is unchanged.
-    from mantle.key_provider import key_ref
-    content_keys = None
-    for cand in (keys_dir, root / "keys"):
-        if key_ref(cand, "content.key").exists():
-            content_keys = cand
-            break
+    db_path, root, keys_dir = store_dirs()
+    content_keys = content_keys_dir()
     if content_keys is None:
         raise RuntimeError(
             "no content.key in %s or %s — this node cannot encrypt or read stored content. That is "

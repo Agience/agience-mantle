@@ -11,8 +11,7 @@ Usage:
     from mantle.services.platform_settings_service import settings
 
     # After load_all() has been called at startup:
-    value = settings.get("platform.index_queue_max_workers")
-    secret = settings.get_secret("auth.google.client_secret")
+    value = settings.get("platform.index_queue_max_workers")   # a secret comes back decrypted
 
 This table is shared across services: `agience-origin` reads `branding.title`,
 `auth.password.*`, `auth.invite_only` and `platform.allow_local_mcp_servers` from the
@@ -50,8 +49,7 @@ DEFAULTS: dict[str, str] = {
     # absent — it is a free parameter of `search/ingest/chunking.py`, defaulted at its
     # function signatures, and changing it without a full reindex only makes the stored
     # chunks disagree with the new ones. A knob that changes nothing is worse than no
-    # knob: `get_all_by_category` surfaces every DEFAULTS key to the settings UI, so a
-    # dead default is an operator control that visibly accepts a value and does nothing.
+    # knob: an operator who sets it is told it took and nothing changes.
 
     # ── Keys `config._SETTING_MAP` rebinds: the default lives in `config.py` ──────────
     #
@@ -85,11 +83,9 @@ DEFAULTS: dict[str, str] = {
     "branding.facet_uri": _config.FACET_URI,
     "branding.origin_uri": _config.ORIGIN_URI,
 
-    # Platform. `seed_collection_slugs` is the CSV form of config's list — the same
-    # value in the encoding `config._CSV_LIST_KEYS` decodes.
+    # Platform.
     "platform.log_level": _config.BACKEND_LOG_LEVEL,
     "platform.index_queue_max_workers": str(_config.INDEX_QUEUE_MAX_WORKERS),
-    "platform.seed_collection_slugs": ",".join(_config.SEED_COLLECTION_SLUGS),
 
     # ── Keys this table alone owns ───────────────────────────────────────────────────
     # Nothing in `config._SETTING_MAP` reads these, so the default below IS the default.
@@ -151,15 +147,6 @@ class PlatformSettingsService:
             return value
         return DEFAULTS.get(key, default)
 
-    def get_secret(self, key: str, default: Optional[str] = None) -> Optional[str]:
-        """Get a setting value, decrypting if stored as secret."""
-        value = self._cache.get(key)
-        if value is not None:
-            if self._secret_flags.get(key, False):
-                return self._decrypt(value)
-            return value
-        return DEFAULTS.get(key, default)
-
     def get_bool(self, key: str, default: bool = False) -> bool:
         value = self.get(key)
         if value is None:
@@ -174,25 +161,6 @@ class PlatformSettingsService:
             return int(value)
         except (ValueError, TypeError):
             return default
-
-    def get_float(self, key: str, default: float = 0.0) -> float:
-        value = self.get(key)
-        if value is None:
-            return default
-        try:
-            return float(value)
-        except (ValueError, TypeError):
-            return default
-
-    def get_csv_list(self, key: str, default: Optional[list[str]] = None) -> list[str]:
-        value = self.get(key)
-        if not value:
-            return default or []
-        return [item.strip() for item in value.split(",") if item.strip()]
-
-    def needs_setup(self) -> bool:
-        """Check if the platform setup wizard has been completed."""
-        return self.get("platform.setup_complete") != "true"
 
     def set_setting(
         self,
@@ -251,64 +219,6 @@ class PlatformSettingsService:
         # Reload cache
         self.load_all(db)
         return count
-
-    def delete_keys(self, db: Database, keys: list[str]) -> int:
-        """Delete platform settings by key. Reloads the cache afterwards."""
-        count = 0
-        from mantle.db import lattice_identity
-        for key in keys:
-            if lattice_identity.delete_platform_setting(db, key):
-                count += 1
-        self.load_all(db)
-        return count
-
-    def get_all_by_category(self, category: Optional[str] = None) -> dict[str, list[dict]]:
-        """
-        Return all settings grouped by category.
-        Secret values are returned as None (masked).
-        DB values take precedence; DEFAULTS fill in any key not yet in the DB so
-        the settings UI always shows the current effective value rather than blank fields.
-        """
-        grouped: dict[str, list[dict]] = {}
-        seen_keys: set[str] = set()
-
-        # DB values first (authoritative)
-        for key, value in self._cache.items():
-            is_secret = self._secret_flags.get(key, False)
-            cat = key.split(".")[0] if "." in key else "platform"
-            if category and cat != category:
-                continue
-            if cat not in grouped:
-                grouped[cat] = []
-            grouped[cat].append({
-                "key": key,
-                "value": None if is_secret else value,
-                "is_secret": is_secret,
-            })
-            seen_keys.add(key)
-
-        # DEFAULTS for keys not yet written to DB (always non-secret)
-        for key, default_value in DEFAULTS.items():
-            if key in seen_keys:
-                continue
-            cat = key.split(".")[0] if "." in key else "platform"
-            if category and cat != category:
-                continue
-            if cat not in grouped:
-                grouped[cat] = []
-            grouped[cat].append({
-                "key": key,
-                "value": default_value,
-                "is_secret": False,
-            })
-
-        return grouped
-
-    def invalidate_cache(self) -> None:
-        """Clear the in-memory cache. Next get() will use defaults only."""
-        self._cache = {}
-        self._secret_flags = {}
-        self._loaded = False
 
     # -- Encryption helpers ------------------------------------------------
 

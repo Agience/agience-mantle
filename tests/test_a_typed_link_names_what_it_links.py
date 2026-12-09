@@ -131,29 +131,45 @@ async def test_removing_a_steps_links_leaves_members_and_the_linked_artifact_alo
     assert store.get_artifact(db, accounts).state == "live", "the linked artifact is not archived"
 
 
-async def test_mcp_writes_lists_and_removes_typed_links_through_the_same_handlers(db):
-    """The MCP tools reach the REST handlers: a link from one note to another, made with
-    create_artifact, is listed by list_links both ways, is not a member, and remove_links takes it
-    away."""
+async def test_mcp_writes_lists_and_removes_typed_links_on_the_core(tmp_path, monkeypatch):
+    """Over MCP a link from one note to another, made with create_artifact, is listed by list_links
+    both ways, is not a member, and remove_links takes it away."""
+    import os
+
+    from mantle.core import router as core_router
+    from mantle.core.service import Core
+    from mantle.core.store import Store
     from mantle.routers import mcp_router as mcp
-    space, _, _, note = await _setup(db)
-    other = await _create(db, container_id=space, context=json.dumps({"title": "another note"}), content="y")
+
+    secret = os.urandom(32)
+    core = Core(Store(str(tmp_path / "core.db")), lambda: secret)
+    monkeypatch.setattr(core_router, "_core", core)
+    me = core.session(USER)
+    space = me.create(content_type="application/vnd.agience.workspace+json",
+                      context={"title": "Routines"})["id"]
+    note = me.create(content_type="text/markdown", context={"title": "a note"}, parent=space)
+    other = me.create(content_type="text/markdown", context={"title": "another note"}, parent=space)
 
     async def call(name, **args):
         assert mcp._schema_violation(name, args) is None, (name, args)
-        with acting_as(USER, principal_type="user"):
-            return await mcp._call_tool(name, args, auth=_auth(), store_db=db, request=_req())
+        return await mcp._call_tool(name, args, auth=_auth(), store_db=None, request=_req())
 
-    linked = await call("create_artifact", container_id=note["id"], source_artifact_id=other["id"],
-                        relationship="blocks")
-    assert (linked.get("root_id") or linked["id"]) == other["id"]
-    assert _ids(await call("list_links", artifact_id=note["id"], direction="out")) == {(other["id"], "blocks")}
-    assert _ids(await call("get_children", artifact_id=note["id"])) == set(), "a link is not a member"
-    back = await call("list_links", artifact_id=other["id"], direction="in")
-    assert [(i.get("root_id") or i["id"], i["relationship"], i["direction"]) for i in back["items"]] == [
-        (note["id"], "blocks", "in")]
-    assert (await call("remove_links", artifact_id=note["id"], relationship="blocks"))["removed"] == 1
-    assert _ids(await call("list_links", artifact_id=note["id"], direction="out")) == set()
+    try:
+        linked = await call("create_artifact", container_id=note["id"],
+                            source_artifact_id=other["id"], relationship="blocks")
+        assert (linked.get("root_id") or linked["id"]) == other["id"]
+        assert _ids(await call("list_links", artifact_id=note["id"], direction="out")) == {
+            (other["id"], "blocks")}
+        assert _ids(await call("get_children", artifact_id=note["id"])) == set(), (
+            "a link is not a member")
+        back = await call("list_links", artifact_id=other["id"], direction="in")
+        assert [(i.get("root_id") or i["id"], i["relationship"], i["direction"])
+                for i in back["items"]] == [(note["id"], "blocks", "in")]
+        assert (await call("remove_links", artifact_id=note["id"],
+                           relationship="blocks"))["removed"] == 1
+        assert _ids(await call("list_links", artifact_id=note["id"], direction="out")) == set()
+    finally:
+        core.store.close()
 
 
 async def test_removing_links_needs_evict_on_the_artifact(db):

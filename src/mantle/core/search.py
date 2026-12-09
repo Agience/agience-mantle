@@ -1,0 +1,109 @@
+"""The core's search (Pharos §24 "search is encrypted lexical"; retrieval.md §10, the fields).
+
+A node's title, description and tags are analysed by the store's one English pipeline
+(`sse.tokenizer`: lowercase, ASCII-fold, possessive and Porter stems) and each term becomes an
+HMAC blind token (`sse.blind_tokens`) under the custodian's search key, derived from `core.key`.
+The store keeps tokens and node ids and never a word. The body is never indexed.
+
+A query is analysed the same way. Recall answers membership: the nodes holding any of the query's
+tokens, ordered by how many of its distinct terms each covers, then by id; no term frequency, no
+document length, no BM25. Reach is asked of the hits a page returns only, so a query costs the
+postings it touches and one verdict per hit, never a pass over everything the person reaches.
+"""
+from __future__ import annotations
+
+from typing import Callable, Dict, List, Tuple
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from mantle.core.store import Store
+from mantle.search.mantle.sse.blind_tokens import (FIELD_DESCRIPTION, FIELD_TAGS, FIELD_TITLE,
+                                                  blind_tokens_for_terms)
+from mantle.search.mantle.sse.tokenizer import tokenize
+
+#: The fields indexed, by the context key each is read from, and the blind-token field it is
+#: blinded under. The body is not one (retrieval.md §10).
+FIELDS: Dict[str, str] = {"title": FIELD_TITLE, "description": FIELD_DESCRIPTION,
+                          "tags": FIELD_TAGS}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS postings (
+    token TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    PRIMARY KEY (token, node_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS postings_node ON postings (node_id);
+"""
+
+#: The most candidates one page reads before it stops looking for reachable hits.
+SCAN = 2000
+
+
+def search_key(secret: bytes) -> bytes:
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                info=b"agience-core search").derive(secret)
+
+
+def _text(value) -> str:
+    if isinstance(value, (list, tuple)):
+        return " ".join(str(v) for v in value)
+    return "" if value is None else str(value)
+
+
+def tokens_of(key: bytes, context: Dict) -> List[str]:
+    out: List[str] = []
+    for name, field in FIELDS.items():
+        out += blind_tokens_for_terms(key, field, tokenize(_text(context.get(name))))
+    return sorted(set(out))
+
+
+def query_tokens(key: bytes, text: str) -> List[List[str]]:
+    """One group per distinct query term: the term's token in each indexed field."""
+    groups = []
+    for term in sorted(set(tokenize(text))):
+        groups.append([blind_tokens_for_terms(key, f, [term])[0] for f in FIELDS.values()])
+    return groups
+
+
+class Index:
+    def __init__(self, store: Store) -> None:
+        self.store = store
+        self.store.connect().executescript(SCHEMA)
+
+    def put(self, key: bytes, node_id: str, context: Dict) -> None:
+        """Index `node_id`'s fields, replacing what was indexed for it."""
+        cx = self.store.connect()
+        cx.execute("DELETE FROM postings WHERE node_id = ?", (node_id,))
+        cx.executemany("INSERT OR IGNORE INTO postings (token, node_id) VALUES (?, ?)",
+                       [(t, node_id) for t in tokens_of(key, context)])
+
+    def drop(self, node_id: str) -> None:
+        self.store.connect().execute("DELETE FROM postings WHERE node_id = ?", (node_id,))
+
+    def query(self, key: bytes, text: str, visible: Callable[[List[str]], List[str]],
+              limit: int = 20) -> List[Tuple[str, int]]:
+        """Up to `limit` reachable nodes for `text`, each with how many query terms it covers,
+        most first. `visible` is the request's reach (`Reach.visible`)."""
+        groups = query_tokens(key, text)
+        if not groups:
+            return []
+        cover: Dict[str, int] = {}
+        cx = self.store.connect()
+        for group in groups:
+            marks = ",".join("?" * len(group))
+            for (nid,) in cx.execute(
+                    f"SELECT DISTINCT node_id FROM postings WHERE token IN ({marks})", group):
+                cover[nid] = cover.get(nid, 0) + 1
+        ranked = sorted(cover.items(), key=lambda kv: (-kv[1], kv[0]))[:SCAN]
+        out: List[Tuple[str, int]] = []
+        for at in range(0, len(ranked), limit * 2):
+            part = ranked[at:at + limit * 2]
+            keep = set(visible([nid for nid, _ in part]))
+            out += [(nid, c) for nid, c in part if nid in keep]
+            if len(out) >= limit:
+                break
+        return out[:limit]
+
+
+__all__ = ["FIELDS", "Index", "SCAN", "query_tokens", "search_key", "tokens_of"]

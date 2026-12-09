@@ -105,9 +105,11 @@ most. Threshold custody is for nodes that can always reach their Origin.
 
 ## What Origin holds
 
-- **People:** each person's account (email, username, display name, picture), their sign-in
-  methods (password hash, passkeys, one-time codes), sessions and refresh tokens, and any external
-  identities linked to them.
+- **People who sign in through it:** each person's account (email, username, display name,
+  picture), their sign-in methods (password hash, passkeys, one-time codes), sessions and refresh
+  tokens, and any external identities linked to them. People who sign in with a configured issuer
+  are that issuer's: the node reads who they are from the token
+  ([EXTERNAL-ISSUERS.md](EXTERNAL-ISSUERS.md)).
 - **The authority ledger and its replica:** each change to reach as structure only. That means ids,
   the actions a grant allows, effect, state, expiry, an invite's target digest and claim limit, and
   the edge's mask. Never a name, note, label, address or content.

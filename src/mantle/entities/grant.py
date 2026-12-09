@@ -53,6 +53,12 @@ class Grant(BaseEntity):
     STATE_ACTIVE = "active"
     STATE_REVOKED = "revoked"
     STATE_PENDING_ACCEPT = "pending_accept"
+    #: A grant or revoke request waiting for an admin (`routers.grant_requests_router`); it
+    #: confers nothing. Approved, a grant request becomes `active` and a revoke request `applied`;
+    #: refused, either is `refused`.
+    STATE_REQUESTED = "requested"
+    STATE_APPLIED = "applied"
+    STATE_REFUSED = "refused"
 
     # Valid effects
     EFFECT_ALLOW = "allow"
@@ -105,7 +111,7 @@ class Grant(BaseEntity):
     }
 
     #: CRUDEASIO action name -> permission attribute. The single source of truth;
-    #: `services.dependencies` and `services.grant_store` both read it rather than
+    #: `services.dependencies` and the grant writes read it rather than
     #: keeping parallel copies, because a map that disagrees about which flag gates
     #: which action is a silent authorization bug.
     #:

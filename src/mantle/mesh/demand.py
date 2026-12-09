@@ -59,15 +59,18 @@ def _cool(dt: float, tau: float) -> float:
 
 
 def touch(store, artifact_id: str) -> None:
-    """A reach or access is demand. Decay the item's mass to now, then add one. A held row with no
-    demand entry (own-authored) simply gains one on its first *reach* and is otherwise untouched."""
+    """A reach or access is demand. Decay the item's mass to now, then add one. A row this node
+    authored is never demand: it was authored, not reached, so it gets no entry and the eviction
+    sweep, which takes every entry as a candidate, can never shed it."""
     v = getattr(store, "artifacts", None)
     if v is None or not hasattr(v, "demand_set"):
         return
-    # Demand tracks held artifacts only — one demand row per held row, never an orphan. Touching an id
-    # the node does not hold (e.g. a peer discovered but whose peer-artifact is not held) is a no-op,
-    # so the cache invariant stays: a demand entry ⇒ a held, evictable row.
-    if v.get_artifact(str(artifact_id)) is None:
+    # Demand tracks held copies of others' rows only — one demand row per such row, never an orphan.
+    # Touching an id the node does not hold (e.g. a peer discovered but whose peer-artifact is not
+    # held), or one it authored, is a no-op, so the cache invariant stays: a demand entry ⇒ a held,
+    # evictable copy.
+    held = v.version_of(str(artifact_id)) if hasattr(v, "version_of") else None
+    if held is None or held[0] == getattr(v, "origin", None):
         return
     now, tau = _now(), _tau()
     d = v.demand_get(artifact_id)

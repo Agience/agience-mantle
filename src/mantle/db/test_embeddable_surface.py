@@ -46,7 +46,7 @@ STDLIB = set(sys.stdlib_module_names)
 #: checks below would report "no forbidden import found" against a file list that no longer holds the
 #: store at all. Named individually so the message says WHICH module went missing.
 STORE_MODULES = frozenset({
-    "__init__.py", "access.py", "audit.py", "backend.py", "constants.py", "content_cache.py",
+    "__init__.py", "access.py", "backend.py", "constants.py", "content_cache.py",
     "content_tier.py", "doc_boundary.py", "edge.py", "identity_backend.py", "lattice_api.py",
     "lattice_identity.py", "plane.py", "reach_journal.py", "s3_content.py", "schema.py", "seq.py",
     "store.py",

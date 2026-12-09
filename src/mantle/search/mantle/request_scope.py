@@ -29,3 +29,23 @@ def one_read():
         yield
     finally:
         _ONE_READ.reset(token)
+
+
+def held(key, make):
+    """`make()`, made once for the current `one_read()` scope and kept in it under *key*; made on
+    every call outside a scope."""
+    scope = _ONE_READ.get()
+    if scope is None:
+        return make()
+    got = scope.get(key)
+    if got is None:
+        got = scope[key] = make()
+    return got
+
+
+def reach_moved() -> None:
+    """Drop what the current scope holds: the request has just written a grant or an edge
+    (`seq.reach_moved`), so its later checks read the store as the write left it."""
+    scope = _ONE_READ.get()
+    if scope is not None:
+        scope.clear()

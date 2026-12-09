@@ -70,8 +70,14 @@ def mark_suite_start() -> None:
     _SUITE_START = time.time()
 
 
+#: The name start of the probe files the suite's own race tests write into tests/ while it runs. They are the
+#: suite at work, not an edit, so the watch leaves them out: one written on another worker made the quiet-tree check
+#: fail (B-6852).
+PROBE = "_probe_"
+
+
 def files_moved_since(when: float, limit: int = 400) -> List[str]:
-    """Source files written since *when*. Stops at *limit* — the answer is "did the tree move", and
+    """Source files written since *when*, leaving out the suite's own probes (PROBE). Stops at *limit* — the answer is "did the tree move", and
     the exact size of a large edit does not change what to do about it."""
     moved: List[str] = []
     root = workspace_root()
@@ -82,7 +88,7 @@ def files_moved_since(when: float, limit: int = 400) -> List[str]:
         for dirpath, dirnames, filenames in os.walk(base):
             dirnames[:] = [d for d in dirnames if d not in ("__pycache__", ".git", "node_modules")]
             for f in filenames:
-                if not f.endswith(".py"):
+                if not f.endswith(".py") or f.startswith(PROBE):
                     continue
                 p = os.path.join(dirpath, f)
                 try:

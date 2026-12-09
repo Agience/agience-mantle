@@ -12,7 +12,8 @@ and how to replace it. [ENCRYPTION.md](ENCRYPTION.md) says which stored bytes ea
 - `keychain`: each secret is a generic password in the macOS login Keychain, under the service
   `MANTLE_KEYCHAIN_SERVICE` (`agience-mantle` by default) and an account named for the file
   (`content.key`, `encryption.key`, `mantle.private.pem`, `inbound_nonce.secret`,
-  `principal.secret`, and `content.key.1`, `content.key.2` and so on for earlier content keys).
+  `principal.secret`, `core.key`, and `content.key.1`, `content.key.2` and so on for earlier content
+  keys).
   The Keychain encrypts them under the user's login, and no copy stays on disk. The public files
   (`mantle.public.pem`, `instance.uuid`, `authority.manifest.json`) stay in `KEYS_DIR`.
 
@@ -53,6 +54,7 @@ folder only the service account can open.
 | `encryption.key` | platform settings and secrets at rest, the wrapped search master keys, and the node seal | with a copy of the lattice: every stored secret and setting, and the keys to the encrypted search cells | Mantle reads this one key and no earlier one, so replacing it makes everything sealed under it unreadable. There is no rotation in place: after a leak, move the data to a node with a new keyset. |
 | `mantle.private.pem` | the node's signature on its service token, and on the user tokens `mantle-token` mints | anyone can sign tokens this node, and every node that trusts its anchor, accepts | Write a new key pair and put its public key in the `mantle` anchor of `authority.manifest.json` in the same change. The manifest is read again without a restart. Peers that hold a copy of the anchor need the new one. |
 | `inbound_nonce.secret` | the HMAC behind the inbound-nonce gate | anyone can make nonces the gate accepts | Write a new random secret and restart. Nonces issued under the old one stop working. |
+| `core.key` | every node's content in the minimal core (`mantle.core`): each origin root's content key is derived from it | with a copy of the core's store, the plaintext of all its content | It cannot be replaced in place: every root's key derives from it. Move the content to a node with a new key, reading it under the old one once. |
 | `principal.secret` | the blinded region ids of one person's cells | anyone can link a person's cells and work out region ids | It cannot be replaced in place: a new secret re-keys every cell this node routes to. Copy the same file to each of that person's devices. |
 
 Other files the platform may place in a shared `KEYS_DIR` (`origin.private.pem`,
