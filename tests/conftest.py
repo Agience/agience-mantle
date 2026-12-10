@@ -95,6 +95,15 @@ def _no_core_left_open():
 
 
 @pytest.fixture(autouse=True)
+def _no_inbox_made_unasked(monkeypatch):
+    """The core makes a person's Inbox on their first request (`core.router.with_inbox`). Tests of
+    anything else list exactly what they made, so it is off here; the test of the Inbox itself
+    turns it back on."""
+    from mantle.core import router as core_router
+    monkeypatch.setattr(core_router, "with_inbox", lambda core, person: None)
+
+
+@pytest.fixture(autouse=True)
 def _reset_acting_principal():
     """Clear the acting-principal contextvar around every test.
 

@@ -110,7 +110,7 @@ lexical = []
 # The semantic arm names its dependencies here rather than relying on a dev workspace's editable
 # install to satisfy them. The base install is unaffected: `db/test_embeddable_surface.py` holds by
 # AST scan that the store subtree has no sibling-package imports.
-semantic = ["numpy>=2.0", "agience-prism>=0.1.9", "entroptics>=0.2.13", "entroptics-context>=0.4.0"]
+semantic = ["numpy>=2.0", "agience-prism>=0.1.13", "entroptics>=0.2.13", "entroptics-context>=0.4.0"]
 
 # Both arms together. `[lexical]` alone is the lighter option for a consumer that needs encrypted
 # term search without the vector arm's weight.
@@ -144,7 +144,9 @@ service = [
     # 0.1.8: threshold master-key custody splits with `prism.trust.shamir`, introduced there.
     # 0.1.9: the ledger's entry kinds, `shamir.shares_through` and the use verdict, which shipped
     # after the tagged 0.1.8.
-    "agience-prism>=0.1.9",
+    # 0.1.13: `prism.trust.identity`, the identity-provider contract every trusted issuer decodes
+    # and maps a principal through (`services/oidc.py`).
+    "agience-prism>=0.1.13",
     # Threshold master-key custody seals each escrow share to the operator's age recipient
     # (`search/mantle/threshold_custody.py`); pyrage binds the reference Rust implementation.
     "pyrage>=1.2",
@@ -202,7 +204,7 @@ service = [
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=1.0",
-    "agience-prism>=0.1.9",
+    "agience-prism>=0.1.13",
     "pyrage>=1.2",
     "threadpoolctl>=3.0",
 ]

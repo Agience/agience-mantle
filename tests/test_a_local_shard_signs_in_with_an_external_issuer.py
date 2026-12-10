@@ -167,16 +167,20 @@ async def test_an_issuer_can_name_the_person_by_their_verified_email(client, iss
 @pytest.mark.asyncio
 async def test_an_exchanged_token_acts_as_the_person_and_records_the_client(client, issuer, signed_in):
     """RFC 8693 at the issuer: the person's token exchanged for one a client presents on their
-    behalf (`sub` the person, `act.sub` the client). Access is the person's; the client is the
-    actor on record."""
+    behalf (`sub` the person, `act.sub` the client). Access is the person's, within the actions
+    its scopes name; the client is the actor on record."""
     priv, configure, _ = issuer
     configure()
     exchanged = _token(priv, ISSUER, AUDIENCE, "idp-key-1", sub="00u-person-1",
-                       act={"sub": "0oa-agent-client"})
+                       act={"sub": "0oa-agent-client"}, scope="agience:read agience:update")
     assert await _call(client, exchanged) != 401
     assert signed_in[0].user_id == _sub_id("00u-person-1")
     assert signed_in[0].principal_type == "user"
     assert signed_in[0].actor == "0oa-agent-client"
+    assert signed_in[0].scope_actions == frozenset({"read", "update"})
+    unscoped = _token(priv, ISSUER, AUDIENCE, "idp-key-1", sub="00u-person-1",
+                      act={"sub": "0oa-agent-client"})
+    assert await _call(client, unscoped) == 401, "scopes that name no read reach nothing"
 
 
 def test_the_configured_issuer_stays_trusted_once_the_shard_reads_its_store(issuer, tmp_path):

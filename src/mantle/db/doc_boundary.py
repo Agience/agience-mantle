@@ -107,7 +107,8 @@ def _readable(doc: dict, ctx: dict) -> bool:
     by the delivery paths), a type definition itself (read at boot, before any other definition is
     known), and the operators the platform seeds (their
     input form and wiring are the platform's public definition, and a node holding none of the
-    keys they were sealed under, staging, could not show a single input field). A person's own
+    keys they were sealed under, staging, could not show a single input field), and a persona
+    tool's operator definition (`services.operator_definitions`). A person's own
     operator is not one: its wiring may name a private server, and stays sealed. An artifact whose
     type declares what it does on create is configuration too: Mantle reads it inside the create
     of another artifact, under no key of its own (`services.on_create`). So is one whose type
@@ -115,7 +116,9 @@ def _readable(doc: dict, ctx: dict) -> bool:
     and it holds the token's hash, never the token."""
     from mantle.services import type_offers
     ct = _content_type_of(doc, ctx)
-    if ct == TYPE_DEFINITION_CONTENT_TYPE or _is_platform_operator(doc, ctx):
+    from mantle.services.operator_definitions import OPERATOR_DEFINITION_CONTENT_TYPE
+    if ct in (TYPE_DEFINITION_CONTENT_TYPE, OPERATOR_DEFINITION_CONTENT_TYPE) or \
+            _is_platform_operator(doc, ctx):
         return True
     return (type_offers.readable_context(ct) or type_offers.on_create_does(ct) is not None
             or type_offers.token_rule(ct) is not None)

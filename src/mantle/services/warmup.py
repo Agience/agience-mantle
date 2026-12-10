@@ -57,41 +57,51 @@ def grant_holders(db: Any, limit: int = 0) -> List[str]:
         return []
 
 
-def warm_one(db: Any, principal_id: str) -> None:
+def warm_one(db: Any, principal_id: str,
+             clock: Callable[[], float] = time.perf_counter) -> Dict[str, float]:
     """What a first search and a first list of principal_id work out from its grants, worked out and
     held as those reads ask for them: its grants and seed sets, the collections it holds keys for,
-    and its read cone."""
+    and its read cone. Returns the seconds each of those stages took."""
     from mantle.search.mantle.lightcone import LightConeResolver, _custody_contexts, _grant_sets
     lc = LightConeResolver(db)
+    t0 = clock()
     sets = _grant_sets(lc, principal_id, "user", "read")
+    t1 = clock()
     _custody_contexts(db, lc, principal_id, "read", "user", sets=sets)
+    t2 = clock()
     lc.resolve(principal_id, "read")
+    return {"grants": t1 - t0, "custody": t2 - t1, "cone": clock() - t2}
 
 
 def run(db: Any, principals: List[str], until: float, now: Callable[[], float] = time.monotonic,
-        warm: Callable[[Any, str], None] = warm_one, clock: Callable[[], float] = time.perf_counter) -> int:
+        warm: Callable[[Any, str], Any] = warm_one, clock: Callable[[], float] = time.perf_counter) -> int:
     """Warm each of principals in turn until all are done or now() reaches until; the number warmed.
-    It logs how long the warm-up took and how long its slowest holder took, by `clock`."""
-    n, slowest = 0, 0.0
+    It logs how long the warm-up took and how long its slowest holder took, by `clock`, with the
+    seconds each stage of that holder took when `warm` returns them."""
+    n, slowest, split = 0, 0.0, None
     began = clock()
     try:
         for principal in principals:
             if now() >= until:
                 break
             started = clock()
+            stages = None
             try:
-                warm(db, principal)
+                stages = warm(db, principal)
                 n += 1
             except Exception:  # noqa: BLE001 — one principal that cannot be warmed is warmed by its search
                 logger.debug("warm-up: %s not warmed", principal, exc_info=True)
-            slowest = max(slowest, clock() - started)
+            took = clock() - started
+            if took >= slowest:
+                slowest, split = took, stages if isinstance(stages, dict) else None
             with _lock:
                 _state["warmed"] = n
     finally:
         with _lock:
             _state["done"] = True
-    logger.info("warm-up: %d of %d grant holders warmed in %.1f s, the slowest in %.2f s%s", n,
+    logger.info("warm-up: %d of %d grant holders warmed in %.1f s, the slowest in %.2f s%s%s", n,
                 len(principals), clock() - began, slowest,
+                " (%s)" % ", ".join("%s %.2f s" % kv for kv in split.items()) if split else "",
                 "" if n == len(principals) else "; the rest at their first search")
     return n
 

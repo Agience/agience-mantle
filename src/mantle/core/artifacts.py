@@ -167,9 +167,10 @@ def call(s: Session, name: str, args: Dict[str, Any]) -> Any:
                                       "current": current},
                                 headers={"ETag": f'"{exc.current}"'}) from None
         if state == STATE_ARCHIVED:
-            node = _found(s.trash, aid)
+            node = _found(s.archive, aid)          # kept for good; only delete goes to Trash
         elif state == STATE_LIVE and _found(s.read, aid).get("state") == STATE_ARCHIVED:
-            node = _found(s.untrash, aid)
+            kept = s.core.store.kept_among([aid])
+            node = _found(s.unarchive if kept else s.untrash, aid)
         return as_artifact(node or _found(s.read, aid))
     if name == "delete_artifact":
         _found(s.delete, args["artifact_id"])

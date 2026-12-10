@@ -10,22 +10,24 @@ The core's file is `MANTLE_CORE_PATH`, by default `mantle-core.db` beside the no
 """
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from mantle.api.errors import ERROR_DESCRIPTIONS
 from mantle.attenuation import ACTIONS
 from mantle.core.seal import SealError, make_secret, read_secret
 from mantle.core import grants as core_grants
-from mantle.core.service import Core, NotFound, Session, Stale
+from mantle.core.service import Core, NoBytes, NotFound, Session, Stale
 from mantle.core.store import Store
 from mantle.db import vertex
 from mantle.db.reach_journal import GRANT_CT
-from mantle.services.dependencies import AuthContext, get_auth
+from mantle.services.dependencies import (AuthContext, get_auth, offload_sync,
+                                          is_relay_host, relay_core_allowed)
 
 #: Every /core route needs a signed-in caller; `_session` then admits a person only.
 router = APIRouter(prefix="/core", tags=["Core"], dependencies=[Depends(get_auth)])
@@ -33,6 +35,8 @@ router = APIRouter(prefix="/core", tags=["Core"], dependencies=[Depends(get_auth
 #: What a /core route answers besides success and a malformed request: 401 credentials not valid,
 #: 403 not a person, 404 absent or not reached.
 _ERRORS = {c: {"description": ERROR_DESCRIPTIONS[c]} for c in (401, 403, 404)}
+
+logger = logging.getLogger(__name__)
 
 _core: Optional[Core] = None
 _lock = threading.Lock()
@@ -86,6 +90,31 @@ def _open(path: str, kd: str) -> Store:
 _PEOPLE = frozenset({"user", "mcp_client"})
 
 
+def with_inbox(core: Core, person: str) -> None:
+    """Make ``person``'s Inbox on the core when they have no workspace of their own there: their
+    first workspace, under the id the current store gives it (`inbox_workspace_id`), so making it
+    twice makes one. Sign-in provisions the Inbox in the current store, and the core holds only
+    what was migrated into it, so a person who signed up since has none on the core until this
+    makes it. Checked once per person per core in this process."""
+    seen = core.inboxed
+    if person in seen:
+        return
+    from mantle.entities.artifact import WORKSPACE_CONTENT_TYPE
+    from mantle.services.seed_provisioning.user_provisioning import inbox_workspace_id
+    session = core.session(person)
+    own = [r for r in session.roots(content_type=WORKSPACE_CONTENT_TYPE)
+           if r.get("created_by") == person]
+    nid = inbox_workspace_id(person)
+    if not own and core.store.node(nid) is None:
+        try:
+            session.create(content_type=WORKSPACE_CONTENT_TYPE, context={"title": "Inbox"},
+                           node_id=nid)
+        except Exception:  # noqa: BLE001 — made meanwhile by another request: that one is kept
+            if core.store.node(nid) is None:
+                raise
+    seen.add(person)
+
+
 def session_of(auth: AuthContext, core: Core) -> Session:
     """The core's view for ``auth``: its person's, held to a credential's reach and actions when
     it carries them (a Key's), by the rule the current store applies (`reach_seeds`). A grant key
@@ -93,7 +122,7 @@ def session_of(auth: AuthContext, core: Core) -> Session:
     one of them allows it on."""
     from mantle.entities.grant import mask_of
     from mantle.services.dependencies import (job_reach_of, reach_actions_of, reach_by_of,
-                                              reach_seeds)
+                                              reach_seeds, scope_actions_of)
     issuer = getattr(auth.bearer_grant, "granted_by", None)
     if auth.principal_type == "grant_key" and issuer:
         grants = [g for g in auth.grants or () if g.resource_id]
@@ -101,14 +130,68 @@ def session_of(auth: AuthContext, core: Core) -> Session:
             str(g.resource_id) for g in grants if mask_of(g).allows(action)))
     if auth.principal_type not in _PEOPLE or not auth.user_id:
         raise HTTPException(403, "the core serves a person, or a credential acting for one")
-    reach = job_reach_of(auth)
+    reach, scoped = job_reach_of(auth), scope_actions_of(auth)
     if reach is None:
-        return core.session(auth.user_id)
-    actions, by = reach_actions_of(auth), reach_by_of(auth)
-    return core.session(auth.user_id, lambda action: reach_seeds(action, reach, actions, by))
+        with_inbox(core, auth.user_id)
+        base = None
+    else:
+        actions, by = reach_actions_of(auth), reach_by_of(auth)
+        base = lambda action: reach_seeds(action, reach, actions, by)  # noqa: E731
+    if scoped is None:
+        return core.session(auth.user_id, base)
+    # An agent's provider token: the actions its scopes name, and no other (B-7064).
+    return core.session(auth.user_id, lambda action: (
+        (base(action) if base else None) if action in scoped else frozenset()))
+
+
+#: The people this process has seen provisioned (`provisioned`).
+_provisioned: set = set()
+
+
+def _job_reach_of(auth: AuthContext):
+    from mantle.services.dependencies import job_reach_of
+    return job_reach_of(auth)
+
+
+def _signed_in_as_themselves(auth: AuthContext) -> bool:
+    """The person's own sign-in: no persona or agent acting for them, no key, no job."""
+    return (auth.principal_type == "user" and bool(auth.user_id) and not auth.actor
+            and not getattr(auth, "host_id", None) and not getattr(auth, "token_artifact", None)
+            and _job_reach_of(auth) is None)
+
+
+def provisioned(auth: AuthContext) -> None:
+    """Provision the person's account on their own first request here, as their first listing
+    through `/artifacts` does (`provision_user`): their Inbox, the seeded grants and the
+    platform's operators. The web signs in through the core, so without this a person never
+    listed through `/artifacts` was first provisioned under a persona's delegation, which Origin
+    refuses (B-7070). Once per person per process; a failure is tried again on their next
+    request."""
+    person = str(auth.user_id or "")
+    if person in _provisioned or not _signed_in_as_themselves(auth):
+        return
+    from mantle.db import backend
+    from mantle.db.edge import EdgesTruncated
+    from mantle.search.mantle.lightcone import LightConeResolver
+    from mantle.services.seed_provisioning import provision_user
+    try:
+        db = backend.store_handle()
+        try:
+            reads = LightConeResolver(db).resolve(person, "read")
+        except EdgesTruncated:
+            reads = True
+        if not reads:
+            provision_user(db, user_id=person, email=getattr(auth, "email", None),
+                           name=getattr(auth, "name", None),
+                           tenant=getattr(auth, "authority", None))
+            logger.info("first core sign-in provisioned %s", person)
+        _provisioned.add(person)
+    except Exception:  # noqa: BLE001 — the request goes on; the next one tries again
+        logger.warning("first core sign-in: provisioning %s failed", person, exc_info=True)
 
 
 def _session(auth: AuthContext = Depends(get_auth), core: Core = Depends(get_core)) -> Session:
+    provisioned(auth)
     return session_of(auth, core)
 
 
@@ -163,14 +246,18 @@ class NodeUpdate(BaseModel):
 
 
 @router.get("/nodes/{node_id}", responses=_ERRORS)
-def read_node(node_id: str, s: Session = Depends(_session)) -> Dict[str, Any]:
-    return _found(s.read, node_id)
+def read_node(node_id: str, s: Session = Depends(_session),
+              auth: AuthContext = Depends(get_auth)) -> Dict[str, Any]:
+    node = _found(s.read, node_id)
+    relay_core_allowed(auth, node=node)
+    return node
 
 
 @router.get("/nodes/{node_id}/children", responses=_ERRORS)
 def list_children(node_id: str, after: str = "", limit: int = Query(50, ge=1, le=200),
                   state: str = Query("live", pattern="^(live|archived)$",
-                                     description="live members, or archived: those in Trash."),
+                                     description="live members, or archived: those kept "
+                                                 "archived (Trash is listed by GET /trash)."),
                   s: Session = Depends(_session)) -> Dict[str, Any]:
     return _found(s.list, node_id, after=after, limit=limit, archived=state == "archived")
 
@@ -184,8 +271,9 @@ def store_keys(s: Session = Depends(_session)) -> Dict[str, List[str]]:
 
 
 @router.get("/roots", responses=_ERRORS)
-def roots(content_type: Optional[str] = None,
-          s: Session = Depends(_session)) -> Dict[str, List[Dict[str, Any]]]:
+def roots(content_type: Optional[str] = None, s: Session = Depends(_session),
+          auth: AuthContext = Depends(get_auth)) -> Dict[str, List[Dict[str, Any]]]:
+    relay_core_allowed(auth, roots_of=content_type)
     return {"items": s.roots(content_type=content_type)}
 
 
@@ -224,6 +312,7 @@ def _issuing(auth: AuthContext, fn, *args, **kwargs) -> Dict[str, Any]:
 @router.post("/nodes", status_code=201, responses=_ERRORS)
 def create_node(body: NodeIn, s: Session = Depends(_session),
                 auth: AuthContext = Depends(get_auth)) -> Dict[str, Any]:
+    relay_core_allowed(auth, create=body.model_dump())
     try:
         return _issuing(auth, s.create, content_type=body.content_type, context=body.context,
                         content=body.content, parent=body.parent, before=body.before)
@@ -237,11 +326,119 @@ def update_node(node_id: str, body: NodeUpdate, s: Session = Depends(_session),
                 if_match: Optional[str] = Header(None, description="The version a read answered; "
                                                  "a node no longer at it is 412, unchanged.")
                 ) -> Dict[str, Any]:
+    if is_relay_host(auth):
+        relay_core_allowed(auth, node=_found(s.read, node_id), update=body.model_dump())
     try:
         return _issuing(auth, s.update, node_id, context=body.context, content=body.content,
                         if_match=if_match.strip('"') if if_match else None)
     except Stale as exc:
         raise HTTPException(412, {"current": exc.current}) from None
+
+
+@router.get("/nodes/{node_id}/versions", responses=_ERRORS)
+def versions(node_id: str, s: Session = Depends(_session)) -> Dict[str, List[Dict[str, Any]]]:
+    """The node's earlier versions, newest first: what History lists (B-6915)."""
+    return {"items": _found(s.versions, node_id)}
+
+
+@router.get("/nodes/{node_id}/versions/{version}", responses=_ERRORS)
+def read_version(node_id: str, version: str, s: Session = Depends(_session)) -> Dict[str, Any]:
+    """The node as it was at ``version``."""
+    return _found(s.version, node_id, version)
+
+
+@router.post("/nodes/{node_id}/versions/{version}/restore", responses=_ERRORS)
+def restore_version(node_id: str, version: str, s: Session = Depends(_session),
+                    auth: AuthContext = Depends(get_auth)) -> Dict[str, Any]:
+    """Write ``version`` back as the node's newest version; needs Update on it."""
+    return _issuing(auth, s.restore, node_id, version)
+
+
+# -- a node's file: uploaded into a container, read back under the node's reach (B-6887) ---------
+
+class UploadIn(BaseModel):
+    filename: str = Field(..., min_length=1)
+    content_type: Optional[str] = None
+    size: Optional[int] = Field(None, ge=0)
+    context: Dict[str, Any] = Field(default_factory=dict)
+    before_id: Optional[str] = Field(None, description="Make it just before this member.")
+
+
+class UploadStatusIn(BaseModel):
+    status: Optional[str] = Field(None, pattern="^(pending|uploading|complete|failed)$")
+    progress: Optional[float] = Field(None, ge=0, le=1)
+
+
+def _file_url(node_id: str) -> str:
+    return f"/core/nodes/{node_id}/content"
+
+
+@router.post("/nodes/{node_id}/uploads", status_code=201, responses=_ERRORS)
+def upload(node_id: str, body: UploadIn, s: Session = Depends(_session),
+           auth: AuthContext = Depends(get_auth)) -> Dict[str, Any]:
+    """Make a file's node inside ``node_id`` (needs Create there), its upload pending: the
+    answer names where its bytes go, a ``PUT`` of them to ``url``."""
+    made = _issuing(auth, s.upload, node_id, filename=body.filename, content_type=body.content_type,
+                    size=body.size, context=body.context, before=body.before_id)
+    return {"upload_id": made["id"], "mode": "proxied", "url": _file_url(made["id"]), "method": "PUT",
+            "key": None, "artifact": made}
+
+
+@router.patch("/nodes/{node_id}/upload", responses=_ERRORS)
+def upload_status(node_id: str, body: UploadStatusIn, s: Session = Depends(_session),
+                  auth: AuthContext = Depends(get_auth)) -> Dict[str, Any]:
+    """Record an upload's progress or its end; needs Update."""
+    return _issuing(auth, s.upload_status, node_id, status=body.status, progress=body.progress)
+
+
+@router.put("/nodes/{node_id}/content", responses={**_ERRORS, 413: {"description": "Too large."}})
+async def put_file(node_id: str, request: Request, s: Session = Depends(_session),
+                   auth: AuthContext = Depends(get_auth)) -> Dict[str, Any]:
+    """The node's file, as the raw body: sealed under its root and held by content address, which
+    completes its upload. Needs Update."""
+    from mantle.shard.content import max_content_bytes
+    limit = max_content_bytes()
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > limit:
+        raise HTTPException(413, f"a file is at most {limit} bytes on this node")
+    data = await request.body()
+    if len(data) > limit:
+        raise HTTPException(413, f"a file is at most {limit} bytes on this node")
+    try:
+        return await offload_sync(_issuing, auth, s.put_bytes, node_id, data)
+    except NoBytes as exc:
+        raise HTTPException(503, str(exc)) from None
+
+
+@router.get("/nodes/{node_id}/content-url", responses=_ERRORS)
+def file_url(node_id: str, s: Session = Depends(_session)) -> Dict[str, Any]:
+    """Where the node's file is read from: a path on this node, never a signed link. 404 when the
+    node holds no file, or is not read."""
+    if not _found(s.has_bytes, node_id):
+        raise HTTPException(404, "not found")
+    return {"url": _file_url(node_id), "expires_in": None}
+
+
+@router.get("/nodes/{node_id}/content", response_class=Response, responses=_ERRORS)
+def read_file(node_id: str, request: Request,
+              disposition: str = Query("attachment", pattern="^(attachment|inline)$"),
+              s: Session = Depends(_session)) -> Response:
+    """The node's file, opened on this node; needs Read. A node read that holds no file is 404,
+    as one not read is."""
+    from mantle.shard.content import content_disposition
+    try:
+        data, ctx, media = _found(s.bytes_of, node_id)
+    except NoBytes:
+        raise HTTPException(404, "not found") from None
+    headers = {"Content-Security-Policy": "sandbox"}
+    sha = ctx.get("content_sha256")
+    if sha:
+        headers["ETag"] = f'"{sha}"'
+        if request.headers.get("if-none-match", "").strip() in (f'"{sha}"', sha, "*"):
+            return Response(status_code=304, headers={"ETag": headers["ETag"]})
+    if ctx.get("filename"):
+        headers["Content-Disposition"] = content_disposition(disposition, str(ctx["filename"]))
+    return Response(content=data, media_type=media or "application/octet-stream", headers=headers)
 
 
 @router.post("/nodes/{node_id}/children", status_code=201, responses=_ERRORS)
@@ -310,6 +507,19 @@ def trash_node(node_id: str, s: Session = Depends(_session)) -> Dict[str, Any]:
 @router.post("/nodes/{node_id}/untrash", responses=_ERRORS)
 def untrash_node(node_id: str, s: Session = Depends(_session)) -> Dict[str, Any]:
     return _found(s.untrash, node_id)
+
+
+@router.post("/nodes/{node_id}/archive", responses=_ERRORS)
+def archive_node(node_id: str, s: Session = Depends(_session)) -> Dict[str, Any]:
+    """Keep the node archived for good, listed under its container's archived members and never
+    purged; needs Update (and Delete when it is in Trash)."""
+    return _found(s.archive, node_id)
+
+
+@router.post("/nodes/{node_id}/unarchive", responses=_ERRORS)
+def unarchive_node(node_id: str, s: Session = Depends(_session)) -> Dict[str, Any]:
+    """Make a kept-archived node live again; needs Update."""
+    return _found(s.unarchive, node_id)
 
 
 @router.get("/trash", responses=_ERRORS)

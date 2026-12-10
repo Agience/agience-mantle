@@ -85,6 +85,64 @@ def _system_id() -> str:
         return ""
 
 
+def _store_db():
+    from mantle.services.dependencies import get_store_db
+    return next(get_store_db())
+
+
+def reach_ids(entry: dict) -> list:
+    """The nodes a change to reach is on: a grant's resource, and its parent when an artifact holds
+    it; an edge's two ends. Nothing for any other entry."""
+    if entry.get("kind") == "grant":
+        ids = (entry.get("resource_id"),
+               entry.get("grantee_id") if entry.get("grantee_type") == "artifact" else None)
+    elif entry.get("kind") in ("edge.add", "edge.remove"):
+        ids = (entry.get("src"), entry.get("dst"))
+    else:
+        return []
+    return [str(i) for i in ids if i]
+
+
+def core_decides(entry: dict, db=None) -> bool:
+    """Is `entry` a change to reach on a node only the core holds: a grant on one, an artifact's
+    grant held by one (its parent), or an edge to or from one? The core decides reach on its own
+    nodes alone (`mantle.core`, §51 and §52), and Origin's replica never sees them, so such a
+    change is not sent to Origin to co-sign and is left out of the comparison with Origin's
+    replica. For many entries at once, `core_only_of`."""
+    ids = reach_ids(entry)
+    if not ids:
+        return False
+    from mantle.core import bridge
+    try:
+        if not any(bridge._core_holds(i) for i in ids):
+            return False
+        db = db if db is not None else _store_db()
+        return any(bridge.core_only(db, i) for i in ids)
+    except Exception:  # noqa: BLE001 — no core, or unreadable: the change goes to Origin
+        logger.warning("authority ledger: could not tell whether the core holds %s", ids,
+                       exc_info=True)
+        return False
+
+
+def core_only_of(entries, db) -> set:
+    """Of every node `entries` are on (`reach_ids`), those only the core holds, in a few chunked
+    reads however many entries there are (`bridge.core_only_among`). An entry is the core's alone,
+    as `core_decides` says, when any of its `reach_ids` is in the set. The digest of reach and the
+    cutover's co-sign pass ask this of every grant and containment edge in the store, so one read
+    per entry, with the artifact opened, held prod's Mantle for tens of seconds (B-7401). No core,
+    or unreadable: empty, so every entry goes to Origin, as `core_decides` answers."""
+    ids = {i for e in entries for i in reach_ids(e)}
+    if not ids:
+        return set()
+    from mantle.core import bridge
+    try:
+        return bridge.core_only_among(db, ids)
+    except Exception:  # noqa: BLE001
+        logger.warning("authority ledger: could not tell which of %d nodes the core holds", len(ids),
+                       exc_info=True)
+        return set()
+
+
 class Submitter:
     """The function `reach_journal` calls, bound to a mode and an Origin client."""
 
@@ -128,6 +186,8 @@ class Submitter:
         from mantle.clients.origin_key_share_client import AuthorityRefused
         from mantle.search.mantle.threshold_custody import acting_credential
 
+        if core_decides(entry):
+            return None
         try:
             # A grant key's change goes to Origin on the key itself, which Origin checks against
             # the key entry it holds and co-signs by what the key carries. A key Origin did not
@@ -715,6 +775,11 @@ def reach_digest(db) -> dict:
     # and 19): it holds nothing open, since the node opens for no one.
     gone = _gone_nodes(db, edges)
     grants = [g for g in grants if not (g["effect"] == "deny" and g["resource_id"] in gone)]
+    # Reach on a node only the core holds is the core's alone, and never reaches Origin.
+    only = core_only_of(grants + [{"kind": "edge.add", "src": e[0], "dst": e[1]} for e in edges], db)
+    if only:
+        grants = [g for g in grants if not any(i in only for i in reach_ids(g))]
+        edges = [e for e in edges if str(e[0]) not in only and str(e[1]) not in only]
     text = canonical_reach(grants, edges)
     return {"digest": hashlib.sha256(text.encode("utf-8")).hexdigest(),
             "grants": len(grants), "edges": len(edges)}

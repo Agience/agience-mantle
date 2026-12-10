@@ -156,3 +156,24 @@ def test_the_warm_up_logs_how_long_it_took_and_its_slowest_holder(caplog):
         assert "2 of 2 grant holders warmed in 4.0 s, the slowest in 2.00 s" in caplog.text
     finally:
         warmup._state.update(until=None, done=True, warmed=0, of=0)
+
+
+def test_the_warm_up_logs_where_its_slowest_holder_s_time_went(caplog):
+    import logging
+    ticks = iter([0.0, 1.0, 1.5, 2.0, 4.0, 4.0])
+    split = {"u-1": {"grants": 0.1, "custody": 0.2, "cone": 0.2},
+             "u-2": {"grants": 0.25, "custody": 1.5, "cone": 0.25}}
+    try:
+        with caplog.at_level(logging.INFO, logger=warmup.logger.name):
+            warmup.run(object(), ["u-1", "u-2"], until=float("inf"), warm=lambda db, p: split[p],
+                       clock=lambda: next(ticks))
+        assert "the slowest in 2.00 s (grants 0.25 s, custody 1.50 s, cone 0.25 s)" in caplog.text
+    finally:
+        warmup._state.update(until=None, done=True, warmed=0, of=0)
+
+
+def test_warm_one_times_each_of_its_stages(tmp_path):
+    from mantle.db import lattice_api as store
+    db = store.LatticeDatabase(str(tmp_path / "w.db"), origin="warm-test")
+    stages = warmup.warm_one(db, "nobody")
+    assert set(stages) == {"grants", "custody", "cone"} and all(s >= 0 for s in stages.values())

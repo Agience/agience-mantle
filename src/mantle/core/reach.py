@@ -33,8 +33,9 @@ class Unterminated(Exception):
     """A walk above a node met more than `CEILING` nodes."""
 
 
-#: For an action, the nodes a bounded credential's reach starts from; empty reaches nothing.
-Bound = Callable[[str], FrozenSet[str]]
+#: For an action, the nodes a bounded credential's reach starts from; empty reaches nothing,
+#: and None leaves that action to the principal's grants alone.
+Bound = Callable[[str], Optional[FrozenSet[str]]]
 
 
 class Reach:
@@ -111,7 +112,7 @@ class Reach:
         walk = self._above(node, action, deny_walk=False)
         if self.bound is not None:
             seeds = self.bound(action)
-            if not any(n in seeds for n in walk):
+            if seeds is not None and not any(n in seeds for n in walk):
                 return False
         self._load_masks(set(walk))
         return any(m.allows(action) for n in walk for m in self._masks[n])

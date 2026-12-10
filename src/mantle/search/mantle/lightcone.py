@@ -706,6 +706,41 @@ class LightConeResolver:
         h[4][name] = (h[0], got)
         return got
 
+    def held_while_unnamed(self, principal_id: str, principal_type: str, name: tuple,
+                           ids: Any, make: Callable[[], Any]) -> Any:
+        """`make()`, held beside the principal's grants (`_held_entry`) while they are the grants it
+        was made from and no reach step since names any of `ids` (`_unnamed`): for an answer read
+        from the store about those ids alone, which a write elsewhere leaves as it was. On a node
+        where people write all the time, `held_at_generation` made such an answer afresh on nearly
+        every read (B-7401). Made afresh for a principal whose grants are not held."""
+        if not self._holds_grants(principal_type):
+            return make()
+        h = self._held_entry(principal_id, principal_type)
+        was = h[4].get(name)
+        if was is not None and len(was) == 3 and was[2] is h[2] and (
+                was[0] == h[0] or self._unnamed(was[0], h[0], ids)):
+            h[4][name] = (h[0], was[1], h[2])
+            return was[1]
+        got = make()
+        h[4][name] = (h[0], got, h[2])
+        return got
+
+    def _unnamed(self, since: int, gen: int, ids: Any) -> bool:
+        """Did every reach step after generation *since*, up to *gen*, leave `ids` alone: none an
+        edge or a grant naming one of them, a relabel, or a removal of many edges at once, and the
+        log holding every step? False when it cannot tell."""
+        if gen < since or gen - since > _seq.REACH_LOG_KEEP:
+            return False
+        rows = self._db.conn.read().execute(
+            "SELECT kind, src, dst FROM reach_change WHERE gen > ? AND gen <= ?",
+            (since, gen)).fetchall()
+        if len(rows) != gen - since:
+            return False
+        for kind, src, dst in rows:
+            if kind in ("relabel", "remove_all") or src in ids or dst in ids:
+                return False
+        return True
+
     def grants_by_resource(self, principal_id: str, principal_type: str) -> Dict[str, list]:
         """The grants this principal holds (`_grants_for`), by the resource each sits on: what
         `services.dependencies.check_access` asks at each node of its walk, with no store read
@@ -1213,11 +1248,10 @@ def _custody_contexts(store_db, lightcone, principal_id: str, action: str,
 
     # The granted artifacts read in batches, not one read each: a person holds a grant on every
     # artifact they made, and one read per grant held a first search for seconds.
-    # Held beside the principal's grants at the reach generation (`held_at_generation`): reading and
-    # parsing a document per granted artifact cost a search a third of its time on an account
-    # holding tens of thousands, on every search.
+    direct_ids = frozenset(r for r in allow if r not in deny)
+
     def _direct_collections() -> Tuple[str, ...]:
-        direct = sorted(r for r in allow if r not in deny)
+        direct = sorted(direct_ids)
         try:
             docs = _raw_artifacts(store_db, direct)
         except Exception:  # noqa: BLE001
@@ -1229,9 +1263,13 @@ def _custody_contexts(store_db, lightcone, principal_id: str, action: str,
                 out.append(str(doc.get("collection_id") or resource))
         return tuple(out)
 
-    held = getattr(lightcone, "held_at_generation", None)
+    # Held beside the principal's grants until a reach step names one of the granted artifacts
+    # (`held_while_unnamed`). Each grant or edge anyone writes moves the generation, so an answer
+    # held only at the generation was read again for almost every search on a busy node: 1.4 s of
+    # a 1.6 s search at 60,000 grants (B-7401).
+    held = getattr(lightcone, "held_while_unnamed", None)
     for collection_id in (held(principal_id, principal_type, ("direct collections", action),
-                               _direct_collections)
+                               direct_ids, _direct_collections)
                           if held is not None else _direct_collections()):
         _add(collection_id)
 

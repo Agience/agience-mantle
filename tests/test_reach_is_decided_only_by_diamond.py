@@ -53,6 +53,9 @@ RESOLVER = frozenset({
 #: Functions that read grants to manage them, never to decide reach: `module::function` ->
 #: (names, reason).
 LISTING = {
+    "mantle/core/share_preview.py::_grantees":
+        ({"get_grants_for_collection"},
+         "lists the grants on a core node and its parents for the owner to see before sharing it"),
     "mantle/routers/grants_router.py::_grants_to_list":
         ({"get_grants_for_collection", "get_grants_for_grantee"},
          "lists a resource's grants, or a grantee's on the resources the caller administers, "

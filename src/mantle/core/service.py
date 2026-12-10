@@ -26,9 +26,13 @@ was placed in needs Evict there. Taking it out of the one it was made in needs D
 another container holds it, that one becomes where it was made (its content resealed under that
 root when the root changes), else it goes to Trash where it is.
 
-Removing needs Delete. Trash archives a node: it leaves every list, search and the person's roots,
-it reads as `archived`, and it stays in the Trash of the person who put it there until they take
-it back out or delete it. Delete erases a node and every member reached only through it, with
+Archive keeps a node archived for good: it needs Update, it leaves every live list, search and
+the person's roots, it reads as `archived`, its container lists it under `archived`, and it is
+never purged; unarchive (Update) makes it live again. Removing needs Delete. Trash archives a node
+the same way, except that it is listed only in the Trash of the person who put it there, never
+under its container's `archived`, and is deleted for good after `TRASH_DAYS` unless they take it
+back out first. A node moves between the two: one deleted from the archive goes to Trash, its
+clock starting then, and one archived from Trash needs Delete, as taking it out of Trash does. Delete erases a node and every member reached only through it, with
 their edges and grants. A token held by a node in Trash, or made inside one, does not resolve.
 """
 from __future__ import annotations
@@ -50,6 +54,7 @@ from mantle.core.store import GrantRow, Node, Store, now
 from mantle.services.mint_context import SERVER_OWNED_KEYS
 
 #: Days a node stays in Trash before it is deleted for good (the current store's `trash.RETENTION_DAYS`).
+#: A kept archive (`Session.archive`) is never deleted by time.
 TRASH_DAYS = 30
 
 #: Every CRUDEASIO action with the allow bit: what a new root's creator holds, and what a
@@ -80,13 +85,27 @@ class NotFound(Exception):
     """Absent, or not reached: the same answer for both."""
 
 
+class NoBytes(Exception):
+    """A node the principal reads that holds no file."""
+
+
+def _local_tier() -> Any:
+    from mantle.services.content_service import local_content_tier
+    return local_content_tier(bootstrap=True)
+
+
 @dataclass
 class Core:
     store: Store
     secret: Callable[[], bytes]
+    #: Where a node's sealed file is held by content address (Pharos §24's encrypted
+    #: content-addressed store): ``put(ref, blob, collection=)`` and ``get(ref, collection=)``.
+    blobs: Callable[[], Any] = _local_tier
 
     def __post_init__(self) -> None:
         self.index = Index(self.store)
+        #: The people whose Inbox this core has seen made (`router.with_inbox`).
+        self.inboxed: set = set()
 
     def session(self, principal: str, bound: Optional[Bound] = None) -> "Session":
         return Session(self, principal, bound)
@@ -134,15 +153,43 @@ class Core:
 LABEL = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
 
-def _ruled(entity: Any, stored: Optional[Dict[str, Any]], *, create: bool) -> Dict[str, dict]:
+def _scope(store: Store, seal: Seal) -> Any:
+    """Where a write's workflow finds a workspace type on the core (`workflow.Scope`): the
+    container a node was made in, the type nodes made in a container, and the container that
+    one was made in."""
+    from mantle.services import workflow
+    from mantle.services.bootstrap_types import TYPE_DEFINITION_CONTENT_TYPE
+
+    class CoreScope(workflow.Scope):
+        def home(self, entity: Any) -> Optional[str]:
+            return getattr(entity, "collection_id", None) or store.made_by(entity.id)
+
+        def types_in(self, collection_id: str):
+            for n in store.made_in(collection_id, TYPE_DEFINITION_CONTENT_TYPE):
+                opened = seal.open(n.root_id, n.id, n.sealed) if n.sealed else {}
+                yield opened.get("context") or {}
+
+        def parent(self, collection_id: str) -> Optional[str]:
+            return store.made_by(collection_id)
+
+    return CoreScope()
+
+
+def _ruled(entity: Any, stored: Optional[Dict[str, Any]], *, create: bool,
+           scope: Any = None) -> Dict[str, dict]:
     """Run ``entity``'s stamps and guards against ``stored`` (its stored context; None on
-    create). On create, answers the rules that take a value over a named link."""
-    from mantle.services import on_create
+    create), and its type's workflow (`services.workflow`), the nearest workspace type's found
+    through ``scope``: a create starts in the initial state and passes the create guard, and an
+    update moves the state only by a transition whose guard holds, as on /artifacts (B-6905).
+    On create, answers the rules that take a value over a named link."""
+    from mantle.services import on_create, workflow
     with on_create.reading_prior():
         on_create.known_prior(entity.id, stored)
         if not create:
             on_create.guard_update(None, entity)
+            workflow.check_update(None, entity, scope)
             return {}
+        workflow.check_create(entity, None, scope)
         rules = on_create.rules_for(entity)
         on_create.strip_stamps(None, entity)
         on_create.apply_on_create(None, entity, {f: r for f, r in rules.items() if "stamp" in r})
@@ -216,7 +263,8 @@ class Session:
     def list(self, container_id: str, *, after: str = "", limit: int = 50,
              content_type: Optional[str] = None, archived: bool = False) -> Dict[str, Any]:
         """A keyset page of the container's members the principal reaches, in member order, live
-        ones or, with ``archived``, those in Trash, of ``content_type`` when given. `next` is the
+        ones or, with ``archived``, those kept archived (never those in Trash), of
+        ``content_type`` when given. `next` is the
         cursor for the page after, or None at the end; `order_version` is what `move` checks."""
         if not self.reach.can(container_id, "read"):
             raise NotFound(container_id)
@@ -228,8 +276,12 @@ class Session:
             edges = store.children(container_id, after=after, limit=limit)
             by = {e.dst: e for e in edges}
             ids = self.reach.visible([e.dst for e in edges])
-            trashed = store.archived_among(ids)
-            for n in store.nodes([i for i in ids if (i in trashed) == archived]):
+            if archived:
+                ids = [i for i in ids if i in store.kept_among(ids)]
+            else:
+                gone = store.archived_among(ids)
+                ids = [i for i in ids if i not in gone]
+            for n in store.nodes(ids):
                 if content_type is None or n.content_type == content_type:
                     items.append(self._view(n, state))
                     if len(items) == limit:
@@ -246,7 +298,8 @@ class Session:
 
     def search(self, text: str, *, limit: int = 20) -> List[Dict[str, Any]]:
         hits = self.core.index.query(self._skey(), text,
-                                     lambda ids: self._live(self.reach.visible(ids)), limit=limit)
+                                     lambda ids: self._live(self.reach.visible(ids)), limit=limit,
+                                     held=self.core.store.held_by(self.principal))
         nodes = {n.id: n for n in self.core.store.nodes([h for h, _ in hits])}
         return [dict(self._view(nodes[h]), covers=c) for h, c in hits if h in nodes]
 
@@ -254,9 +307,12 @@ class Session:
 
     def create(self, *, content_type: str, context: Dict[str, Any], content: Any = None,
                parent: Optional[str] = None, node_id: Optional[str] = None,
-               before: Optional[str] = None) -> Dict[str, Any]:
+               before: Optional[str] = None,
+               bookkept: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Make a node: inside `parent` (which the principal reaches for create), last or just
-        before its member `before`, or as a new root, whose one grant is the creator's."""
+        before its member `before`, or as a new root, whose one grant is the creator's.
+        ``bookkept`` is the server's own part of its context (an upload's state), which a client
+        never writes."""
         nid = node_id or str(uuid.uuid4())
         store = self.core.store
         if parent:
@@ -271,9 +327,9 @@ class Session:
         else:
             root = nid
         entity = SimpleNamespace(id=nid, root_id=nid, content_type=content_type,
-                                 context=_client_part(context or {}), created_by=self.principal,
-                                 collection_id=parent)
-        edged = _ruled(entity, None, create=True)
+                                 context={**_client_part(context or {}), **(bookkept or {})},
+                                 created_by=self.principal, collection_id=parent)
+        edged = _ruled(entity, None, create=True, scope=_scope(store, self.seal))
         cx = store.connect()
         cx.execute("BEGIN IMMEDIATE")
         try:
@@ -299,9 +355,13 @@ class Session:
         return self.read(nid)
 
     def update(self, node_id: str, *, context: Optional[Dict[str, Any]] = None,
-               content: Any = None, if_match: Optional[str] = None) -> Dict[str, Any]:
+               content: Any = None, if_match: Optional[str] = None,
+               bookkept: Optional[Dict[str, Any]] = None,
+               content_ref: Optional[str] = None) -> Dict[str, Any]:
         """Change the node's context or content. With ``if_match``, only while the node is at that
-        version; otherwise `Stale`, and nothing is written."""
+        version; otherwise `Stale`, and nothing is written. ``bookkept`` sets the server's own
+        context keys and ``content_ref`` the node's file: the byte path's writes, never a
+        client's."""
         if not self.reach.can(node_id, "update"):
             raise NotFound(node_id)
         store = self.core.store
@@ -323,8 +383,8 @@ class Session:
                 **_client_part(context), **{k: v for k, v in stored.items() if k in SERVER_OWNED_KEYS}},
             modified_by=self.principal,
             modified_time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-        _ruled(entity, stored, create=False)
-        ctx = entity.context
+        _ruled(entity, stored, create=False, scope=_scope(store, self.seal))
+        ctx = {**entity.context, **(bookkept or {})}
         body = current.get("content") if content is None else content
         blob = self.seal.seal(node.root_id, node.id, {"context": ctx, "content": body,
                                                       "created_by": creator})
@@ -335,14 +395,138 @@ class Session:
                 held = store.node(node_id)
                 if held is None or version_of(held) != if_match:
                     raise Stale(version_of(held) if held else "")
+            was = store.node(node_id)
+            if was is not None and was.sealed:
+                store.put_version(was, version_of(was))  # History keeps what this replaces (B-6915)
             store.put_node(Node(node.id, node.root_id, node.content_type, node.created_at, now(),
-                                blob, node.content_ref))
+                                blob, node.content_ref if content_ref is None else content_ref))
             self.core.index.put(self._skey(), node.id, ctx)
             cx.execute("COMMIT")
         except BaseException:
             cx.execute("ROLLBACK")
             raise
         return self._view(store.node(node_id))
+
+    # -- History: a node's earlier versions (B-6915) ---------------------------------------------
+
+    def versions(self, node_id: str) -> List[Dict[str, Any]]:
+        """``node_id``'s earlier versions, newest first, each its version, when it was written and
+        its title then; held to reading the node."""
+        store = self.core.store
+        if not self.reach.can(node_id, "read") or store.node(node_id) is None:
+            raise NotFound(node_id)
+        out = []
+        for v, at in store.versions(node_id):
+            was = store.version(node_id, v)
+            ctx = (self.seal.open(was.root_id, was.id, was.sealed) if was and was.sealed else {}).get("context") or {}
+            title = ctx.get("title")
+            out.append({"version": v, "updated_at": at, "title": title if isinstance(title, str) else None})
+        return out
+
+    def version(self, node_id: str, version: str) -> Dict[str, Any]:
+        """``node_id`` as it was at ``version``, read as the node is; held to reading the node."""
+        if not self.reach.can(node_id, "read"):
+            raise NotFound(node_id)
+        was = self.core.store.version(node_id, version)
+        if was is None:
+            raise NotFound(f"{node_id}@{version}")
+        return {**self._view(was), "version": version}
+
+    def restore(self, node_id: str, version: str) -> Dict[str, Any]:
+        """Write ``version``'s context and content back as the node's newest version: an update,
+        so it needs Update and runs the type's rules and workflow, and the record it replaces is
+        kept in turn."""
+        was = self.version(node_id, version)
+        from mantle.services.mint_context import BOOKKEEPING_KEYS
+        held = self.core.store.version(node_id, version)
+        return self.update(node_id, context=was["context"], content=was["content"],
+                           bookkept={k: v for k, v in was["context"].items() if k in BOOKKEEPING_KEYS},
+                           content_ref=held.content_ref if held is not None else None)
+
+    # -- a node's file: sealed under its root, held by content address (Pharos §24, §54) ---------
+
+    def upload(self, parent: str, *, filename: str, content_type: Optional[str] = None,
+               size: Optional[int] = None, context: Optional[Dict[str, Any]] = None,
+               before: Optional[str] = None) -> Dict[str, Any]:
+        """Make a file's node inside ``parent``, its upload pending until its bytes arrive
+        (`put_bytes`): the byte path's first step, a create like any other (§23: an upload is
+        stored live)."""
+        upload: Dict[str, Any] = {"status": "pending"}
+        if size is not None:
+            upload["size"] = int(size)
+        return self.create(content_type=content_type or "application/octet-stream",
+                           context={"title": filename, **(context or {}), "filename": filename},
+                           parent=parent, before=before, bookkept={"upload": upload})
+
+    def put_bytes(self, node_id: str, data: bytes) -> Dict[str, Any]:
+        """Hold ``data`` as the node's file: sealed under its root, put in the content store by
+        the address of the sealed blob, and named by the node's ``content_ref`` in a new version,
+        which completes an open upload. Needs Update. The same bytes again write nothing."""
+        if not self.reach.can(node_id, "update"):
+            raise NotFound(node_id)
+        node = self.core.store.node(node_id)
+        if node is None:
+            raise NotFound(node_id)
+        ctx = (self.seal.open(node.root_id, node.id, node.sealed) if node.sealed else {}).get("context") or {}
+        digest = hashlib.sha256(data).hexdigest()
+        upload = ctx.get("upload") if isinstance(ctx.get("upload"), dict) else None
+        done = {"upload": {**upload, "status": "complete"}} if upload else {}
+        if ctx.get("content_sha256") == digest and node.content_ref:
+            return self.update(node_id, bookkept=done) if upload and upload.get("status") != "complete" \
+                else self._view(node)
+        from mantle.services.content_service import cas_ref_for
+        blob = self.seal.seal_bytes(node.root_id, node.id, data)
+        ref = cas_ref_for(blob)
+        tier = self.core.blobs()
+        if tier is None:
+            raise NoBytes("this node has no content store to hold a file in")
+        tier.put(ref, blob, collection=node.root_id)
+        return self.update(node_id, bookkept={"content_sha256": digest, "content_bytes": len(data),
+                                              **done}, content_ref=ref)
+
+    def bytes_of(self, node_id: str) -> Tuple[bytes, Dict[str, Any], str]:
+        """The node's file, its context and its content type. Needs Read; a node read that holds
+        no file is `NoBytes`."""
+        if not self.reach.can(node_id, "read"):
+            raise NotFound(node_id)
+        node = self.core.store.node(node_id)
+        if node is None:
+            raise NotFound(node_id)
+        ctx = (self.seal.open(node.root_id, node.id, node.sealed) if node.sealed else {}).get("context") or {}
+        tier = self.core.blobs() if node.content_ref else None
+        if tier is None:
+            raise NoBytes(node_id)
+        blob = tier.get(node.content_ref, collection=node.root_id)
+        return self.seal.open_bytes(node.root_id, node.id, blob), ctx, node.content_type
+
+    def has_bytes(self, node_id: str) -> bool:
+        """Whether the node, which the principal reads, holds a file."""
+        if not self.reach.can(node_id, "read"):
+            raise NotFound(node_id)
+        node = self.core.store.node(node_id)
+        if node is None:
+            raise NotFound(node_id)
+        return bool(node.content_ref)
+
+    def upload_status(self, node_id: str, *, status: Optional[str] = None,
+                      progress: Optional[float] = None) -> Dict[str, Any]:
+        """Record an upload's state (``uploading``, ``complete`` or ``failed``), with its progress.
+        Needs Update. Progress alone writes nothing: each write is a version, and a client reports
+        progress many times a second."""
+        if not self.reach.can(node_id, "update"):
+            raise NotFound(node_id)
+        node = self.core.store.node(node_id)
+        if node is None:
+            raise NotFound(node_id)
+        ctx = (self.seal.open(node.root_id, node.id, node.sealed) if node.sealed else {}).get("context") or {}
+        upload = dict(ctx.get("upload") or {}) if isinstance(ctx.get("upload"), dict) else {}
+        if status is None or status == upload.get("status"):
+            return self._view(node)
+        if status is not None:
+            upload["status"] = status
+        if progress is not None:
+            upload["progress"] = progress
+        return self.update(node_id, bookkept={"upload": upload})
 
     # -- values over a named link ----------------------------------------------------------------
 
@@ -680,6 +864,29 @@ class Session:
         node = self._deletable(node_id)
         self._in_one(lambda: self.core.store.unarchive(node_id))
         return self._view(node)
+
+    def _updatable(self, node_id: str) -> Node:
+        if not self.reach.can(node_id, "update"):
+            raise NotFound(node_id)
+        node = self.core.store.node(node_id)
+        if node is None:
+            raise NotFound(node_id)
+        return node
+
+    def archive(self, node_id: str) -> Dict[str, Any]:
+        """Keep the node archived for good (Update); one in Trash also needs Delete to leave it."""
+        node = self._updatable(node_id)
+        if self.core.store.trashed_among([node_id]):
+            self._deletable(node_id)
+        self._in_one(lambda: self.core.store.archive(node_id, self.principal, kept=True))
+        return self._view(node, STATE_ARCHIVED)
+
+    def unarchive(self, node_id: str) -> Dict[str, Any]:
+        """Make a kept-archived node live again (Update). One in Trash stays there: untrash it."""
+        node = self._updatable(node_id)
+        self._in_one(lambda: self.core.store.unarchive(node_id, kept=True))
+        trashed = self.core.store.trashed_among([node_id])
+        return self._view(node, STATE_ARCHIVED if trashed else STATE_LIVE)
 
     def trashed(self) -> List[Dict[str, Any]]:
         """What the principal put in Trash and may still delete, most recent first, each with

@@ -66,6 +66,7 @@ def test_an_instance_uuid_that_does_not_read_is_never_replaced(unset_keys_dir, m
     UUID, or an OS error such as running out of file handles) is refused and the file kept: a new
     namespace would move the system principal, and every type definition with it (B-7080)."""
     import errno
+    import os
     import pathlib
 
     import pytest
@@ -81,14 +82,16 @@ def test_an_instance_uuid_that_does_not_read_is_never_replaced(unset_keys_dir, m
     path.write_text(kept, encoding="utf-8")
     real = pathlib.Path.read_text
 
-    def no_handles(self, *a, **k):
-        if self.name == "instance.uuid":
-            raise OSError(errno.EMFILE, "Too many open files")
-        return real(self, *a, **k)
+    # Out of file handles (EMFILE, prod 12-08) and a file the process may not read (EACCES).
+    for code in (errno.EMFILE, errno.EACCES):
+        def refused(self, *a, _code=code, **k):
+            if self.name == "instance.uuid":
+                raise OSError(_code, os.strerror(_code))
+            return real(self, *a, **k)
 
-    monkeypatch.setattr(pathlib.Path, "read_text", no_handles)
-    with pytest.raises(peer_signing.InstanceNamespaceUnreadable, match="Too many open files"):
-        peer_signing.get_instance_namespace()
-    monkeypatch.setattr(pathlib.Path, "read_text", real)
-    assert path.read_text(encoding="utf-8") == kept
+        monkeypatch.setattr(pathlib.Path, "read_text", refused)
+        with pytest.raises(peer_signing.InstanceNamespaceUnreadable, match=os.strerror(code)):
+            peer_signing.get_instance_namespace()
+        monkeypatch.setattr(pathlib.Path, "read_text", real)
+        assert path.read_text(encoding="utf-8") == kept
     assert str(loader.get_instance_namespace()) == kept

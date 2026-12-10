@@ -50,7 +50,18 @@ CREATE INDEX IF NOT EXISTS grants_grantee ON grants (grantee, resource);
 CREATE INDEX IF NOT EXISTS grants_resource ON grants (resource);
 -- A deny is a mask below the allow bit (512): few, and read once per request.
 CREATE INDEX IF NOT EXISTS grants_deny ON grants (grantee) WHERE mask < 512 AND state = 'active';
--- A node in Trash: archived by `by` at `at`. Every other node is live.
+-- An archived node, by `by` at `at`: in Trash when `kept` is 0, else kept archived for good.
+-- Every other node is live.
+-- A node's replaced records, one per update: what History lists, reads and restores (B-6915).
+CREATE TABLE IF NOT EXISTS versions (
+    node_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    at REAL NOT NULL,
+    sealed BLOB,
+    content_ref TEXT,
+    PRIMARY KEY (node_id, version)
+);
+CREATE INDEX IF NOT EXISTS versions_at ON versions (node_id, at);
 CREATE TABLE IF NOT EXISTS archived (
     node_id TEXT PRIMARY KEY,
     at REAL NOT NULL,
@@ -130,6 +141,8 @@ class Store:
             cx.executescript(SCHEMA)
             if "pos" not in {r[1] for r in cx.execute("PRAGMA table_info(edges)")}:
                 cx.execute("ALTER TABLE edges ADD COLUMN pos REAL NOT NULL DEFAULT 0")
+            if "kept" not in {r[1] for r in cx.execute("PRAGMA table_info(archived)")}:
+                cx.execute("ALTER TABLE archived ADD COLUMN kept INTEGER NOT NULL DEFAULT 0")
             cx.executescript(ORDER_SCHEMA)
 
     def connect(self) -> sqlite3.Connection:
@@ -174,11 +187,47 @@ class Store:
             (node.id, node.root_id, node.content_type, node.created_at, node.updated_at,
              node.sealed, node.content_ref))
 
+    # -- versions ---------------------------------------------------------------------------
+
+    def put_version(self, node: Node, version: str) -> None:
+        """Keep ``node``'s record as it is now, as ``version``, before an update replaces it."""
+        self.connect().execute(
+            "INSERT OR IGNORE INTO versions (node_id, version, at, sealed, content_ref) "
+            "VALUES (?, ?, ?, ?, ?)", (node.id, version, node.updated_at, node.sealed, node.content_ref))
+
+    def versions(self, node_id: str) -> List[Tuple[str, float]]:
+        """``node_id``'s kept versions as (version, when it was written), newest first."""
+        return [(v, at) for v, at in self.connect().execute(
+            "SELECT version, at FROM versions WHERE node_id = ? ORDER BY at DESC, version",
+            (node_id,))]
+
+    def version(self, node_id: str, version: str) -> Optional[Node]:
+        """``node_id`` as it was at ``version``, or None when no such version is kept."""
+        row = self.connect().execute(
+            "SELECT n.id, n.root_id, n.content_type, n.created_at, v.at, v.sealed, v.content_ref "
+            "FROM versions v JOIN nodes n ON n.id = v.node_id WHERE v.node_id = ? AND v.version = ?",
+            (node_id, version)).fetchone()
+        return Node(*row) if row else None
+
     def node(self, node_id: str) -> Optional[Node]:
         row = self.connect().execute(
             "SELECT id, root_id, content_type, created_at, updated_at, sealed, content_ref "
             "FROM nodes WHERE id = ?", (node_id,)).fetchone()
         return Node(*row) if row else None
+
+    def made_in(self, src: str, content_type: str) -> List[Node]:
+        """The live nodes of `content_type` made in `src` (its origin members), in id order."""
+        return [Node(*r) for r in self.connect().execute(
+            "SELECT n.id, n.root_id, n.content_type, n.created_at, n.updated_at, n.sealed, "
+            "n.content_ref FROM edges e JOIN nodes n ON n.id = e.dst WHERE e.src = ? AND e.origin "
+            "AND n.content_type = ? AND n.id NOT IN (SELECT node_id FROM archived) ORDER BY n.id",
+            (src, content_type))]
+
+    def made_by(self, node_id: str) -> Optional[str]:
+        """The node `node_id` was made in (its origin parent), or None for a root."""
+        row = self.connect().execute(
+            "SELECT src FROM edges WHERE dst = ? AND origin ORDER BY src LIMIT 1", (node_id,)).fetchone()
+        return row[0] if row else None
 
     def nodes(self, ids: Sequence[str]) -> List[Node]:
         out: List[Node] = []
@@ -201,41 +250,64 @@ class Store:
         cx.execute("DELETE FROM archived WHERE node_id = ?", (node_id,))
         cx.execute("DELETE FROM links WHERE src = ? OR dst = ?", (node_id, node_id))
         cx.execute("DELETE FROM orders WHERE src = ?", (node_id,))
+        cx.execute("DELETE FROM versions WHERE node_id = ?", (node_id,))
 
-    # -- trash ------------------------------------------------------------------------------
+    # -- trash and archive ------------------------------------------------------------------
 
-    def archive(self, node_id: str, by: str) -> None:
+    def archive(self, node_id: str, by: str, *, kept: bool = False) -> None:
+        """Archive `node_id` by `by`: into Trash, or with `kept` archived for good. A node moved
+        between the two takes `by` and the time anew, so its Trash clock starts when it goes in;
+        one already where it is asked to go keeps both."""
         self.connect().execute(
-            "INSERT INTO archived (node_id, at, by) VALUES (?, ?, ?) ON CONFLICT (node_id) "
-            "DO NOTHING", (node_id, now(), by))
+            "INSERT INTO archived (node_id, at, by, kept) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (node_id) DO UPDATE SET at = excluded.at, by = excluded.by, "
+            "kept = excluded.kept WHERE archived.kept != excluded.kept",
+            (node_id, now(), by, 1 if kept else 0))
 
-    def unarchive(self, node_id: str) -> None:
-        self.connect().execute("DELETE FROM archived WHERE node_id = ?", (node_id,))
+    def unarchive(self, node_id: str, *, kept: Optional[bool] = None) -> None:
+        """Make `node_id` live again: from either state, or with `kept` only from that one."""
+        if kept is None:
+            self.connect().execute("DELETE FROM archived WHERE node_id = ?", (node_id,))
+        else:
+            self.connect().execute("DELETE FROM archived WHERE node_id = ? AND kept = ?",
+                                   (node_id, 1 if kept else 0))
 
-    def archived_among(self, ids: Sequence[str]) -> set:
-        """Which of `ids` are in Trash."""
+    def _archived_in(self, ids: Sequence[str], where: str) -> set:
         out: set = set()
         for at in range(0, len(ids), CHUNK):
             part = list(ids[at:at + CHUNK])
             out |= {r for (r,) in self.connect().execute(
-                f"SELECT node_id FROM archived WHERE node_id IN ({','.join('?' * len(part))})",
-                part)}
+                f"SELECT node_id FROM archived WHERE node_id IN ({','.join('?' * len(part))})"
+                + where, part)}
         return out
+
+    def archived_among(self, ids: Sequence[str]) -> set:
+        """Which of `ids` are archived: in Trash or kept."""
+        return self._archived_in(ids, "")
+
+    def kept_among(self, ids: Sequence[str]) -> set:
+        """Which of `ids` are kept archived (not in Trash)."""
+        return self._archived_in(ids, " AND kept = 1")
+
+    def trashed_among(self, ids: Sequence[str]) -> set:
+        """Which of `ids` are in Trash."""
+        return self._archived_in(ids, " AND kept = 0")
 
     def archived_by(self, by: str) -> List[str]:
         """What `by` put in Trash, most recent first."""
         return [r for (r,) in self.connect().execute(
-            "SELECT node_id FROM archived WHERE by = ? ORDER BY at DESC", (by,))]
+            "SELECT node_id FROM archived WHERE by = ? AND kept = 0 ORDER BY at DESC", (by,))]
 
     def archived_at(self, by: str) -> Dict[str, float]:
         """When `by` put each of its Trash in it."""
         return dict(self.connect().execute(
-            "SELECT node_id, at FROM archived WHERE by = ?", (by,)).fetchall())
+            "SELECT node_id, at FROM archived WHERE by = ? AND kept = 0", (by,)).fetchall())
 
     def archived_before(self, cutoff: float) -> List[Tuple[str, str]]:
-        """Each node put in Trash before `cutoff`, with who put it there, oldest first."""
+        """Each node put in Trash before `cutoff`, with who put it there, oldest first. A kept
+        archive is never listed: it is never purged."""
         return [(r, b) for r, b in self.connect().execute(
-            "SELECT node_id, by FROM archived WHERE at < ? ORDER BY at", (cutoff,))]
+            "SELECT node_id, by FROM archived WHERE at < ? AND kept = 0 ORDER BY at", (cutoff,))]
 
     # -- links ------------------------------------------------------------------------------
 

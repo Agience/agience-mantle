@@ -151,6 +151,9 @@ class CreateGrantRequest(CountsUnknownFields):
     #: a proof the authority accepts.
     grant_id: Optional[str] = None
     proof: Optional[str] = None
+    #: For a node only the core holds: the digest of the preview the owner confirmed
+    #: (`POST /grants/preview`); a make whose preview no longer matches is refused (409).
+    preview: Optional[str] = None
     #: No `max_length` here: a model limit answers 422 before the handler runs, and the limit is
     #: refused 400 naming it (`_require_message_within_limit`).
     message: Optional[str] = Field(None, description=(
@@ -460,6 +463,11 @@ def _require_artifact_grant(auth: AuthContext, body, store_db: Database) -> None
         raise HTTPException(status_code=400, detail="an artifact holds no grant on itself")
 
     def reaches(resource_id: str, action: str) -> bool:
+        # A node only the core holds is reached as the core answers (B-7096).
+        from mantle.core import bridge
+        core = bridge.core_session(auth, store_db, resource_id)
+        if core is not None:
+            return bridge.allows(core, resource_id, action)
         try:
             check_access(auth, resource_id, action, store_db)
             return True
@@ -623,6 +631,119 @@ async def prepare_change_endpoint(
     return {"grant_id": grant_id, "entry": reach_journal.grant_entry(grant)}
 
 
+def _core_preview(auth: AuthContext, resource_id: str, store_db: Database) -> Optional[dict]:
+    """The core's preview of `resource_id` when it is a node only the core holds, else None."""
+    from mantle.core import bridge, share_preview
+    from mantle.core.router import open_core
+    if not bridge.core_only(store_db, resource_id):
+        return None
+    return share_preview.preview(store_db, open_core(), resource_id)
+
+
+def _require_core_preview(auth: AuthContext, body, store_db: Database) -> None:
+    """A make on a node only the core holds that names a preview is made on that picture alone."""
+    if not body.preview:
+        return
+    seen = _core_preview(auth, body.resource_id, store_db)
+    if seen is not None and seen["preview"] != body.preview:
+        raise HTTPException(status_code=409, detail="what is shared there changed since the preview "
+                            "was shown; show it again")
+
+
+class PreviewRequest(BaseModel):
+    resource_id: str
+
+
+class PreviewDetail(BaseModel):
+    id: str
+    creator: str = ""
+    created_at: Optional[str] = None
+    members: int = 0
+    grantees: int = 0
+
+
+class PreviewGrantee(BaseModel):
+    resource_id: str
+    grantee_id: str
+    grantee_type: str
+    effect: str
+    actions: List[str] = Field(default_factory=list)
+    target_kind: Optional[str] = None
+
+
+class PreviewResponse(BaseModel):
+    """Origin's preview shape: the item, its parents nearest first, the active grants on them, and
+    the digest a make names."""
+    resource_id: str
+    parents: List[str] = Field(default_factory=list)
+    parent_details: List[PreviewDetail] = Field(default_factory=list)
+    resource_detail: PreviewDetail
+    grantees: List[PreviewGrantee] = Field(default_factory=list)
+    preview: str
+
+
+@router.post("/preview", responses=_errors(401, 403, 404, ok=PreviewResponse))
+async def preview_endpoint(
+    body: PreviewRequest,
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    """What the owner of a node only the core holds is shown before sharing it: its parents, the
+    active grants on it and on them, and the digest a make names (`core/share_preview.py`), in the
+    shape Origin answers for an item its replica holds. 404 for any other item: Origin answers
+    those."""
+    if not auth.user_id:
+        raise HTTPException(status_code=401, detail="User identification required")
+    await offload_sync(_require_share_or_admin, auth, body.resource_id, store_db)
+    seen = await offload_sync(_core_preview, auth, body.resource_id, store_db)
+    if seen is None:
+        raise HTTPException(status_code=404, detail="Origin previews this item")
+    return seen
+
+
+class OriginClaimRequest(BaseModel):
+    #: sha256 of the invite token, as Mantle stores it. Always present: an Accept in the app
+    #: carries no token, and Origin keeps only this hash.
+    invite_hash: str
+    principal_id: str
+    address_digest: str = ""
+    #: The raw token, when the claimant came by the mailed link. It must hash to invite_hash.
+    token: Optional[str] = None
+
+
+@router.post("/claim/origin", status_code=status.HTTP_201_CREATED,
+    responses=_errors(401, 403, 404, 410, ok=GrantResponse, ok_code=201),
+)
+async def claim_for_origin_endpoint(
+    body: OriginClaimRequest,
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    """A claim Origin hands over for an invite it keeps as a record about the person: the
+    claimant's principal and the digest of their verified address, as Origin vouches for them,
+    and the invite's hash, with the token when the claimant came by the mailed link. The invite
+    and its reach are Mantle's: the hash finds Mantle's own invite and the grant is written
+    here, never at Origin. Origin's service identity only."""
+    if auth.principal_type != "service" or auth.authority != "origin":
+        raise HTTPException(status_code=403, detail="Only Origin hands over a claim")
+    from mantle.services.grant_key_service import hash_token
+    if body.token is not None and hash_token(body.token) != body.invite_hash:
+        raise HTTPException(status_code=403, detail="The token does not match the invite")
+    from mantle.services import grant_service
+    from mantle.services.grant_service import InviteNotFound, InviteExhausted, InviteIdentityMismatch
+    try:
+        created = await offload_sync(grant_service.claim_invite, store_db, body.principal_id,
+                                     "", "", body.address_digest, body.invite_hash)
+    except InviteIdentityMismatch as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except InviteExhausted as exc:
+        raise HTTPException(status_code=410, detail=str(exc))
+    except InviteNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    _invalidate_cache_for(store_db, created)
+    return _grant_response(created)
+
+
 @router.post("/claim", status_code=status.HTTP_201_CREATED,
     responses=_errors(401, 403, 404, 410, ok=GrantResponse, ok_code=201),
 )
@@ -784,7 +905,15 @@ async def my_access_endpoint(
     `check_access` — the same chokepoint every enforcing route uses, so the verdict here can never
     drift from the verdict at the data path. Denial and nonexistence both return allowed=false — no
     existence oracle."""
+    from mantle.core import bridge
     from mantle.services.dependencies import check_access
+    try:
+        core = await offload_sync(bridge.core_session, auth, store_db, resource_id)
+    except HTTPException:
+        core = None
+    if core is not None:
+        allowed = await offload_sync(bridge.allows, core, resource_id, action)
+        return {"resource_id": resource_id, "action": action, "allowed": allowed}
     try:
         await offload_sync(check_access, auth, resource_id, action, store_db)
         allowed = True
@@ -815,6 +944,7 @@ async def create_grant_endpoint(
         raise HTTPException(status_code=403, detail="a narrowed delegation makes no grant; "
                             "sharing happens only in the person's own session")
 
+    await offload_sync(_require_core_preview, auth, body, store_db)
     if body.grantee_type == GrantEntity.GRANTEE_INVITE:
         if body.effect != GrantEntity.EFFECT_ALLOW:
             raise HTTPException(status_code=400, detail="an invite is an allow; a deny is a direct "

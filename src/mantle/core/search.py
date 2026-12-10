@@ -6,13 +6,16 @@ HMAC blind token (`sse.blind_tokens`) under the custodian's search key, derived 
 The store keeps tokens and node ids and never a word. The body is never indexed.
 
 A query is analysed the same way. Recall answers membership: the nodes holding any of the query's
-tokens, ordered by how many of its distinct terms each covers, then by id; no term frequency, no
-document length, no BM25. Reach is asked of the hits a page returns only, so a query costs the
-postings it touches and one verdict per hit, never a pass over everything the person reaches.
+tokens, ordered by how many of its distinct terms each covers, then the nodes under a root the person
+holds a grant on, then by id; no term frequency, no document length, no BM25. The index holds every
+person's nodes, so a common title's matches from other people would otherwise fill the scan before
+the person's own. Reach is asked of the hits a page returns only, so a query costs the postings it
+touches and one verdict per hit, never a pass over everything the person reaches.
 """
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Tuple
+import json
+from typing import Callable, Dict, Iterable, List, Set, Tuple
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -82,9 +85,10 @@ class Index:
         self.store.connect().execute("DELETE FROM postings WHERE node_id = ?", (node_id,))
 
     def query(self, key: bytes, text: str, visible: Callable[[List[str]], List[str]],
-              limit: int = 20) -> List[Tuple[str, int]]:
+              limit: int = 20, held: Iterable[str] = ()) -> List[Tuple[str, int]]:
         """Up to `limit` reachable nodes for `text`, each with how many query terms it covers,
-        most first. `visible` is the request's reach (`Reach.visible`)."""
+        most first. `visible` is the request's reach (`Reach.visible`); `held` the nodes the
+        person holds a grant on, whose roots' nodes are read first among those of equal cover."""
         groups = query_tokens(key, text)
         if not groups:
             return []
@@ -95,7 +99,8 @@ class Index:
             for (nid,) in cx.execute(
                     f"SELECT DISTINCT node_id FROM postings WHERE token IN ({marks})", group):
                 cover[nid] = cover.get(nid, 0) + 1
-        ranked = sorted(cover.items(), key=lambda kv: (-kv[1], kv[0]))[:SCAN]
+        near = self._under_roots_of(list(cover), held)
+        ranked = sorted(cover.items(), key=lambda kv: (-kv[1], kv[0] not in near, kv[0]))[:SCAN]
         out: List[Tuple[str, int]] = []
         for at in range(0, len(ranked), limit * 2):
             part = ranked[at:at + limit * 2]
@@ -104,6 +109,16 @@ class Index:
             if len(out) >= limit:
                 break
         return out[:limit]
+
+    def _under_roots_of(self, ids: List[str], held: Iterable[str]) -> Set[str]:
+        """The nodes of `ids` whose root is the root of a node of `held`: one indexed read."""
+        held = sorted(set(held))
+        if not held or not ids:
+            return set()
+        return {nid for (nid,) in self.store.connect().execute(
+            "SELECT n.id FROM nodes n WHERE n.root_id IN "
+            "(SELECT h.root_id FROM nodes h WHERE h.id IN (SELECT value FROM json_each(?))) "
+            "AND n.id IN (SELECT value FROM json_each(?))", (json.dumps(held), json.dumps(ids)))}
 
 
 __all__ = ["FIELDS", "Index", "SCAN", "query_tokens", "search_key", "tokens_of"]

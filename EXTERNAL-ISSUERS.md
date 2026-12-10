@@ -38,6 +38,11 @@ with its keys from the node's authority manifest instead of a fetch, and are add
 (`aud` `mantle`). A node that trusts only configured issuers runs with no Origin: who a person is
 comes from the token alone, and the node asks no identity service.
 
+An agent acting for a person presents the token its issuer's token exchange (RFC 8693) gave it:
+the person in `sub`, the agent in `act.sub`. The node verifies it as it verifies a sign-in: the
+caller is the person, and the agent is kept as the actor. The node runs no token exchange and
+signs no delegation of its own.
+
 ## What the node checks
 
 Every request's token must:
@@ -82,9 +87,27 @@ issuer:
 
 A client that acts for a person exchanges the person's token at the issuer (RFC 8693 token
 exchange) for one addressed to this node's audience. In the exchanged token, `sub` is the person
-and `act.sub` is the client. The node treats it as the person's own token, so it reaches what the
-person's grants allow and nothing more. It records the client from `act.sub` as the actor on the
-request, but the actor is never used to decide access.
+and `act.sub` is the client. The node records the client as the actor on the request, and holds
+the token to two limits: what the person's grants allow, and the actions its scopes name.
+
+The token's `scope` claim (space-separated, or a `scp` list) names one action per scope:
+
+| Scope | Action |
+|---|---|
+| `agience:create` | make an artifact inside one the person may add to |
+| `agience:read` | read and list |
+| `agience:update` | change an artifact |
+| `agience:delete` | delete or move to Trash |
+| `agience:evict` | take a member out of a collection |
+| `agience:invoke` | run an artifact's operation |
+| `agience:add` | place an existing artifact in a collection |
+| `agience:share` | grant others access |
+| `agience:admin` | change an artifact's settings and who administers it |
+
+Other scopes name no action. A token whose scopes do not name `agience:read` reaches nothing, and
+is refused with 401, since every request reads. Any other action its scopes leave out answers 404,
+as an artifact the person does not reach does. Grant a client only the scopes it needs: a client
+that only reads gets `agience:read`.
 
 The exchanged token is checked like any other: the issuer's signature, its `iss`, the configured
 `aud`, and `exp`. Give exchanged tokens the same short lifetime as the person's own.

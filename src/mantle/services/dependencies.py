@@ -232,6 +232,10 @@ class AuthContext:
     #: Origin's `reach_by` claim: the actions conducted on each id in `job_reach`, as
     #: {id: frozenset}. None when the token carries none; an unreadable claim conducts nothing.
     reach_by: Optional[dict] = None
+    #: The actions an agent's provider token names in its scopes (`scope_actions_of`): it may do
+    #: those and no other, and never more than the person in ``sub`` holds. None for every other
+    #: credential.
+    scope_actions: Optional[frozenset] = None
     #: The artifact whose token authenticated this caller (`services.artifact_tokens`): a Key
     #: artifact, an agent's or the person's own. None for every other credential.
     token_artifact: Optional[str] = None
@@ -560,6 +564,18 @@ _OPERATORS = ("GET", re.compile(r"^/artifacts/platform-operators/?$"))
 _MY_ACCESS = ("GET", re.compile(r"^/grants/my-access/?$"))
 _RECALL = ("POST", re.compile(r"^/artifacts/recall/?$"))
 _EVENTS = ("GET", re.compile(r"^/events/?$"))
+#: The core's routes (`core/router.py`) that answer what the `/artifacts` routes above answer:
+#: Crystal's client reads and writes the core (`crystal/mantle.py`), so its reach is listed on both.
+#: A core create files its node with a second call (`children` or `links`), where `/artifacts`
+#: took the container in the create.
+_CORE_NODE = r"^/core/nodes/[^/]+"
+_CORE_GET_ID = ("GET", re.compile(_CORE_NODE + r"/?$"))
+_CORE_PUT_ID = ("PUT", re.compile(_CORE_NODE + r"/?$"))
+_CORE_GET_CHILDREN = ("GET", re.compile(_CORE_NODE + r"/(children|links)/?$"))
+_CORE_VISIBLE = ("GET", re.compile(r"^/core/(visible|roots)/?$"))
+_CORE_SEARCH = ("GET", re.compile(r"^/core/search/?$"))
+_CORE_CREATE = ("POST", re.compile(r"^/core/nodes/?$"))
+_CORE_FILE = ("POST", re.compile(_CORE_NODE + r"/(children|links)/?$"))
 #: What a persona's own server delegation reaches when Origin exchanged it from a delegation
 #: narrowed to that persona (review 12, H5): the routes that persona's code calls on Mantle, and
 #: nothing else. No grant, no delete, no platform route, and an update only where its persona writes.
@@ -583,7 +599,9 @@ NARROWED_SERVER_ROUTES = {
     "seraph": (_GET_ID, _GET_CHILDREN, _OPERATORS),
     "crystal": (_GET_ID, _GET_CHILDREN, _GET_CONTENT, _VISIBLE, _OPERATORS, _MY_ACCESS, _CREATE,
                 _RECALL, _OP, ("GET", re.compile(r"^/type-definitions/[^/]+/?$")),
-                ("GET", re.compile(r"^/status/?$"))),
+                ("GET", re.compile(r"^/status/?$")),
+                _CORE_GET_ID, _CORE_GET_CHILDREN, _CORE_VISIBLE, _CORE_SEARCH, _CORE_CREATE,
+                _CORE_FILE),
 }
 _SERVER_PREFIX = "agience-server-"
 #: The desktop relay a person connects (`relay`, scope `relay:host`) is served by Crystal: Origin
@@ -591,7 +609,10 @@ _SERVER_PREFIX = "agience-server-"
 #: with that scope. It writes the person's relay server artifact and nothing else (`relay_write_allowed`).
 RELAY_SCOPE = "relay:host"
 RELAY_HOST = "crystal"
-RELAY_SERVER_ROUTES = (_CREATE, _PATCH_ID)
+#: On the core the relay finds its node among the person's roots, makes it, reads and writes it;
+#: `relay_core_allowed` holds each to that one node, as `relay_write_allowed` does here.
+RELAY_SERVER_ROUTES = (_CREATE, _PATCH_ID, _CORE_CREATE, _CORE_PUT_ID, _CORE_GET_ID,
+                       ("GET", re.compile(r"^/core/roots/?$")))
 RELAY_CONTENT_TYPE = "application/vnd.agience.mcp-server+json"
 
 
@@ -761,6 +782,47 @@ def relay_write_allowed(auth: "AuthContext", body: dict, artifact_id: Optional[s
                                                 "relay server artifact")
 
 
+def _relay_core_context(user: str, context: Any) -> bool:
+    """A relay node's context: the person's relay identity, a title, a relay `mcp_server` block,
+    and the keys the store keeps; nothing else."""
+    from mantle.services.mint_context import SERVER_OWNED_KEYS
+    if not isinstance(context, dict) or context.get("identity") != relay_identity(user):
+        return False
+    rest = {k: v for k, v in context.items()
+            if k not in SERVER_OWNED_KEYS and k not in ("identity", "title")}
+    return _relay_context_only(rest) and isinstance(context.get("title", ""), str)
+
+
+def relay_core_allowed(auth: "AuthContext", *, create: Optional[dict] = None,
+                       node: Optional[dict] = None, update: Optional[dict] = None,
+                       roots_of: Any = False) -> None:
+    """On the relay host's delegation, the core reaches the person's own relay server node and
+    nothing else: a listing of their roots of its type, a create of it (its identity, its type, a
+    relay `mcp_server` block, no parent, no content), and a read or update of a node of its type
+    they made that carries their relay identity, the update writing that context alone."""
+    if not is_relay_host(auth):
+        return
+    user = str(auth.user_id or "")
+    ok = bool(user)
+    if roots_of is not False:
+        ok = ok and roots_of == RELAY_CONTENT_TYPE
+    if create is not None:
+        ok = ok and (create.get("content_type") == RELAY_CONTENT_TYPE
+                     and not create.get("parent") and not create.get("before")
+                     and create.get("content") is None
+                     and _relay_core_context(user, create.get("context")))
+    if node is not None:
+        ok = ok and (node.get("content_type") == RELAY_CONTENT_TYPE
+                     and node.get("created_by") == user
+                     and _relay_core_context(user, node.get("context")))
+    if update is not None:
+        ok = ok and (update.get("content") is None
+                     and _relay_core_context(user, update.get("context")))
+    if not ok:
+        raise HTTPException(status_code=403, detail="the relay host writes only the person's own "
+                                                    "relay server artifact")
+
+
 def enforce_token_bounds(auth: "AuthContext", request: Optional[Request], *,
                          nonce_source: Any = None, store_db: Any = None) -> None:
     """Every bound a resolved credential carries beyond its grants: its scope and its key's nonce.
@@ -827,6 +889,29 @@ def reach_by_of(auth: Any) -> Optional[dict]:
     return by if isinstance(by, dict) else None
 
 
+#: An agent's provider token names what it may do in its ``scope`` claim (space-separated, or a
+#: ``scp`` list), one scope per action: ``agience:read``, ``agience:update`` and so on, for each of
+#: `mantle.attenuation.ACTIONS` (EXTERNAL-ISSUERS.md).
+SCOPE_PREFIX = "agience:"
+
+
+def _scope_actions(payload: dict) -> frozenset:
+    """The actions an agent's token names in its scopes; other scopes name none."""
+    from mantle.attenuation import ACTIONS
+    raw = payload.get("scope", payload.get("scp"))
+    names = raw.split() if isinstance(raw, str) else (
+        [str(n) for n in raw] if isinstance(raw, (list, tuple)) else [])
+    return frozenset(n[len(SCOPE_PREFIX):] for n in names
+                     if n.startswith(SCOPE_PREFIX) and n[len(SCOPE_PREFIX):] in ACTIONS)
+
+
+def scope_actions_of(auth: Any) -> Optional[frozenset]:
+    """The actions an agent's provider token may take (`AuthContext.scope_actions`), or None
+    for a credential its scopes do not limit."""
+    actions = getattr(auth, "scope_actions", None)
+    return actions if isinstance(actions, frozenset) else None
+
+
 def reach_actions_of(auth: Any) -> Optional[frozenset]:
     """The actions a credential's reach conducts (`AuthContext.reach_actions`), or None."""
     actions = getattr(auth, "reach_actions", None)
@@ -837,7 +922,7 @@ def reach_actions_of(auth: Any) -> Optional[frozenset]:
 #: (`job_reach`): Lumen writes the timer's state back and listens on the event stream for what a
 #: trigger watches, and Crystal closes the run record it opened inside the reach. No other
 #: delegation of either patches or listens.
-JOB_SERVER_ROUTES = {"lumen": (_PATCH_ID, _EVENTS), "crystal": (_PATCH_ID,)}
+JOB_SERVER_ROUTES = {"lumen": (_PATCH_ID, _EVENTS), "crystal": (_PATCH_ID, _CORE_PUT_ID)}
 
 #: What a timer's work calls, each addressed by id or creating inside one, so that every one is
 #: decided by `check_access` against the reach. The event stream is among them because it asks
@@ -847,9 +932,14 @@ JOB_SERVER_ROUTES = {"lumen": (_PATCH_ID, _EVENTS), "crystal": (_PATCH_ID,)}
 #: firing failed "upstream 403 from /grants/my-access"). It answers through `check_access`, which
 #: holds the job to its reach, so it says yes only within what the grant reaches.
 #: `_QUEUE`: a claim asks `check_access` of the collection, a renewal or release of the item.
+#: The core's routes for the same work (`core/router.py`), each held to the reach by the session's
+#: seeds (`reach_seeds`): a node read and written, its children and links read, a node made and
+#: filed or linked inside one. Crystal's client reads and writes the core, so without them every
+#: run answered 403 (B-7462). Not the core's listings, search or Trash.
 JOB_REACH_ROUTES = (_GET_ID, _PATCH_ID, _GET_CHILDREN, _GET_CONTENT, _CREATE, _USE, _OP, _QUEUE,
                     _OPERATORS, _MY_ACCESS, _EVENTS, ("POST", re.compile(r"^/artifacts/batch/?$")),
-                    ("GET", re.compile(r"^/type-definitions/[^/]+/?$")))
+                    ("GET", re.compile(r"^/type-definitions/[^/]+/?$")),
+                    _CORE_GET_ID, _CORE_PUT_ID, _CORE_GET_CHILDREN, _CORE_CREATE, _CORE_FILE)
 
 #: The actions a timer's reach conducts: it reads, writes, adds and runs; it never deletes,
 #: evicts, shares or administers.
@@ -1210,6 +1300,13 @@ def resolve_auth(
             # or no verified `email`) is refused; its raw `sub` is never taken as an Agience id.
             raise HTTPException(status_code=401, detail="token names no subject this issuer maps")
         if ext_uid:
+            # An agent's token (`act.sub`, RFC 8693) does only what its scopes name. Every request
+            # reads, so one whose scopes do not name read reaches nothing and is refused here.
+            actor = _external_actor(payload)
+            scoped = _scope_actions(payload) if actor else None
+            if scoped is not None and "read" not in scoped:
+                raise HTTPException(status_code=401, detail="an agent's token reaches only what "
+                                    "its scopes name, and these name no read (agience:read)")
             # The provider's groups, within its tenant, until this token expires: a group grant
             # reaches the person while the provider says they are a member (`db.group_claims`).
             from mantle.db import group_claims
@@ -1222,8 +1319,9 @@ def resolve_auth(
                 user_id=ext_uid,
                 authority=_oidc.tenant_for(payload.get("iss")),  # tenant key
                 # An issuer's RFC 8693 exchange names the client acting for the person in
-                # `act.sub`. Kept as the actor for the record; access is the person's.
-                actor=_external_actor(payload),
+                # `act.sub`: the actor, held to the actions its scopes name.
+                actor=actor,
+                scope_actions=scoped,
                 email=_claim_email(payload),
                 email_verified=_claim_email_verified(payload),
                 name=_claim_name(payload),
@@ -1603,6 +1701,9 @@ def check_access(
     flag_attr = _ACTION_FLAG_MAP.get(action)
     if not flag_attr:
         raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
+    scoped = scope_actions_of(auth)
+    if scoped is not None and action not in scoped:
+        raise HTTPException(status_code=404, detail="Not found")   # an agent's scopes name it not
 
     docs = read_memo.setdefault("doc", {}) if read_memo is not None else {}
     if artifact_id in docs:

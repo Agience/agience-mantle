@@ -2,12 +2,12 @@
 
 The gateway is a trusted issuer like any other (`AGIENCE_TRUSTED_ISSUERS`, or a system-owned issuer
 artifact): its URL and audience, its keys by discovery. Its token names the person in `sub` and
-itself in `act.sub` (RFC 8693). Over `/mcp`:
+itself in `act.sub` (RFC 8693), and the actions it may take in its scopes. Over `/mcp`:
 
 - the transport is stateless: each POST is answered on its own, no session id is issued, and
   `GET /mcp` answers 405 because the server opens no stream;
 - every tool runs as the person the gateway named, never as the gateway, so the person's own grants
-  decide what it reaches;
+  decide what it reaches, within the actions the token's scopes name;
 - each call of a tool the current store answers (`list_grants`, `claim_next`, ...) is recorded as an
   observation whose principal is the person and whose actor is the gateway's client; the tools the
   core answers record none;
@@ -41,6 +41,8 @@ from mantle.services.dependencies import get_auth, get_store_db
 GATEWAY = "https://gateway.test/oauth2/default"
 AUDIENCE = "api://agience-mantle"
 AGENT = "gateway-agent-7"
+#: What the gateway's token lets it do for the person (EXTERNAL-ISSUERS.md, Delegation).
+SCOPES = "openid agience:read agience:create agience:update agience:delete"
 
 
 def _b64u(b: bytes) -> str:
@@ -130,7 +132,7 @@ async def _post(token, body):
 @pytest.mark.asyncio
 async def test_a_tool_runs_as_the_person_the_gateway_signed_for_and_is_recorded_with_the_gateway(
         gateway, seen):
-    token = _token(gateway, GATEWAY, "gw-key-1", act={"sub": AGENT})
+    token = _token(gateway, GATEWAY, "gw-key-1", act={"sub": AGENT}, scope=SCOPES)
     r = await _post(token, _call("recall", {"query_text": "retry policy"}))
     assert r.status_code == 200, r.text
     assert "result" in r.json(), r.json()
@@ -146,9 +148,10 @@ async def test_a_tool_runs_as_the_person_the_gateway_signed_for_and_is_recorded_
 
 @pytest.mark.asyncio
 async def test_each_request_stands_alone_and_no_stream_is_opened(gateway, seen):
-    token = _token(gateway, GATEWAY, "gw-key-1", act={"sub": AGENT})
+    token = _token(gateway, GATEWAY, "gw-key-1", act={"sub": AGENT}, scope=SCOPES)
     for sub in ("alice", "bob"):
-        r = await _post(_token(gateway, GATEWAY, "gw-key-1", sub=sub, act={"sub": AGENT}),
+        r = await _post(_token(gateway, GATEWAY, "gw-key-1", sub=sub, act={"sub": AGENT},
+                               scope=SCOPES),
                         _call("list_links", {"artifact_id": "a-1"}))
         assert r.status_code == 200
         assert not any(h.lower() == "mcp-session-id" for h in r.headers), "no session is issued"

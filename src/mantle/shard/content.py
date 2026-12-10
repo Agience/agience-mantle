@@ -424,3 +424,21 @@ def _summary(content: str, title: str, *, budget: Optional[int] = None) -> str:
     if len(text) > budget:
         return text[:budget].rsplit(" ", 1)[0].rstrip() + "…"
     return text
+
+
+def content_disposition(disposition: str, filename: str) -> str:
+    """A `Content-Disposition` value naming ``filename`` (RFC 6266).
+
+    The filename is client-written context, so it is never placed in the header as given. The
+    quoted `filename` parameter carries an ASCII rendering with quotes, backslashes, semicolons,
+    control characters and non-ASCII replaced by `_`, which no filename can use to end the quoted
+    string or add a parameter, even for a parser that splits on `;` without honouring quotes;
+    `filename*` carries the full name, UTF-8 and percent-encoded, which browsers prefer when
+    present."""
+    from urllib.parse import quote
+
+    ascii_name = "".join(
+        c if 0x20 <= ord(c) < 0x7F and c not in '"\\;' else "_" for c in filename
+    ) or "download"
+    return '%s; filename="%s"; filename*=UTF-8\'\'%s' % (
+        disposition, ascii_name, quote(filename, safe=""))

@@ -240,9 +240,15 @@ def pending(db, p: Optional[dict] = None) -> dict:
     p = p or plan(db)
     # One read of every receipt subject and one pass over the plan: linear in the store's size.
     kept = {r[0] for r in db.graph.db.read().execute("SELECT subject FROM authority_receipt")}
+    from mantle.services.authority_ledger import core_only_of, reach_ids
+
+    # Reach on a node only the core holds is the core's alone: nothing to co-sign. One chunked
+    # read for the whole plan, not one per entry.
+    only = core_only_of([e for g in ("edges", "grants") for e in p[g]], db)
     out, held = {"roots": list(p["roots"])}, 0
     for g in ("edges", "grants"):
-        out[g] = [e for e in p[g] if _key(e) not in kept]
+        out[g] = [e for e in p[g]
+                  if _key(e) not in kept and not any(i in only for i in reach_ids(e))]
         held += len(p[g]) - len(out[g])
     out["secondary"] = p["secondary"]
     out["held"] = held

@@ -146,6 +146,7 @@ _EMBER_CHECKED: Set[str] = set()
 #: route encrypts the body whole, so it is the size at which the write stops being POSSIBLE rather
 #: than merely large. `upload-initiate` declares the same bound instead of inventing a second one.
 from mantle.shard.content import MAX_CONTENT_BYTES as _MAX_CONTENT_BYTES, max_content_bytes  # noqa: E402
+from mantle.shard.content import content_disposition as _content_disposition  # noqa: E402
 
 
 def _refuse_oversize_inline(content, where: str) -> None:
@@ -1875,7 +1876,13 @@ async def list_visible(
     #: GET, then a re-resolve that truncates again — and it falls on exactly the accounts the
     #: fallback exists to serve. `test_a_truncated_cone_is_not_a_new_user.py` pins one
     #: provisioning call per GET to zero.
-    if auth.user_id and not read_authorized and not truncated_cone:
+    from mantle.services.dependencies import is_narrowed
+    first_login = bool(auth.user_id and not read_authorized and not truncated_cone)
+    if first_login and is_narrowed(auth):
+        # A persona's delegation does not provision its person: Origin refuses it the root
+        # changes provisioning makes. Their own first request does it, here or on the core (B-7070).
+        pass
+    elif first_login:
         try:
             from mantle.services.seed_provisioning import provision_user
             # Capture profile + tenant from the token (external-IdP logins carry
@@ -2168,6 +2175,10 @@ async def create_artifact(
     from mantle.services.dependencies import ember_create_allowed, relay_write_allowed
     ember_create_allowed(auth, body.model_dump(exclude_none=True))
     relay_write_allowed(auth, body.model_dump(exclude_none=True))
+    from mantle.core import bridge
+    core = await offload_sync(bridge.core_session, auth, store_db, body.container_id)
+    if core is not None:
+        return await offload_sync(bridge.create, core, body.model_dump(exclude_none=True))
 
     # Mantle is the database layer — `create` is a plain insert; no operation
     # dispatch, no type resolution. content_type is an opaque label.
@@ -2944,6 +2955,10 @@ async def read_artifact(
 
     The response also carries two computed fields that are not stored: `has_children` and
     `child_count`, resolved per read from the containment index."""
+    from mantle.core import bridge
+    core = await offload_sync(bridge.core_session, auth, store_db, artifact_id)
+    if core is not None:
+        return await offload_sync(bridge.read, core, artifact_id)
     await offload_sync(check_access, auth, artifact_id, "read", store_db)
 
     doc = await offload_sync(_find_artifact, store_db, artifact_id)
@@ -3147,6 +3162,12 @@ async def list_children(
     Each child is enriched with `committed_collection_ids` — the set of containers it currently
     appears in. It is a membership list: it says nothing about any row's state.
     """
+    from mantle.core import bridge
+    core = await offload_sync(bridge.core_session, auth, store_db, artifact_id)
+    if core is not None:
+        return await offload_sync(bridge.children, core, artifact_id, content_type=content_type,
+                                  limit=limit, cursor=cursor, archived=state == "archived",
+                                  links=links)
     await offload_sync(check_access, auth, artifact_id, "read", store_db)
 
     archived = state == "archived"
@@ -3292,6 +3313,11 @@ async def update_artifact(
                             "restore")
     from mantle.services.dependencies import relay_write_allowed
     relay_write_allowed(auth, body.model_dump(exclude_none=True), artifact_id)
+    from mantle.core import bridge
+    core = await offload_sync(bridge.core_session, auth, store_db, artifact_id)
+    if core is not None and body.state is None:
+        return await offload_sync(bridge.update, core, artifact_id,
+                                  body.model_dump(exclude_none=True), if_match)
     await offload_sync(check_access, auth, artifact_id, "update", store_db)
 
     doc = await offload_sync(_find_artifact, store_db, artifact_id)
@@ -5241,24 +5267,6 @@ async def get_artifact_content(
         # place without re-hosting the bytes.
         headers["Content-Disposition"] = _content_disposition(disposition, str(fn))
     return Response(content=data, media_type=ctx.get("content_type") or "application/octet-stream", headers=headers)
-
-
-def _content_disposition(disposition: str, filename: str) -> str:
-    """A `Content-Disposition` value naming ``filename`` (RFC 6266).
-
-    The filename is client-written context, so it is never placed in the header as given. The
-    quoted `filename` parameter carries an ASCII rendering with quotes, backslashes, semicolons,
-    control characters and non-ASCII replaced by `_`, which no filename can use to end the quoted
-    string or add a parameter, even for a parser that splits on `;` without honouring quotes;
-    `filename*` carries the full name, UTF-8 and percent-encoded, which browsers prefer when
-    present."""
-    from urllib.parse import quote
-
-    ascii_name = "".join(
-        c if 0x20 <= ord(c) < 0x7F and c not in '"\\;' else "_" for c in filename
-    ) or "download"
-    return '%s; filename="%s"; filename*=UTF-8\'\'%s' % (
-        disposition, ascii_name, quote(filename, safe=""))
 
 
 def _refuse_oversize(declared, artifact_id: str) -> None:

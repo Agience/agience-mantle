@@ -67,7 +67,12 @@ as the write leaves it, matches it; content that is not text fails). ``unique`` 
 other artifact of the same type created in the same collection, in a state that is not done, holds
 the same value of that field, compared trimmed and case-folded; done is the queue's ``done`` state,
 or each ``closes`` state when the workflow has no queue; a blank value holds it; at most
-`LINKED_LIMIT` items are read). A workflow's ``create`` (``{"guard": {...}}``) is a guard a create
+`LINKED_LIMIT` items are read). ``signed`` (``{"field": name, "binds": [field, ...]}``: that field of
+the context as written is a token the node's authority signed (`config.AUTHORITY_ISSUER`, its keys
+from the authority manifest), naming this artifact in its ``artifact`` claim, and each bound field
+of the context as written equals the claim of that name; bind the state field, so the signature
+names the state the write enters. A decision only the authority makes, such as an approval's, is a
+transition guarded this way). A workflow's ``create`` (``{"guard": {...}}``) is a guard a create
 must meet, checked as a transition's guard is, on the context as written.
 
 A workspace defines a type for itself alone: a type artifact (``TYPE_DEFINITION_CONTENT_TYPE``)
@@ -87,7 +92,7 @@ import re
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from mantle.services.on_create import CreateRefused
 
@@ -102,7 +107,7 @@ QUEUE_KEYS = ("open", "held", "done")
 QUEUE_OPTIONS = ("per_holder",)
 TRANSITION_KEYS = ("from", "to", "guard", "name")
 GUARD_KEYS = ("required", "matches", "grant", "holder", "none_linked", "within",
-              "content_lines", "unique")
+              "content_lines", "unique", "signed")
 #: The clock a ``within`` guard reads (a test sets its own).
 _now = time.time
 #: The most links a ``none_linked`` guard reads, and the most items of its type in its collection a
@@ -346,6 +351,13 @@ def _guard_problems(where: str, guard: Any) -> List[str]:
     unique = guard.get("unique")
     if "unique" in guard and (not isinstance(unique, str) or not unique.strip()):
         problems.append(f"{where}.guard.unique names a field")
+    signed = guard.get("signed")
+    if signed is not None and not (
+            isinstance(signed, dict) and not set(signed) - {"field", "binds"}
+            and isinstance(signed.get("field"), str) and signed["field"]
+            and isinstance(signed.get("binds", []), list)
+            and all(isinstance(x, str) and x for x in signed.get("binds", []))):
+        problems.append(f"{where}.guard.signed is {{field: name, binds: [field, ...]}}")
     lines = guard.get("content_lines")
     if lines is not None:
         if not isinstance(lines, list) or not lines:
@@ -376,61 +388,90 @@ def workflow_of(content_type: Any) -> Optional[dict]:
     return None
 
 
-def _flow_for(db: Any, entity: Any, content_type: str) -> Optional[dict]:
+def _flow_for(db: Any, entity: Any, content_type: str, scope: Any = None) -> Optional[dict]:
     """The workflow that guards ``entity``: the platform's for its type, else, for a type the
-    platform does not define, the workspace type nearest the collection it was created in."""
+    platform does not define, the workspace type nearest the collection it was created in, found
+    through ``scope`` (a :class:`Scope`; the store ``db``'s when None)."""
     from mantle.services import type_offers as T
     flow = workflow_of(content_type)
-    if flow is not None or db is None:
+    scope = scope if scope is not None else (StoreScope(db) if db is not None else None)
+    if flow is not None or scope is None:
         return flow
     ct = T._normalize(content_type)
     with T._lock:
         if not ct or ct in T._definitions:
             return None
-    home = _home(db, entity)
-    return _workspace_workflow(db, home, ct) if home else None
+    home = scope.home(entity)
+    return _workspace_workflow(scope, home, ct) if home else None
 
 
 #: How many collections up from an artifact's home a workspace type is looked for.
 _SCOPE_DEPTH = 32
 
 
-def _workspace_types(db: Any, collection_id: str) -> Iterator[Tuple[str, dict]]:
-    """``(target content type, definition)`` of each live type artifact created in the collection."""
-    from mantle.services import type_offers as T
-    from mantle.services.bootstrap_types import TYPE_DEFINITION_CONTENT_TYPE
-    for doc in db.artifacts.list_artifacts(content_type=TYPE_DEFINITION_CONTENT_TYPE,
-                                           collection_id=collection_id):
-        ctx = _doc_ctx(doc)[0]
-        target, definition = T._normalize(ctx.get("target_content_type")), ctx.get("definition")
-        if target and isinstance(definition, dict):
-            yield target, definition
+class Scope:
+    """Where workspace types are found: the collection an artifact was created in, the context of
+    each type artifact created in a collection (first by id first), and the collection a
+    collection was created in."""
+
+    def home(self, entity: Any) -> Optional[str]:
+        raise NotImplementedError
+
+    def types_in(self, collection_id: str) -> Iterable[Dict[str, Any]]:
+        raise NotImplementedError
+
+    def parent(self, collection_id: str) -> Optional[str]:
+        raise NotImplementedError
 
 
-def _workspace_workflow(db: Any, home: str, ct: str) -> Optional[dict]:
+class StoreScope(Scope):
+    """Workspace types in the artifact store ``db``."""
+
+    def __init__(self, db: Any) -> None:
+        self.db = db
+
+    def home(self, entity: Any) -> Optional[str]:
+        """The collection ``entity`` was created in: its own, else its stored version's."""
+        home = getattr(entity, "collection_id", None)
+        if home:
+            return str(home)
+        aid = getattr(entity, "root_id", None) or getattr(entity, "id", None)
+        stored = self.db.artifacts.get_artifact(aid) if aid else None
+        return str((stored or {}).get("collection_id") or "") or None
+
+    def types_in(self, collection_id: str) -> Iterable[Dict[str, Any]]:
+        from mantle.services.bootstrap_types import TYPE_DEFINITION_CONTENT_TYPE
+        for doc in self.db.artifacts.list_artifacts(content_type=TYPE_DEFINITION_CONTENT_TYPE,
+                                                    collection_id=collection_id):
+            yield _doc_ctx(doc)[0]
+
+    def parent(self, collection_id: str) -> Optional[str]:
+        from mantle.db import lattice_api
+        found = lattice_api.get_origin_parent(self.db, collection_id)
+        return found[0] if found else None
+
+
+def _workspace_workflow(scope: Scope, home: str, ct: str) -> Optional[dict]:
     """The workflow of the workspace type for ``ct`` nearest ``home``: in ``home``, else in the
     collections it was created under, nearest first. Within one collection the first by id wins."""
-    from mantle.db import lattice_api
+    from mantle.services import type_offers as T
     current, seen = home, set()
     while current and current not in seen and len(seen) < _SCOPE_DEPTH:
         seen.add(current)
-        for target, definition in _workspace_types(db, current):
+        for ctx in scope.types_in(current):
+            definition = ctx.get("definition")
+            if T._normalize(ctx.get("target_content_type")) != ct or not isinstance(definition, dict):
+                continue
             flow = definition.get("workflow")
-            if target == ct and flow is not None and not validate_workflow(flow):
+            if flow is not None and not validate_workflow(flow):
                 return copy.deepcopy(flow)
-        parent = lattice_api.get_origin_parent(db, current)
-        current = parent[0] if parent else None
+        current = scope.parent(current)
     return None
 
 
 def _home(db: Any, entity: Any) -> Optional[str]:
-    """The collection ``entity`` was created in: its own, else its stored version's."""
-    home = getattr(entity, "collection_id", None)
-    if home:
-        return str(home)
-    aid = getattr(entity, "root_id", None) or getattr(entity, "id", None)
-    stored = db.artifacts.get_artifact(aid) if aid else None
-    return str((stored or {}).get("collection_id") or "") or None
+    """The collection ``entity`` was created in, in the store ``db``."""
+    return StoreScope(db).home(entity)
 
 
 def check_type_definition(db: Any, entity: Any) -> None:
@@ -579,7 +620,7 @@ def _root(entity: Any) -> str:
     return str(getattr(entity, "root_id", None) or getattr(entity, "id", None) or "")
 
 
-def check_create(entity: Any, db: Any = None) -> Optional[dict]:
+def check_create(entity: Any, db: Any = None, scope: Optional[Scope] = None) -> Optional[dict]:
     """A create of a workflow type starts in ``initial``: filled in when left out, refused otherwise.
     A type artifact written in a workspace is checked as that workspace's type. Answers the
     workflow, for :func:`after_create`; None for a type with none."""
@@ -587,7 +628,7 @@ def check_create(entity: Any, db: Any = None) -> Optional[dict]:
     if db is not None:
         check_type_definition(db, entity)
     ctx, as_string = _ctx(entity)
-    flow = _flow_for(db, entity, _type(entity, ctx))
+    flow = _flow_for(db, entity, _type(entity, ctx), scope)
     if not flow:
         return None
     field = flow["field"]
@@ -616,18 +657,18 @@ def check_write(db: Any, entity: Any) -> Tuple[Optional[dict], Optional[Tuple[di
     return seen.get("flow"), move
 
 
-def check_update(db: Any, entity: Any) -> Optional[Tuple[dict, str, str]]:
+def check_update(db: Any, entity: Any, scope: Optional[Scope] = None) -> Optional[Tuple[dict, str, str]]:
     """Refuse a change of the state field that is not a declared transition whose guard holds.
     Answers ``(workflow, from, to)`` for a move, None for a write that keeps the state."""
-    return _check_update(db, entity, None)
+    return _check_update(db, entity, None, scope)
 
 
 def _check_update(db: Any, entity: Any,
-                  seen: Optional[Dict[str, Any]]) -> Optional[Tuple[dict, str, str]]:
+                  seen: Optional[Dict[str, Any]], scope: Optional[Scope] = None) -> Optional[Tuple[dict, str, str]]:
     from mantle.services.on_create import _put_ctx, _stored_context
     check_type_definition(db, entity)
     ctx, as_string = _ctx(entity)
-    flow = _flow_for(db, entity, _type(entity, ctx))
+    flow = _flow_for(db, entity, _type(entity, ctx), scope)
     if not flow:
         return None
     if seen is not None:
@@ -728,9 +769,40 @@ def _guard_fails(db: Any, entity: Any, ctx: Dict[str, Any], guard: dict, *, by_r
         why = _duplicate(db, entity, ctx, unique, flow or {})
         if why:
             return why
+    signed = guard.get("signed")
+    if signed:
+        why = _unsigned(entity, ctx, signed)
+        if why:
+            return why
     linked = guard.get("none_linked")
     if linked:
         return _linked_live(db, entity, linked["edge"], set(linked["states"]))
+    return ""
+
+
+def _authority_claims(token: Any) -> Optional[Dict[str, Any]]:
+    """The claims of ``token`` when the node's authority signed it, else None."""
+    from mantle import config
+    from mantle.services.oidc import get_oidc_verifier
+    issuer = getattr(config, "AUTHORITY_ISSUER", None)
+    if not issuer or not isinstance(token, str) or not token:
+        return None
+    claims = get_oidc_verifier().verify(token)
+    return claims if claims and claims.get("iss") == issuer else None
+
+
+def _unsigned(entity: Any, ctx: Dict[str, Any], signed: dict) -> str:
+    """Why a ``signed`` guard fails: its field is not a token the authority signed for this
+    artifact, or a bound field of the context differs from the token's claim; "" when it holds."""
+    field = signed["field"]
+    claims = _authority_claims(ctx.get(field))
+    if claims is None:
+        return f"signed: {field} must be a token the node's authority signed"
+    if str(claims.get("artifact") or "") != _root(entity):
+        return f"signed: {field} is signed for another artifact"
+    for name in signed.get("binds") or []:
+        if claims.get(name) != ctx.get(name):
+            return f"signed: {field} does not sign this {name}"
     return ""
 
 

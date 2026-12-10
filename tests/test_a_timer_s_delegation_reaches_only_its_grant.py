@@ -210,3 +210,30 @@ async def test_a_link_that_does_not_carry_read_reaches_nothing_for_read(db):
     la.add_artifact_to_collection(db, runs, other, origin=False, propagate=["update"])
     auth = _timer_auth(USER, (runs,))
     assert not _allowed(db, auth, other, "read") and _allowed(db, auth, other, "update")
+
+
+def test_crystal_runs_a_job_on_the_core_routes_its_client_calls():
+    """Crystal's client reads and writes the core: a run's delegation (Run now, or a timer's) reaches
+    the core's node, children and links, makes a node and files or links it, and writes its node,
+    each held to the reach by the core session's seeds; never the core's listings, search or Trash
+    (B-7462: every run answered 403)."""
+    def run_auth():
+        return D.AuthContext(principal_id=USER, principal_type="user", user_id=USER,
+                             actor="agience-server-crystal", delegation_aud="agience-server-crystal",
+                             narrowed=True, scope="persona:crystal", job_reach=("w",))
+
+    def passes(method, path):
+        request = NS(method=method, url=NS(path=path))
+        try:
+            D.enforce_narrowed_bounds(run_auth(), request)
+            D.enforce_job_reach_routes(run_auth(), request)
+            return True
+        except HTTPException:
+            return False
+    for m, p in [("GET", "/core/nodes/w"), ("PUT", "/core/nodes/w"), ("GET", "/core/nodes/w/children"),
+                 ("GET", "/core/nodes/w/links"), ("POST", "/core/nodes"), ("POST", "/core/nodes/w/children"),
+                 ("POST", "/core/nodes/w/links")]:
+        assert passes(m, p), (m, p)
+    for m, p in [("GET", "/core/visible"), ("GET", "/core/roots"), ("GET", "/core/search"),
+                 ("POST", "/core/nodes/w/trash"), ("DELETE", "/core/nodes/w")]:
+        assert not passes(m, p), (m, p)

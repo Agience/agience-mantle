@@ -561,7 +561,7 @@ def test_claim_invite_sends_the_claim_token_as_proof(monkeypatch):
                              target_entity_type=None, max_claims=None, claims_count=0,
                              granted_by="alice", name=None, expires_at=None, state="active",
                              **{f"can_{a}": a == "read" for a in ACTIONS})
-    monkeypatch.setattr(grant_service, "_lookup_active_invite", lambda db, tok: invite)
+    monkeypatch.setattr(grant_service, "_lookup_active_invite", lambda db, tok, token_hash="": invite)
     monkeypatch.setattr(grant_service, "create_grant",
                         lambda db, g: seen.append(reach_journal._proof.get()) or g)
     monkeypatch.setattr(grant_service, "update_grant",

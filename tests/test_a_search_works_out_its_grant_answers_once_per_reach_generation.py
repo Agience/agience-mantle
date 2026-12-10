@@ -4,8 +4,10 @@ On an account holding tens of thousands of grants, each search sorted every gran
 resources it allows and denies, and read a document per directly granted artifact to learn its
 collection: two thirds of a first search, done again on every one, which held concurrent searches
 for many times their own work. The seed sets are held beside the grants they come from, and the
-granted artifacts' collections beside them at the reach generation, so a grant or an edge written
-moves past both and the next search sees it.
+granted artifacts' collections beside them until a reach step names one of those artifacts: a grant
+of the principal's or an edge into or out of a granted artifact moves past them and the next search
+sees it, and a write elsewhere, which moves the generation on a busy node every few seconds, does
+not make every search read them again (B-7401).
 """
 from __future__ import annotations
 
@@ -75,4 +77,55 @@ def test_the_granted_artifacts_collections_are_read_once_per_reach_generation(tm
         assert calls == ["_raw_artifacts"], "a second search read the granted artifacts again"
         _grant(db, "g-b", "b")
         assert custody() == [("cell-c-1", "c-1"), ("cell-c-2", "c-2")]
+        assert len(calls) == 2
+
+
+def _custody_counted(db, calls):
+    def custody():
+        return _custody_contexts(db, LightConeResolver(db), "u-1", "read", "user")
+    return custody
+
+
+def test_a_write_elsewhere_leaves_the_granted_artifacts_collections_held(tmp_path):
+    db = _store(tmp_path)
+    _grant(db, "g-a", "a")
+    calls: list = []
+    custody = _custody_counted(db, calls)
+    with _counting("_raw_artifacts", calls),             patch("mantle.search.mantle.principal.resolve_cell_principals",
+                  side_effect=lambda _db, cols: {c: "cell-" + c for c in cols}):
+        assert custody() == [("cell-c-1", "c-1")]
+        # Another person's grant, on an artifact this person holds a grant on too, and an edge
+        # between two other nodes: each moves the reach generation and names nothing granted here.
+        lattice_api.create_grant(db, Grant(id="g-other", resource_id="a", grantee_type="user",
+                                           grantee_id="u-2", granted_by="admin", can_read=True,
+                                           state="active"))
+        db.graph.add_edges([("c-7", "x-1", "contains", {"is_origin": 1})])
+        assert custody() == [("cell-c-1", "c-1")]
+        assert calls == ["_raw_artifacts"], "a write elsewhere made the search read them again"
+
+
+def test_an_edge_on_a_granted_artifact_reads_its_collection_again(tmp_path):
+    db = _store(tmp_path)
+    _grant(db, "g-a", "a")
+    calls: list = []
+    custody = _custody_counted(db, calls)
+    with _counting("_raw_artifacts", calls),             patch("mantle.search.mantle.principal.resolve_cell_principals",
+                  side_effect=lambda _db, cols: {c: "cell-" + c for c in cols}):
+        custody()
+        db.graph.add_edges([("c-7", "a", "contains", {"is_origin": 0})])
+        custody()
+        assert len(calls) == 2, "an edge into a granted artifact left its collection held"
+
+
+def test_a_step_the_log_no_longer_holds_reads_them_again(tmp_path, monkeypatch):
+    db = _store(tmp_path)
+    _grant(db, "g-a", "a")
+    calls: list = []
+    custody = _custody_counted(db, calls)
+    with _counting("_raw_artifacts", calls),             patch("mantle.search.mantle.principal.resolve_cell_principals",
+                  side_effect=lambda _db, cols: {c: "cell-" + c for c in cols}):
+        custody()
+        db.graph.add_edges([("c-7", "x-1", "contains", {"is_origin": 1})])
+        monkeypatch.setattr(lightcone._seq, "REACH_LOG_KEEP", 0)
+        custody()
         assert len(calls) == 2

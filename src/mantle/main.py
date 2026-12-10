@@ -92,6 +92,7 @@ from mantle.routers.grants_router import router as grants_router  # noqa: E402
 from mantle.routers.held_reach_router import router as held_reach_router  # noqa: E402
 from mantle.routers.system_router import router as system_router  # noqa: E402
 from mantle.routers.type_definitions_router import router as type_definitions_router  # noqa: E402
+from mantle.routers.operator_definitions_router import router as operator_definitions_router  # noqa: E402
 from mantle.routers.mcp_router import mcp_router  # noqa: E402
 from mantle.routers.credentials_router import router as credentials_router  # noqa: E402
 from mantle.routers.home_enrol_router import router as home_enrol_router  # noqa: E402
@@ -1352,7 +1353,8 @@ app.add_middleware(
 # Database-layer surface. App/platform routers (beacon, internal_personas, stream) are
 # not mounted here. events_router is the outbound data-change stream (WS /events).
 # system_router is the whole admin namespace — issuers, users, seed, erasure — behind
-# one predicate. type_definitions_router is where Crystal publishes type definitions (service
+# one predicate. type_definitions_router is where Crystal publishes type definitions, and
+# operator_definitions_router where the persona host publishes its tools' definitions (service
 # only). A server is an ordinary artifact, so it needs no router of its own;
 # so is a secret — its value is artifact content, encrypted at rest by the envelope and
 # authorized by the light cone, so there is no `/secrets` surface either.
@@ -1365,6 +1367,7 @@ app.include_router(grants_router)
 app.include_router(held_reach_router)
 app.include_router(system_router)
 app.include_router(type_definitions_router)
+app.include_router(operator_definitions_router)
 app.include_router(mcp_router)
 app.include_router(credentials_router)
 app.include_router(home_enrol_router)

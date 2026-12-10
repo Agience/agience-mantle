@@ -128,15 +128,43 @@ def user_has_any_flag(db: Database, user_id: str, resource_id: str, *flags: str)
     return user_has_any_action(db, user_id, resource_id, *actions)
 
 
+def core_actions(user_id: str, resource_id: str) -> frozenset:
+    """What *user_id* may do to *resource_id* when the core holds it: its `allowed_actions` there,
+    which the core decides from its own roots and the grants mirrored into it. Empty when this
+    node has no core or the core does not hold it (or holds it out of the person's reach). A
+    resource made on the core has no grant here for its maker: the core's answer is the one that
+    knows it."""
+    if not user_id or not resource_id:
+        return frozenset()
+    try:
+        from mantle.core.router import open_core
+        from mantle.core.service import NotFound
+        core = open_core()
+        if core is None:
+            return frozenset()
+        try:
+            node = core.session(str(user_id)).read(str(resource_id))
+        except NotFound:
+            return frozenset()
+    except Exception:
+        logger.warning("core actions unread for %s on %s", user_id, resource_id, exc_info=True)
+        return frozenset()
+    return frozenset(a for a in (node.get("allowed_actions") or ()) if a in ACTIONS)
+
+
 def can_share(db: Database, user_id: str, resource_id: str) -> bool:
     """Can *user_id* create invites on this resource? A GRANT with can_share OR can_admin — never a
-    creator fast-path (provenance grants no access; the creator's explicit grant carries these)."""
-    return user_has_any_action(db, user_id, resource_id, "share", "admin")
+    creator fast-path (provenance grants no access; the creator's explicit grant carries these) —
+    or, for a resource the core holds, the core's word that they may share or administer it."""
+    return (user_has_any_action(db, user_id, resource_id, "share", "admin")
+            or bool(core_actions(user_id, resource_id) & {"share", "admin"}))
 
 
 def can_admin(db: Database, user_id: str, resource_id: str) -> bool:
-    """Can *user_id* manage grants on this resource? A GRANT with can_admin — no creator fast-path."""
-    return user_has_any_action(db, user_id, resource_id, "admin")
+    """Can *user_id* manage grants on this resource? A GRANT with can_admin — no creator fast-path
+    — or, for a resource the core holds, the core's word that they administer it."""
+    return (user_has_any_action(db, user_id, resource_id, "admin")
+            or "admin" in core_actions(user_id, resource_id))
 
 
 # ---------------------------------------------------------------------------
@@ -160,7 +188,10 @@ def effective_flags(db: Database, user_id: str, resource_id: str) -> Dict[str, b
     never read as admin held, or a holder of `can_share` could mint an admin invite, claim it, and
     turn a denial into an allow grant. Origin's `effective_actions` answers the same."""
     allowed, denied = _direct(db, user_id, resource_id, ACTIONS)
-    return {FLAG_OF[a]: a in allowed and a not in denied for a in ACTIONS}
+    held = {a for a in ACTIONS if a in allowed and a not in denied}
+    if not held:
+        held = set(core_actions(user_id, resource_id))
+    return {FLAG_OF[a]: a in held for a in ACTIONS}
 
 
 def clamp_to_issuer(db: Database, *, issuer_id: str, resource_id: str,
@@ -441,15 +472,21 @@ class InviteIdentityMismatch(InviteClaimError):
 
 
 def claim_invite(db: Database, user_id: str, raw_token: str,
-                 claimant_email: str = "") -> GrantEntity:
-    """Claim an invite for *user_id* using *raw_token*. Returns the new user grant.
+                 claimant_email: str = "", claimant_digest: str = "",
+                 token_hash: str = "") -> GrantEntity:
+    """Claim an invite for *user_id* using *raw_token*, or by its stored hash *token_hash* when
+    the caller holds only that. Returns the new user grant.
+
+    `claimant_digest` is the digest of the claimant's verified address, as Origin vouches for it on
+    a claim it hands over (`POST /grants/claim/origin`): Origin keeps the address, Mantle only its
+    digest.
 
     Raises InviteNotFound / InviteExhausted / InviteIdentityMismatch.
     """
-    invite = _lookup_active_invite(db, raw_token)
+    invite = _lookup_active_invite(db, raw_token, token_hash)
 
     if invite.target_entity_type and (invite.target_entity or getattr(invite, "target_digest", None)):
-        _verify_target_match(db, user_id, invite, claimant_email)
+        _verify_target_match(db, user_id, invite, claimant_email, claimant_digest)
 
     if invite.max_claims is not None and invite.claims_count >= invite.max_claims:
         raise InviteExhausted("Invite has reached its claim limit")
@@ -553,8 +590,8 @@ def get_invite_details(db: Database, raw_token: str, user_id: str,
 #  Internal helpers
 # ---------------------------------------------------------------------------
 
-def _lookup_active_invite(db: Database, raw_token: str) -> GrantEntity:
-    token_hash = hash_token(raw_token)
+def _lookup_active_invite(db: Database, raw_token: str, token_hash: str = "") -> GrantEntity:
+    token_hash = token_hash or hash_token(raw_token)
     candidates = get_active_grants_for_grantee(db, token_hash, "invite")
     if not candidates:
         raise InviteNotFound("Invite not found or expired")
@@ -567,7 +604,7 @@ def _lookup_active_invite(db: Database, raw_token: str) -> GrantEntity:
 
 
 def _verify_target_match(db: Database, user_id: str, invite: GrantEntity,
-                        claimant_email: str = "") -> None:
+                        claimant_email: str = "", claimant_digest: str = "") -> None:
     """Raise InviteIdentityMismatch unless *user_id* matches the invite target.
 
     `claimant_email` is the caller's own verified address — the only address an email or
@@ -602,6 +639,12 @@ def _verify_target_match(db: Database, user_id: str, invite: GrantEntity,
                 match = email == target.lower()
             else:  # domain
                 match = email.endswith("@" + target.lower())
+
+        elif claimant_digest and target_type == "email":
+            from mantle.db import reach_journal
+            want = getattr(invite, "target_digest", None) or (
+                reach_journal.target_digest("email", target.lower()) if target else None)
+            match = bool(want) and claimant_digest.strip().lower() == want
 
     if not match:
         raise InviteIdentityMismatch("You are not the intended recipient of this invite")

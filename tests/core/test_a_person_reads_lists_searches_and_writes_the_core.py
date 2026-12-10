@@ -162,15 +162,18 @@ def test_an_update_naming_a_version_the_node_no_longer_holds_writes_nothing(tmp_
     core.store.close()
 
 
-def test_a_container_lists_its_members_in_trash_apart_from_its_live_ones(world):
+def test_a_container_lists_its_archived_members_apart_from_its_live_ones_and_trash(world):
     client, _, _ = world
     box = _make(client, "Box")
     kept, binned = _make(client, "kept", parent=box), _make(client, "binned", parent=box)
+    shelved = _make(client, "shelved", parent=box)
     assert client.delete(f"/core/nodes/{box}/children/{binned}").json()["archived"] is True
+    assert client.post(f"/core/nodes/{shelved}/archive").json()["state"] == "archived"
     live = client.get(f"/core/nodes/{box}/children").json()["items"]
-    trash = client.get(f"/core/nodes/{box}/children", params={"state": "archived"}).json()["items"]
+    gone = client.get(f"/core/nodes/{box}/children", params={"state": "archived"}).json()["items"]
     assert [m["id"] for m in live] == [kept]
-    assert [m["id"] for m in trash] == [binned] and trash[0]["state"] == "archived"
+    assert [m["id"] for m in gone] == [shelved] and gone[0]["state"] == "archived"
+    assert [m["id"] for m in client.get("/core/trash").json()["items"]] == [binned]
     assert client.get(f"/core/nodes/{box}/children", params={"state": "gone"}).status_code == 422
 
 

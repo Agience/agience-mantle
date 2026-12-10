@@ -2,7 +2,8 @@
 comes from its immutable origin root").
 
 A node's context and body are one sealed blob: AES-256-GCM under its origin root's content key,
-with the node's id as associated data, so a blob moved to another node does not open. A root's
+with the node's id as associated data, so a blob moved to another node does not open. A node's
+file is sealed the same way, apart (`seal_bytes`), and held by content address (`content_ref`). A root's
 key is derived (HKDF-SHA256) from the custodian's one secret, `core.key`, kept by
 `mantle.key_provider` (a file, or the macOS Keychain). A change of authority never re-keys what
 is written: the key follows the root, and who may be served it is `mantle.core.reach`'s answer,
@@ -26,6 +27,8 @@ KEY_NAME = "core.key"
 #: A sealed blob starts with this, so a blob from any other scheme is never misread as ours.
 MAGIC = b"agc1"
 _NONCE = 12
+#: Added to a file blob's associated data (`Seal.seal_bytes`).
+BYTES_AAD = b"/bytes"
 
 
 class SealError(Exception):
@@ -69,20 +72,33 @@ class Seal:
         return self._keys[root_id]
 
     def seal(self, root_id: str, node_id: str, content: Dict[str, Any]) -> bytes:
-        nonce = os.urandom(_NONCE)
         body = json.dumps(content, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode()
-        return MAGIC + nonce + self._key(root_id).encrypt(nonce, body, node_id.encode())
+        return self._seal(root_id, node_id.encode(), body)
 
     def open(self, root_id: str, node_id: str, blob: bytes) -> Dict[str, Any]:
+        return json.loads(self._open(root_id, node_id, node_id.encode(), blob))
+
+    def seal_bytes(self, root_id: str, node_id: str, data: bytes) -> bytes:
+        """A node's file, sealed as its context is, under associated data of its own, so a file
+        blob never opens as a context blob nor the other way round."""
+        return self._seal(root_id, node_id.encode() + BYTES_AAD, data)
+
+    def open_bytes(self, root_id: str, node_id: str, blob: bytes) -> bytes:
+        return self._open(root_id, node_id, node_id.encode() + BYTES_AAD, blob)
+
+    def _seal(self, root_id: str, aad: bytes, body: bytes) -> bytes:
+        nonce = os.urandom(_NONCE)
+        return MAGIC + nonce + self._key(root_id).encrypt(nonce, body, aad)
+
+    def _open(self, root_id: str, node_id: str, aad: bytes, blob: bytes) -> bytes:
         if not blob or not blob.startswith(MAGIC):
             raise SealError("not a core blob")
         nonce = blob[len(MAGIC):len(MAGIC) + _NONCE]
         key = self._key(root_id)
         try:
-            body = key.decrypt(nonce, blob[len(MAGIC) + _NONCE:], node_id.encode())
+            return key.decrypt(nonce, blob[len(MAGIC) + _NONCE:], aad)
         except Exception as e:  # InvalidTag, or a truncated blob
             raise SealError(f"the blob does not open for {node_id!r}") from e
-        return json.loads(body)
 
 
 __all__ = ["KEY_NAME", "MAGIC", "Seal", "SealError", "make_secret", "read_secret"]

@@ -162,3 +162,19 @@ async def test_a_hosted_token_without_a_verified_address_names_no_one(client, is
     status = await _call(client, _token(hosted_pem, HOSTED, AUDIENCE, "hosted-1", sub="00u-ann",
                                         email="ann@example.test", email_verified=False))
     assert status == 401
+
+
+@pytest.mark.asyncio
+async def test_an_agent_s_exchanged_token_acts_for_its_person_through_the_same_contract(
+        client, issuers, signed_in):
+    """An agent acting for a person presents the token its provider's RFC 8693 exchange issued:
+    the person in `sub`, the agent in `act`. The node verifies it as it verifies a sign-in, and
+    mints nothing of its own (it signs no delegation): the caller is the person, the agent its
+    actor (B-4613). Its scopes name what it may do (B-7064): here, read."""
+    hosted_pem, _, _ = issuers
+    status = await _call(client, _token(hosted_pem, HOSTED, AUDIENCE, "hosted-1", sub="00u-ann",
+                                        email="ann@example.test", email_verified=True,
+                                        act={"sub": "wlp-agent-7"}, scope="agience:read"))
+    assert status != 401
+    ann = str(uuid.uuid5(oidc._USER_NS, f"{HOSTED}\nemail:ann@example.test"))
+    assert [(a.user_id, a.principal_type, a.actor) for a in signed_in] == [(ann, "user", "wlp-agent-7")]

@@ -14,6 +14,12 @@ If only ``issuer`` is given, the JWKS URL is discovered from
 kid miss (key rotation), at most once per issuer per ``_JWKS_MIN_REFETCH_S``. The
 verifier checks signature + issuer + audience; the caller maps the token's stable
 subject to a Mantle user (first-login provisioning handles new users — the same path as platform users).
+
+Each issuer is a provider of the shared contract (``prism.trust.identity``): a block may name its
+kind (``"provider": "origin" | "oidc" | ...``, generic OIDC when absent) and a provider's own
+fields, from which its issuer is derived. The provider decodes the token and maps its principal;
+this module keeps what is policy here: which issuers are trusted, where keys may be fetched from,
+caching, and the audience rules.
 """
 from __future__ import annotations
 
@@ -28,6 +34,8 @@ from typing import Any, Dict, List, Optional
 import httpx
 from jose import jwt
 
+from prism.trust.identity import IdentityProvider, Principal, ProviderError, provider_for
+
 from mantle import config
 from mantle.services.jwk_thumbprint import names_key
 
@@ -38,7 +46,6 @@ _FETCH_TIMEOUT_S = 5.0
 #: Minimum spacing between JWKS fetches for one issuer, forced refetches on an unknown `kid`
 #: included. See `OidcVerifier._keys`.
 _JWKS_MIN_REFETCH_S = 30.0
-_ALGS = ["RS256", "RS384", "RS512", "ES256"]
 #: Minimum spacing between re-reads of the authority manifest on a `kid` miss or a signature that
 #: does not verify. A read is one small local file, so this is short: a rotated service key is
 #: taken from disk on the first token signed with it, and a flood of bad tokens reads the file at
@@ -98,7 +105,7 @@ def jwks_fetch_allowed(url: Optional[str], configured: Optional[list] = None) ->
 
 # Fixed namespace for deriving a stable Agience user id from an external
 # (issuer/tenant, subject) pair. Never change this — it would re-key every
-# external user. See `OidcVerifier.external_user_id`.
+# external user. It is `prism.trust.identity.USER_NAMESPACE`, which derives the id.
 _USER_NS = uuid.UUID("a9c1e0de-1d9f-4e7a-8b2c-9f0e1d2c3b4a")
 
 #: The claims an issuer may name a person by (`subject_claim`). `sub` is the issuer's own stable
@@ -117,6 +124,22 @@ def _verified_email(claims: Dict[str, Any]) -> Optional[str]:
     if not isinstance(email, str) or "@" not in email or verified is not True:
         return None
     return email.strip().lower()
+
+
+def _with_issuer(d: Any) -> Optional[dict]:
+    """A configured block with its issuer: given, or derived from its provider's own fields (an
+    adapter block names its org rather than its issuer). None for a block no provider can use."""
+    if not isinstance(d, dict):
+        return None
+    if d.get("issuer"):
+        return d
+    if not d.get("provider"):
+        return None
+    try:
+        return {**d, "issuer": provider_for(d).issuer}
+    except ProviderError as exc:
+        logger.warning("oidc: issuer block ignored: %s", exc)
+        return None
 
 
 class OidcVerifier:
@@ -139,9 +162,8 @@ class OidcVerifier:
             if provider and provider["issuer"] not in {d.get("issuer") for d in issuers if isinstance(d, dict)}:
                 issuers.append(provider)
         # Env-sourced external issuers (AGIENCE_TRUSTED_ISSUERS) — the bootstrap seed.
-        self._env_issuers: list = [
-            d for d in (issuers or []) if isinstance(d, dict) and d.get("issuer")
-        ]
+        self._env_issuers: list = [d for d in map(_with_issuer, issuers or []) if d]
+        self._providers: Dict[str, IdentityProvider] = {}
         self._jwks_cache: Dict[str, tuple] = {}   # issuer -> (keys, fetched_at)
         self._last_fetch: Dict[str, float] = {}   # issuer -> last JWKS fetch attempt
         self._fetch_locks: Dict[str, threading.Lock] = {}  # issuer -> held while fetching
@@ -241,6 +263,35 @@ class OidcVerifier:
             else:
                 self._by_iss.pop(auth_issuer, None)
 
+    def provider(self, iss: Optional[str]) -> Optional[IdentityProvider]:
+        """The provider of a trusted issuer (a configured one, a manifest anchor or Origin's), built
+        from its block and kept until the block changes."""
+        cfg = self._by_iss.get(iss or "")
+        if cfg is None:
+            return None
+        have = self._providers.get(iss)
+        if have is not None and have.config == cfg:
+            return have
+        try:
+            block = cfg if cfg.get("provider") or iss != getattr(config, "AUTHORITY_ISSUER", None) \
+                else {**cfg, "provider": "origin"}
+            made = provider_for(block)
+        except ProviderError as exc:
+            logger.warning("oidc: issuer %s has no usable provider: %s", iss, exc)
+            return None
+        object.__setattr__(made, "config", cfg)
+        self._providers[iss] = made
+        return made
+
+    def principal(self, claims: Dict[str, Any]) -> Optional[Principal]:
+        """Who a verified external token names (person or agent, groups), or None if the token is
+        not from a trusted external issuer."""
+        iss = claims.get("iss", "")
+        if iss not in self._external:
+            return None
+        p = self.provider(iss)
+        return p.principal(claims) if p is not None else None
+
     def is_trusted(self, iss: Optional[str]) -> bool:
         """True only for configured EXTERNAL OIDC IdPs — not the platform's own
         manifest anchors. Drives tenant namespacing + the dependencies aud-skip."""
@@ -275,14 +326,12 @@ class OidcVerifier:
         cfg = self._external.get(iss)
         if cfg is None:
             return None
-        tenant = self.tenant_for(iss) or iss
         if cfg.get("subject_claim", "sub") == "email":
             email = _verified_email(claims)
+            tenant = self.tenant_for(iss) or iss
             return str(uuid.uuid5(_USER_NS, f"{tenant}\nemail:{email}")) if email else None
-        sub = claims.get("sub")
-        if not sub:
-            return None
-        return str(uuid.uuid5(_USER_NS, f"{tenant}\n{sub}"))
+        who = self.principal(claims)
+        return who.user_id if who is not None else None
 
     def verify(self, token: str, *, expected_audience: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Verify an external-IdP token. Returns claims, or None if not trusted /
@@ -317,9 +366,11 @@ class OidcVerifier:
                 "oidc: rejecting token from external issuer=%s — no audience bound "
                 "(register the issuer with an `audience`)", iss)
             return None
-        options = {"verify_aud": bool(aud)}
+        provider = self.provider(iss)
+        if provider is None:
+            return None
         try:
-            return jwt.decode(token, jwk, algorithms=_ALGS, issuer=iss, audience=aud, options=options)
+            return provider.decode(token, jwk, audience=aud, verify_aud=bool(aud))
         except Exception as first:
             err: Exception = first
             # The manifest on disk may hold a newer key under the same `kid` (a service key
@@ -327,8 +378,7 @@ class OidcVerifier:
             fresh = self._key_in(self._reread_manifest(iss), kid) if isinstance(cfg.get("jwks"), dict) else None
             if fresh is not None and fresh != jwk:
                 try:
-                    return jwt.decode(token, fresh, algorithms=_ALGS, issuer=iss, audience=aud,
-                                      options=options)
+                    return provider.decode(token, fresh, audience=aud, verify_aud=bool(aud))
                 except Exception as second:
                     err = second
             logger.warning("oidc: verify failed for issuer=%s kid=%r: %r", iss, kid, err)
