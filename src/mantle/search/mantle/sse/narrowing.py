@@ -337,7 +337,7 @@ class TokenNarrower:
             opened = {principal_id: self._open_owner(principal_id, collection_ids, request)
                       for principal_id, collection_ids in scope.items()}
             laps["open"] = lap()
-            pres = self._prefetch_across(opened, stems, is_phrase=is_phrase)
+            pres = self._prefetch_across(opened, stems, is_phrase=is_phrase, laps=laps)
             laps["prefetch"] = lap()
             for principal_id, owner_opened in opened.items():
                 limit.check()   # and between owners, of which a reader may have thousands
@@ -554,9 +554,18 @@ class TokenNarrower:
                   for _group, key in opened for term in terms for f in self._fields]
         entries = many(principal_id, tokens)
         legacy_many = getattr(self._postings, "get_postings_many", None)
-        missing = [bt for bt in tokens if bt not in entries]
-        legacy = legacy_many(principal_id, missing) if (legacy_many and missing) else None
+        missing = ([bt for bt in tokens if bt not in entries]
+                   if legacy_many and self._has_legacy(principal_id) else [])
+        # {} is read, and holds nothing; None would send each token back to the store on its own.
+        legacy = legacy_many(principal_id, missing) if missing else ({} if legacy_many else None)
         return {"entries": entries, "legacy": legacy}
+
+    def _has_legacy(self, principal_id: str) -> bool:
+        """Whether the owner still holds legacy whole-slot postings. A token with no entries is
+        looked up in the legacy layout only then: nearly every token a query asks misses, so for
+        an owner with none that second round read the store again for nothing."""
+        ask = getattr(self._postings, "has_legacy_postings", None)
+        return True if ask is None else bool(ask(principal_id))
 
     def _query_terms(self, stems: Sequence[str], *, is_phrase: bool) -> list:
         terms = list(stems)
@@ -565,22 +574,31 @@ class TokenNarrower:
         return terms
 
     def _prefetch_across(self, opened: Dict[str, list], stems: Sequence[str], *,
-                         is_phrase: bool) -> Optional[Dict[str, dict]]:
+                         is_phrase: bool, laps: Optional[Dict[str, float]] = None,
+                         ) -> Optional[Dict[str, dict]]:
         """`_prefetch` for every owner at once: `{principal_id: pre}`, read by the store's
         cross-owner reads (`get_entries_across`, `get_postings_across`) in a few statements
         whatever the number of owners. None when the store has no such read, or there is only one
-        owner, and each owner is then read on its own."""
+        owner, and each owner is then read on its own. The time of each step (deriving the tokens,
+        reading the entries, the legacy round) goes into `laps`, when given."""
         across = getattr(self._postings, "get_entries_across", None)
         if across is None or sum(1 for o in opened.values() if o) < 2:
             return None
+        began = time.perf_counter()
         terms = self._query_terms(stems, is_phrase=is_phrase)
         pairs = [(principal_id, blind_token(key, _LONG_TO_SHORT[f], term))
                  for principal_id, owner_opened in opened.items()
                  for _group, key in owner_opened for term in terms for f in self._fields]
+        derived = time.perf_counter()
         entries = across(pairs)
+        read = time.perf_counter()
         legacy_across = getattr(self._postings, "get_postings_across", None)
-        missing = [pair for pair in pairs if pair not in entries]
-        legacy = legacy_across(missing) if (legacy_across and missing) else None
+        legacy_owners = ({p for p in opened if self._has_legacy(p)} if legacy_across else set())
+        missing = [pair for pair in pairs if pair[0] in legacy_owners and pair not in entries]
+        legacy = legacy_across(missing) if missing else None
+        if laps is not None:
+            laps["tokens"], laps["entries"] = derived - began, read - derived
+            laps["legacy"] = time.perf_counter() - read
         out: Dict[str, dict] = {principal_id: {"entries": {}, "legacy": {} if legacy_across else None}
                                 for principal_id in opened}
         for (principal_id, bt), rows in entries.items():

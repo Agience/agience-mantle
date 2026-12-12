@@ -105,7 +105,7 @@ async def test_a_search_logs_the_time_of_each_stage(tmp_path, monkeypatch, caplo
     assert scope and narrowing, lines
     for stage in ("grants=", "custody=", "narrowing=", "docs=", "authorize="):
         assert stage in scope[-1], scope[-1]
-    for stage in ("ready=", "keys=", "open=", "prefetch=", "match="):
+    for stage in ("ready=", "keys=", "open=", "tokens=", "entries=", "legacy=", "prefetch=", "match="):
         assert stage in narrowing[-1], narrowing[-1]
     assert not any("driftwood" in ln for ln in scope + narrowing)
 

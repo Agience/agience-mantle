@@ -369,16 +369,22 @@ def backfill_grants_from_flags(store, *, cap: int = 200000) -> Dict[str, int]:
 _INVOKE = "invoke"
 
 
-def may_invoke(store, resource_id: Optional[str], principal: Optional[str], *,
-               principal_type: str = "user") -> bool:
-    """Whether the principal's invoke light cone holds `resource_id`: an allow carrying invoke on
-    it or on a container whose edges conduct invoke down to it, and no deny carrying invoke on it
-    or above it. Closed by default: no grant means no, never "public". The one decision for
-    actuation, asked of the light cone (`LightConeResolver.visible_of`) as `check_access` asks it."""
+def may(store, resource_id: Optional[str], principal: Optional[str], action: str, *,
+        principal_type: str = "user") -> bool:
+    """Whether the principal's light cone for `action` holds `resource_id`: an allow carrying the
+    action on it or on a container whose edges conduct it down to it, and no deny carrying it on it
+    or above it. Closed by default: no grant means no, never "public". Asked of the light cone
+    (`LightConeResolver.visible_of`) as `check_access` asks it."""
     if not principal or not resource_id:
         return False
     return str(resource_id) in _resolver(store).visible_of(
-        str(principal), [str(resource_id)], _INVOKE, principal_type=principal_type)
+        str(principal), [str(resource_id)], action, principal_type=principal_type)
+
+
+def may_invoke(store, resource_id: Optional[str], principal: Optional[str], *,
+               principal_type: str = "user") -> bool:
+    """The decision for actuation: `may` for invoke."""
+    return may(store, resource_id, principal, _INVOKE, principal_type=principal_type)
 
 
 def invokable_resources(store, principal: Optional[str], *,

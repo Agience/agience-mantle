@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agience-mantle"
-version = "0.3.6"
+version = "0.3.7"
 description = "Agience Mantle — the standalone data store: SQLite + encrypted content-addressed filesystem, artifacts/collections with immutable version lineage, CRUDEASIO access grants, and a Merkle-synced mesh. Runs with zero external database processes."
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -146,7 +146,8 @@ service = [
     # after the tagged 0.1.8.
     # 0.1.13: `prism.trust.identity`, the identity-provider contract every trusted issuer decodes
     # and maps a principal through (`services/oidc.py`).
-    "agience-prism>=0.1.13",
+    # 0.1.14: `prism.trust.identity.agent_credentials`, the DPoP proof check for a key-bound token.
+    "agience-prism>=0.1.14",
     # Threshold master-key custody seals each escrow share to the operator's age recipient
     # (`search/mantle/threshold_custody.py`); pyrage binds the reference Rust implementation.
     "pyrage>=1.2",
@@ -204,7 +205,7 @@ service = [
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=1.0",
-    "agience-prism>=0.1.13",
+    "agience-prism>=0.1.14",
     "pyrage>=1.2",
     "threadpoolctl>=3.0",
 ]

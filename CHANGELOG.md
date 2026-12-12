@@ -5,6 +5,22 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-12
+
+### Added
+- `GET /credentials/whoami`, and the MCP tool `whoami`, answer any caller its own ids: the principal it acts as, that principal's kind, and its user id. A grant key is its own principal and has no user id, so a client holding one can learn the id it acts with; a person's token names its user id. Nothing but the caller's own ids is answered.
+- `python -m mantle.system.collapse_grants --as PERSON | --all [--dry-run]` drops each owner grant a person's grants on containers already cover: an active allow the person issued themselves, on a node they reach for every action it carries from the grants they keep. Every deny and every share is kept, grants are decided parents first, and each revocation is journaled to Origin as a narrowing by the system principal. It is resumable (a rerun finds the revoked grants gone), and `--dry-run` decides and counts and writes nothing. Its report is the check: what the person, and each person they shared with, reaches before and after, action by action; it exits 1 when that changes.
+
+### Changed
+- Share and admin conduct down creation edges. A root's owner shares and administers what was made inside it through the root's grant, with no grant on each artifact: `can_share`, `can_admin`, `effective_flags` and the core's reach count share and admin held on a node above the artifact on its creation chain, each creation edge carrying the action. A secondary containment edge or a link never conducts them, so placing an artifact in someone's container gives them no authority over its grants. The other actions an invite may hand on from an artifact are the ones the person reaches it with. Origin co-signs by the same rule (agience-prism-py `prism.trust.reach`).
+
+### Fixed
+- A search over many collections reads the posting store about half as much. A token with no entries is looked up in the legacy layout only for owners that still hold legacy postings, and an owner's tokens are read in key order. The narrowing's log line splits the prefetch into `tokens`, `entries` and `legacy`.
+- A node's start-up warm-up takes less time per grant holder. It resolves each holder's read cone before the collections the holder keeps keys for, so that step asks the held cone which collections the holder reads, where it walked up from every collection in the store; and it lists the store's collection ids once, by id, for every holder, where each holder's step read and parsed every collection.
+- A workflow run's step can list what it may see. On a run's or a timer's delegation, `GET /artifacts/visible` and the core's `/core/visible` and `/core/roots` answer only inside the reach the person approved, so Run now no longer fails with 403 on a step such as "List my collections".
+- A signed-in search over thousands of collections takes its own time while the node does other work. Its read of the query's postings came back one row at a time, and beside another busy thread in the process each row waited for its turn at the interpreter, so a search that takes about a second alone took several on a busy node. The read now comes back in one row, and the search's time limit stops a read from a watchdog thread.
+- The pace probes Origin's health check on `/healthz`, the route Origin serves. It asked `/health`, which Origin answers 404, so every probe read as no answer and every paced job (a promote's ledger co-sign among them) ran at its slowest rate.
+
 ## [0.3.6] - 2026-12-09
 
 ### Added

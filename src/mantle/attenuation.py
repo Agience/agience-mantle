@@ -43,10 +43,11 @@ is inside the embeddable surface — so anything this module imported, they woul
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, Mapping, Optional, Tuple
 
 __all__ = [
     "ACTIONS",
+    "CREATION_ONLY",
     "FLAG_OF",
     "Mask",
     "DENY",
@@ -79,6 +80,12 @@ ACTIONS: Tuple[str, ...] = (
 #: out a second time: a hand-written map that disagreed about which flag gates which action
 #: would be a silent authorization bug.
 FLAG_OF: Dict[str, str] = {action: "can_" + action for action in ACTIONS}
+
+#: The actions that conduct down creation edges only (architecture §51): a root's owner shares and
+#: administers what was made inside it, and a secondary containment edge or a link never conducts
+#: them, so placing an artifact in a container gives the container's holders no authority over its
+#: grants.
+CREATION_ONLY: FrozenSet[str] = frozenset({"share", "admin"})
 
 _INDEX: Dict[str, int] = {action: i for i, action in enumerate(ACTIONS)}
 

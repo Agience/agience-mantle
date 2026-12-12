@@ -59,7 +59,9 @@ token, and neither a create nor an update supplies the hash or the hint.
 
 A field may also carry ``on_update: {"stamp": "caller" | "time", "when": <field>}``. An update that
 changes ``when`` sets the field to the caller (``modified_by``) or the time; any other write keeps
-the stored value, and a value the caller supplies is overwritten.
+the stored value, and a value the caller supplies is overwritten. With ``"to": [<value>, ...]``, only
+an update that changes ``when`` to one of those values stamps it: a claim (``state`` to ``working``)
+names its taker, and a later close keeps that name.
 """
 from __future__ import annotations
 
@@ -673,7 +675,8 @@ def _apply_stamps(entity: Any, stamps: Dict[str, dict], ctx: Dict[str, Any],
                                      "cannot be stamped")
         before, after = stored.get(when), ctx.get(when)
         moved = _blank(before) != _blank(after) or (not _blank(after) and not _same(before, after))
-        if moved:
+        to = stamp.get("to")
+        if moved and (not to or any(_same(after, v) for v in to)):
             ctx[field] = (getattr(entity, "modified_by", None) if stamp["stamp"] == "caller"
                           else getattr(entity, "modified_time", None) or _now_iso())
         elif _blank(stored.get(field)):

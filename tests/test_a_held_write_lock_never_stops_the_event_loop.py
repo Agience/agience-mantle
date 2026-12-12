@@ -140,12 +140,13 @@ def test_a_loop_that_answers_while_its_stacks_are_written_keeps_running(tmp_path
     from mantle.services import loop_watchdog
     stopped = threading.Event()
     dumped = threading.Event()
+    answered = threading.Event()
     real_dump = loop_watchdog.faulthandler.dump_traceback
 
     def slow_dump(*args, **kwargs):
         real_dump(*args, **kwargs)
         dumped.set()
-        time.sleep(0.8)                 # the loop's 0.6s hold ends while the stacks are written
+        answered.wait(10)               # the loop answers while the stacks are written
 
     monkeypatch.setattr(loop_watchdog.faulthandler, "dump_traceback", slow_dump)
     out = open(tmp_path / "stacks.txt", "w+")
@@ -153,13 +154,14 @@ def test_a_loop_that_answers_while_its_stacks_are_written_keeps_running(tmp_path
     async def main():
         dog = LoopWatchdog(asyncio.get_running_loop(), stall_s=0.3, interval_s=0.05,
                            on_stall=stopped.set, out=out).start()
-        await asyncio.sleep(0.2)
-        time.sleep(0.6)
-        await asyncio.sleep(1.0)
+        dumped.wait(10)                 # the loop is held until the watchdog writes the stacks
+        await asyncio.sleep(0)          # its ask, queued while the loop was held, runs first
+        answered.set()
         dog.stop()
         return dog
 
     dog = asyncio.run(main())
+    dog._thread.join(10)
     out.close()
     assert dumped.is_set(), "the late loop's stacks were not written"
     assert not stopped.is_set() and not dog.stalled

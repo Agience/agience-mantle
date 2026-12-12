@@ -73,6 +73,10 @@ LISTING = {
     "mantle/services/seed_provisioning/user_provisioning.py::_platform_holds":
         ({"get_active_grants_for_principal_resource"},
          "provisioning makes the platform's grant only where none is held"),
+    "mantle/system/collapse_grants.py::_held":
+        ({"active_reach_grants"},
+         "lists a person's own grants for the collapse pass to revoke those containment covers; "
+         "whether each is covered is diamond's answer (`Visible`, `lightcone.held_up_chain`)"),
     "mantle/system/manage_seed.py::action_revoke":
         ({"get_active_grants_for_principal_resource"}, "the operator revokes the seed grants"),
     "mantle/system/people_to_signups.py::_member_of":

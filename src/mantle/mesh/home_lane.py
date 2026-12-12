@@ -1,27 +1,37 @@
-"""The home lane: an owner's private collections reach their own home node, sealed to it.
+"""The home lane: an owner's private collections travel between the origin and the owner's home
+node, sealed to the node that receives them.
 
 The Merkle leaves carry the public set only (`sync._private_set` withholds every grant-gated
-collection). An owner's enrolled home node still needs that owner's private rows, so the origin
-publishes one more object per enrolled home node, `mesh/lane/<node>.age`: the owner's private
-rows, sealed with age to the recipient the home node gave at enrolment. Only the holder of that
-identity opens it; every other peer sees ciphertext.
+collection). An owner's home node still needs that owner's private rows, and the origin needs the
+rows the owner writes on the home node, so each end publishes one more object per lane,
+`mesh/lane/<sender>/<receiver>.age`, sealed with age to the receiver's recipient. Only the holder
+of that identity opens it; every other peer sees ciphertext.
 
-What a lane carries, for the owner who enrolled the node:
+A lane is described on each end by a per-box registration row (`HOME_NODE_CT`, in
+`sync._OP_EXCLUDE`) naming the owner, the node at the other end and that node's recipient. The
+origin's row for a home node is written at enrolment (`services.home_enrol.export_bundle` with a
+node id); the home node's row for its origin carries `upstream` and is written when it enrols
+(`system.enrol_home`). A node with an upstream row is that owner's home node: it pulls no peer
+leaves, only its lane, and other content reaches it on demand (`sync.resolve`) inside the demand
+envelope. Each node opens the lanes sealed to it with its lane identity, the file
+`MANTLE_HOME_LANE_IDENTITY` names, which must be private to its owner.
+
+What the origin's lane carries, for the owner who enrolled the node:
 
 - every grant on a collection the owner reaches, and every grant the owner holds, in any state,
   so a revoke travels the same way as the grant it ends;
 - each collection the owner reaches, with its members;
 - every edge between two of those rows, so membership and order arrive with them.
 
-A home node is scoped to its owner: with a lane identity configured it pulls no peer leaves, only
-its lane. Other content reaches it on demand (`sync.resolve`) inside the demand envelope.
+The home node's lane carries the rows of that lane it wrote itself, and the edges among them. The
+origin applies them as the owner's writes (`owners_writes`): a row the owner may update there, or a
+new row its owner created in a container where the owner may create. Anything else is refused and
+counted, and so is every grant: a grant takes effect only signed by the origin's authority key,
+which a home node does not hold, so the origin's grants stay as they are.
 
-Grants are signed as on the leaves (`sync._published`), and the home node applies the lane through
-`sync._apply_artifacts`, so an unsigned or altered grant is refused there as on any other path.
-
-Registration is a per-box row (`HOME_NODE_CT`, in `sync._OP_EXCLUDE`) written at enrolment
-(`services.home_enrol.export_bundle` with a node id). A home node pulls its lane when
-`MANTLE_HOME_LANE_IDENTITY` names its identity file, which must be private to its owner.
+Grants on the origin's lane are signed as on the leaves (`sync._published`), and every lane is
+applied through `sync._apply_artifacts`, so an unsigned or altered grant is refused there as on any
+other path.
 """
 from __future__ import annotations
 
@@ -48,46 +58,59 @@ class LaneRefused(RuntimeError):
     """A lane cannot be published or opened; the message says why."""
 
 
-def lane_key(node: str) -> str:
-    """The plane key of `node`'s lane."""
+def _plain(node: str) -> str:
     node = str(node or "").strip()
     if not node or "/" in node or node.startswith("."):
         raise LaneRefused("a home node id is a plain name")
-    return _LANE_PREFIX + node + ".age"
+    return node
+
+
+def lane_key(sender: str, receiver: str) -> str:
+    """The plane key of the lane `sender` seals to `receiver`."""
+    return "%s%s/%s.age" % (_LANE_PREFIX, _plain(sender), _plain(receiver))
 
 
 def _reg_id(node: str) -> str:
     return "home-node:" + str(node)
 
 
-def is_home_node() -> bool:
-    """True when this node pulls a lane (`MANTLE_HOME_LANE_IDENTITY` is set): it is an owner's home
-    node, scoped to that owner's lane rather than to the peers' leaves."""
-    return bool((os.getenv(IDENTITY_ENV) or "").strip())
+def is_home_node(store) -> bool:
+    """True when this box has an upstream lane: it is an owner's home node, scoped to that owner's
+    lane rather than to the peers' leaves."""
+    return any(r.get("upstream") for r in registrations(store))
 
 
-def register(store, owner: str, node: str, recipient: str) -> Dict[str, Any]:
-    """Record `node` as `owner`'s home node, sealed to `recipient`. Idempotent per node."""
+def register(store, owner: str, node: str, recipient: str = "", *,
+             upstream: bool = False) -> Dict[str, Any]:
+    """Record a lane for `owner` with `node`, sealed to `recipient`. `upstream` marks `node` as this
+    box's origin, which makes this box the owner's home node; an upstream row may name no recipient
+    yet (an origin with no lane identity), and then nothing is published to it. Idempotent per
+    node."""
     from mantle.mesh import sync
     from mantle.search.mantle.threshold_custody import check_recipient
 
-    lane_key(node)
+    _plain(node)
     if not owner:
         raise LaneRefused("a home node is registered to an owner")
     doc = {"id": _reg_id(node), "content_type": HOME_NODE_CT, "owner": str(owner),
-           "node": str(node), "recipient": check_recipient(recipient)}
+           "node": str(node), "recipient": check_recipient(recipient) if recipient or not upstream
+           else ""}
+    if upstream:
+        doc["upstream"] = True
     sync._put_op(store, doc)
     return doc
 
 
 def registrations(store) -> List[Dict[str, Any]]:
-    """Every home node registered on this box."""
+    """Every lane registered on this box."""
     rows = store.artifacts.list_artifacts(content_type=HOME_NODE_CT) or []
-    return [r for r in rows if r.get("owner") and r.get("node") and r.get("recipient")]
+    return [r for r in rows if r.get("owner") and r.get("node")
+            and (r.get("recipient") or r.get("upstream"))]
 
 
-def lane_rows(store, owner: str) -> List[Dict[str, Any]]:
-    """The rows `owner`'s home node receives: grants (any state) and reached collections."""
+def lane_rows(store, owner: str, *, written_by: Optional[str] = None) -> List[Dict[str, Any]]:
+    """The rows of `owner`'s lane: grants (any state) and reached collections, with the edges among
+    them. With `written_by`, only the rows whose `_origin` it is."""
     from mantle.db import access
     from mantle.mesh import sync
 
@@ -117,7 +140,8 @@ def lane_rows(store, owner: str) -> List[Dict[str, Any]]:
     docs = store.artifacts.get_many(dict.fromkeys(ids)) if ids else {}
     rows = list(grants.values()) + [docs[i] for i in dict.fromkeys(ids) if i in docs]
     rows = [d for d in rows if sync._is_replicated(d.get("content_type"))
-            and not str(d.get("id")).startswith(sync._KEY_ROW_PREFIX)]
+            and not str(d.get("id")).startswith(sync._KEY_ROW_PREFIX)
+            and (written_by is None or d.get("_origin") == written_by)]
     return rows + _edges_among(store, [str(d["id"]) for d in rows])
 
 
@@ -148,27 +172,30 @@ def _sort_key(d: Dict[str, Any]) -> tuple:
 
 
 def publish_lanes(store, plane=None) -> Dict[str, Any]:
-    """Seal and put each registered home node's lane. Unchanged lanes are not put again."""
+    """Seal and put each registered lane. The origin's lane carries the owner's lane rows; a home
+    node's carries the rows of that lane it wrote itself. Unchanged lanes are not put again."""
     from mantle.mesh import sync
     from mantle.mesh.authority import signing_key
     from mantle.search.mantle.threshold_custody import seal
 
-    regs = registrations(store)
+    regs = [r for r in registrations(store) if r.get("recipient")]
     if not regs:
         return {"lanes": 0, "put": 0}
     plane = plane if plane is not None else sync._mesh_s3(store)
     if plane is None:
         return {"lanes": len(regs), "put": 0, "reason": "no plane"}
-    akey = signing_key()
+    akey, me = signing_key(), sync._node_id()
     put = 0
     for reg in regs:
-        rows = sorted(lane_rows(store, reg["owner"]), key=_sort_key)
+        own = sync._origin_of(store) if reg.get("upstream") else None
+        rows = sorted(lane_rows(store, reg["owner"], written_by=own), key=_sort_key)
         body = "\n".join(json.dumps(sync._published(d, akey), separators=(",", ":"),
                                     sort_keys=True, ensure_ascii=False) for d in rows).encode("utf-8")
         digest = hashlib.sha256(body + reg["recipient"].encode("ascii")).hexdigest()
-        if reg.get("lane_digest") == digest and plane.exists(lane_key(reg["node"])):
+        key = lane_key(me, reg["node"])
+        if reg.get("lane_digest") == digest and plane.exists(key):
             continue
-        plane.put(lane_key(reg["node"]), seal(body, reg["recipient"]))
+        plane.put(key, seal(body, reg["recipient"]))
         sync._put_op(store, {**reg, "lane_digest": digest})
         put += 1
     return {"lanes": len(regs), "put": put}
@@ -194,39 +221,87 @@ def write_identity(path: str, identity: str) -> None:
         os.chmod(path, 0o600)
 
 
-def pull_lane(store, identity: Optional[str] = None, plane=None, *,
-              node: Optional[str] = None) -> Dict[str, Any]:
-    """Open this node's lane and apply it. No identity configured is no lane, not an error."""
+def owners_writes(store, rows: List[Dict[str, Any]], owner: str) -> tuple:
+    """The rows of a home node's lane that `owner` may write on this box, and the count refused.
+
+    A row already here is applied when the owner may update it (and create in its container, if
+    it moves); a new row when its creator is the owner and the owner may create in its container.
+    A grant is refused (only the origin signs one), and so is a row this box wrote itself, which
+    the lane only echoes. An edge is applied when both its ends are rows applied here."""
+    from mantle.db import access
+    from mantle.mesh import sync
+    from mantle.mesh.authority import confers_authority
+
+    me = sync._origin_of(store)
+    arts = [d for d in rows if d.get("id")]
+    have = store.artifacts.get_many([str(d["id"]) for d in arts]) if arts else {}
+    kept, refused = [], 0
+    for d in arts:
+        if d.get("_origin") == me:
+            continue
+        rid, container = str(d["id"]), d.get("collection_id")
+        here = have.get(rid)
+        if confers_authority(d.get("content_type")):
+            ok = False
+        elif here is not None:
+            ok = access.may(store, rid, owner, "update") and (
+                container == here.get("collection_id") or
+                access.may(store, container, owner, "create"))
+        else:
+            ok = (str(d.get("created_by") or "") == owner and bool(container)
+                  and access.may(store, container, owner, "create"))
+        if ok:
+            kept.append(d)
+        else:
+            refused += 1
+    ids = {str(d["id"]) for d in kept}
+    edges = [e for e in rows if e.get("f") in ids and e.get("t") in ids]
+    return kept + edges, refused
+
+
+def pull_lanes(store, identity: Optional[str] = None, plane=None) -> Dict[str, Any]:
+    """Open each lane sealed to this node and apply it: the origin's as it is, a home node's as its
+    owner's writes (`owners_writes`). No identity configured is no lane, not an error."""
     from mantle.mesh import sync
     from mantle.search.mantle.threshold_custody import open_sealed
 
+    regs = registrations(store)
     if identity is None:
         path = (os.getenv(IDENTITY_ENV) or "").strip()
         if not path:
-            return {"lane": "none"}
+            return {"lanes": "none"}
         identity = read_identity(path)
     plane = plane if plane is not None else sync._mesh_s3(store)
     if plane is None:
-        return {"lane": "no plane"}
-    raw = plane.get(lane_key(node or sync._node_id()))
-    if raw is None:
-        return {"lane": "absent"}
-    try:
-        body = open_sealed(raw, identity)
-    except Exception:
-        raise LaneRefused("this node's identity does not open its lane") from None
-    rows = [json.loads(line) for line in body.decode("utf-8").splitlines() if line.strip()]
-    stats: Dict[str, int] = {}
-    applied = sync._apply_artifacts(store, rows, stats=stats) if rows else 0
-    edges = sync._apply_edges(store, rows) if rows else 0
-    return {"lane": "applied", "rows": len(rows), "applied": applied, "edges": edges, **stats}
+        return {"lanes": "no plane"}
+    me, out = sync._node_id(), {}
+    for reg in regs:
+        raw = plane.get(lane_key(reg["node"], me))
+        if raw is None:
+            out[reg["node"]] = {"lane": "absent"}
+            continue
+        try:
+            body = open_sealed(raw, identity)
+        except Exception:
+            raise LaneRefused("this node's identity does not open its lane from %s"
+                              % reg["node"]) from None
+        rows = [json.loads(line) for line in body.decode("utf-8").splitlines() if line.strip()]
+        refused = 0
+        if not reg.get("upstream"):
+            rows, refused = owners_writes(store, rows, reg["owner"])
+        stats: Dict[str, int] = {}
+        applied = sync._apply_artifacts(store, rows, stats=stats) if rows else 0
+        edges = sync._apply_edges(store, rows) if rows else 0
+        out[reg["node"]] = {"lane": "applied", "rows": len(rows), "applied": applied,
+                            "edges": edges, "refused": refused, **stats}
+    return out
 
 
 def round_(store) -> Dict[str, Any]:
     """Publish this box's registered lanes, then pull its own. A fault is logged, never raised:
     the lane must not stop the round it rides on."""
     out: Dict[str, Any] = {}
-    for name, fn in (("publish", publish_lanes), ("pull", pull_lane)):
+    for name, fn in (("publish", publish_lanes), ("pull", pull_lanes)):
         try:
             out[name] = fn(store)
         except Exception as exc:                      # noqa: BLE001

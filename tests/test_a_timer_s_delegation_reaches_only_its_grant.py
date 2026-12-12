@@ -87,9 +87,11 @@ def test_a_timer_s_delegation_reaches_only_the_routes_its_work_calls():
                  # answers it, inside the reach.
                  ("GET", "/grants/my-access"),
                  # The event stream asks `check_access` of each event it sends.
-                 ("GET", "/events")]:
+                 ("GET", "/events"),
+                 # A step lists inside the reach only (B-7666: Run now's "List my collections").
+                 ("GET", "/artifacts/visible")]:
         assert _route(auth, m, p), (m, p)
-    for m, p in [("GET", "/artifacts/visible"), ("POST", "/artifacts/recall"),
+    for m, p in [("POST", "/artifacts/recall"),
                  ("DELETE", "/artifacts/t"), ("POST", "/grants"),
                  ("POST", "/events"), ("POST", "/artifacts/search")]:
         assert not _route(auth, m, p), (m, p)
@@ -215,7 +217,7 @@ async def test_a_link_that_does_not_carry_read_reaches_nothing_for_read(db):
 def test_crystal_runs_a_job_on_the_core_routes_its_client_calls():
     """Crystal's client reads and writes the core: a run's delegation (Run now, or a timer's) reaches
     the core's node, children and links, makes a node and files or links it, and writes its node,
-    each held to the reach by the core session's seeds; never the core's listings, search or Trash
+    each held to the reach by the core session's seeds; never the core's search or Trash
     (B-7462: every run answered 403)."""
     def run_auth():
         return D.AuthContext(principal_id=USER, principal_type="user", user_id=USER,
@@ -234,6 +236,29 @@ def test_crystal_runs_a_job_on_the_core_routes_its_client_calls():
                  ("GET", "/core/nodes/w/links"), ("POST", "/core/nodes"), ("POST", "/core/nodes/w/children"),
                  ("POST", "/core/nodes/w/links")]:
         assert passes(m, p), (m, p)
-    for m, p in [("GET", "/core/visible"), ("GET", "/core/roots"), ("GET", "/core/search"),
-                 ("POST", "/core/nodes/w/trash"), ("DELETE", "/core/nodes/w")]:
+    for m, p in [("GET", "/core/search"), ("POST", "/core/nodes/w/trash"), ("DELETE", "/core/nodes/w")]:
         assert not passes(m, p), (m, p)
+
+
+async def _listed(db, auth, content_type):
+    from mantle.routers import artifacts_router as artifacts
+    with acting_as(auth.user_id, principal_type="user"):
+        page = await artifacts.list_visible(content_type=content_type, action="read", limit=100,
+                                            offset=0, auth=auth, store_db=db)
+    return {item["id"] for item in page["items"]}
+
+
+async def test_a_job_lists_only_inside_its_reach(db):
+    """A run's step lists what it may see (Run now's "List my collections", B-7666): on a job's
+    delegation the listing answers inside the reach, never the person's whole cone, and never past
+    what the person holds."""
+    space, runs, timer, other, record = await _space(db)
+    person = D.AuthContext(principal_id=USER, principal_type="user", user_id=USER)
+    assert runs in await _listed(db, person, COLLECTION)
+    assert {timer, other, record} <= await _listed(db, person, "text/markdown")
+
+    job = _timer_auth(USER, (timer, runs))
+    assert await _listed(db, job, COLLECTION) == {runs}
+    assert await _listed(db, job, "text/markdown") == {timer, record}     # not `other`
+    assert await _listed(db, _timer_auth(USER, (timer,)), COLLECTION) == set()
+    assert await _listed(db, _timer_auth(OTHER, (timer, runs)), COLLECTION) == set()

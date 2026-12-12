@@ -180,7 +180,7 @@ def test_the_emit_names_every_declared_tool_on_the_current_store_by_covering_the
     each tool the current store answers, and none the core answers."""
     from mantle.core import artifacts as core_artifacts
 
-    assert len(mcp_router._TOOLS_BY_NAME) == 16, "tool count changed — re-check the funnel claim"
+    assert len(mcp_router._TOOLS_BY_NAME) == 17, "tool count changed — re-check the funnel claim"
     assert set(core_artifacts.TOOLS) <= set(mcp_router._TOOLS_BY_NAME)
     for tool in set(mcp_router._TOOLS_BY_NAME) - set(core_artifacts.TOOLS):
         assert f'name == "{tool}"' in _SRC or f"name == '{tool}'" in _SRC, \

@@ -58,19 +58,25 @@ def grant_holders(db: Any, limit: int = 0) -> List[str]:
 
 
 def warm_one(db: Any, principal_id: str,
-             clock: Callable[[], float] = time.perf_counter) -> Dict[str, float]:
+             clock: Callable[[], float] = time.perf_counter,
+             collections: Optional[List[str]] = None) -> Dict[str, float]:
     """What a first search and a first list of principal_id work out from its grants, worked out and
-    held as those reads ask for them: its grants and seed sets, the collections it holds keys for,
-    and its read cone. Returns the seconds each of those stages took."""
+    held as those reads ask for them: its grants and seed sets, its read cone, and the collections
+    it holds keys for. Returns the seconds each of those stages took.
+
+    The cone comes before custody: custody asks which collections the principal reads
+    (`LightConeResolver.visible_of`), which the held cone answers at once, where with no cone held
+    it walks up from every collection in the store (B-6984). `collections` is the store's
+    collection ids when the caller has read them for every holder (`run`)."""
     from mantle.search.mantle.lightcone import LightConeResolver, _custody_contexts, _grant_sets
     lc = LightConeResolver(db)
     t0 = clock()
     sets = _grant_sets(lc, principal_id, "user", "read")
     t1 = clock()
-    _custody_contexts(db, lc, principal_id, "read", "user", sets=sets)
-    t2 = clock()
     lc.resolve(principal_id, "read")
-    return {"grants": t1 - t0, "custody": t2 - t1, "cone": clock() - t2}
+    t2 = clock()
+    _custody_contexts(db, lc, principal_id, "read", "user", sets=sets, collections=collections)
+    return {"grants": t1 - t0, "cone": t2 - t1, "custody": clock() - t2}
 
 
 def run(db: Any, principals: List[str], until: float, now: Callable[[], float] = time.monotonic,
@@ -80,6 +86,12 @@ def run(db: Any, principals: List[str], until: float, now: Callable[[], float] =
     seconds each stage of that holder took when `warm` returns them."""
     n, slowest, split = 0, 0.0, None
     began = clock()
+    if warm is warm_one:
+        # Every holder's custody lists the same collections: read them once for all of them.
+        from mantle.db.constants import COLLECTION_CONTENT_TYPE
+        from mantle.search.mantle.lightcone import _collection_ids
+        collections = _collection_ids(db, COLLECTION_CONTENT_TYPE)
+        warm = lambda d, p: warm_one(d, p, clock, collections)  # noqa: E731
     try:
         for principal in principals:
             if now() >= until:

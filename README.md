@@ -317,7 +317,8 @@ and `POST /system/erasure/{person_id}`), and `/mcp`.
 
 `/mcp` is Model Context Protocol over Streamable HTTP, and the surface is round: `create_artifact`
 stores and `recall` finds, beside `update_artifact`, `delete_artifact`, `list_artifacts`,
-`get_artifact` and `get_children`, with `list_grants`, `issue_grant` and `revoke_grant` for grants.
+`get_artifact` and `get_children`, with `list_grants`, `issue_grant` and `revoke_grant` for grants,
+and `whoami` (`GET /credentials/whoami`) for the caller's own principal id, kind and user id.
 Every tool dispatches into the REST handler that owns the verb with the caller's own principal, so
 the write is the one `POST /artifacts` makes and the search is the one `POST /artifacts/recall`
 makes, including the field filters, the coverage ordering, and every 400 and 401 verbatim.

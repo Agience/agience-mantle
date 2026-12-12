@@ -662,6 +662,16 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "whoami",
+        "title": "Who am I",
+        "description": (
+            "The caller's own ids: the principal it acts as, that principal's kind, and the "
+            "person behind it (none for a grant key, which is its own principal). The same "
+            "answer as GET /credentials/whoami."
+        ),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
         "name": "list_grants",
         "title": "List the grants on a resource",
         "description": (
@@ -736,8 +746,9 @@ TOOLS: List[Dict[str, Any]] = [
 _TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
 
 
-#: The tools that answer with grants, not artifacts: their calls are observed with no hits.
-_GRANT_TOOLS = frozenset({"list_grants", "issue_grant", "revoke_grant"})
+#: The tools that answer with grants or the caller's own ids, not artifacts: their calls are
+#: observed with no hits.
+_GRANT_TOOLS = frozenset({"list_grants", "issue_grant", "revoke_grant", "whoami"})
 
 #: The tools that answer from the person's whole reach rather than by id.
 _WHOLE_REACH_TOOLS = frozenset({"list_artifacts", "recall"})
@@ -794,6 +805,9 @@ async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
             response=response, auth=auth, store_db=store_db, runtime=args.get("runtime"),
         )
         return _with_version(body, response)
+    if name == "whoami":
+        from mantle.routers.credentials_router import whoami_of
+        return whoami_of(auth)
     if name == "list_grants":
         return await grants.list_grants_endpoint(
             resource_id=args["resource_id"], auth=auth, store_db=store_db)

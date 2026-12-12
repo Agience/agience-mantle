@@ -232,18 +232,39 @@ def _lattice(tmp_path):
     return la.open_database(str(tmp_path / "source.db"), origin="test-source")
 
 
-def test_an_export_with_a_node_registers_its_home_lane(source, tmp_path):
+def test_an_export_with_a_node_registers_its_home_lane(source, tmp_path, monkeypatch):
     from mantle.mesh import home_lane
 
     oracle, _keys = source
     db = _lattice(tmp_path)
     identity = pyrage.x25519.Identity.generate()
+    monkeypatch.setenv("EMBER_NODE_ID", "test-source")
+    monkeypatch.delenv(home_lane.IDENTITY_ENV, raising=False)
     with _as(_acting()):
-        export_bundle(OWNER, str(identity.to_public()), oracle=oracle, collection_ids=[],
-                      db=db, node="home-1")
+        bundle = export_bundle(OWNER, str(identity.to_public()), oracle=oracle,
+                               collection_ids=[], db=db, node="home-1")
     [reg] = home_lane.registrations(db)
     assert (reg["owner"], reg["node"], reg["recipient"]) == (OWNER, "home-1",
                                                              str(identity.to_public()))
+    assert bundle["lane"] == {"node": "test-source", "recipient": ""}
+
+
+def test_the_bundle_names_the_source_s_lane_recipient(source, tmp_path, monkeypatch):
+    """A source holding a lane identity names its recipient, so the home node's writes can be
+    sealed up to it."""
+    from mantle.mesh import home_lane
+
+    oracle, _keys = source
+    own = pyrage.x25519.Identity.generate()
+    path = tmp_path / "source.identity"
+    home_lane.write_identity(str(path), str(own))
+    monkeypatch.setenv("EMBER_NODE_ID", "test-source")
+    monkeypatch.setenv(home_lane.IDENTITY_ENV, str(path))
+    with _as(_acting()):
+        bundle = export_bundle(OWNER, str(pyrage.x25519.Identity.generate().to_public()),
+                               oracle=oracle, collection_ids=[], db=_lattice(tmp_path),
+                               node="home-1")
+    assert bundle["lane"] == {"node": "test-source", "recipient": str(own.to_public())}
 
 
 def test_a_refused_export_registers_no_lane(source, tmp_path):

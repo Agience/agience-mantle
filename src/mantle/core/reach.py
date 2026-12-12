@@ -1,7 +1,8 @@
 """The core's light cone (Pharos §51): who reaches a node, decided once per request.
 
 A principal reaches a node for an action when a live grant it holds allows the action on the
-node, or on a node above it reached by edges that conduct the action, and no deny it holds
+node, or on a node above it reached by edges that conduct the action (share and admin by creation
+edges only, §51), and no deny it holds
 carrying the action sits on the node or above it. Deny comes before allow and beats it whatever
 the distance (§51, "deny before allow, in two passes"). A deny's walk also follows each
 creation edge whatever that edge conducts: narrowing an edge never lifts an ancestor's deny.
@@ -22,7 +23,7 @@ from __future__ import annotations
 
 from typing import Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
-from mantle.attenuation import Mask
+from mantle.attenuation import CREATION_ONLY, Mask
 from mantle.core.store import Edge, Store
 
 #: The most nodes one walk may meet before it is refused as not terminating.
@@ -75,8 +76,9 @@ class Reach:
     # -- walks ----------------------------------------------------------------------------------
 
     def _above(self, node: str, action: str, *, deny_walk: bool) -> List[str]:
-        """`node` and every node above it, nearest first: by edges that conduct `action`, and for
-        the deny walk by every creation edge too."""
+        """`node` and every node above it, nearest first: by edges that conduct `action` (share and
+        admin by creation edges only, `CREATION_ONLY`), and for the deny walk by every creation
+        edge too."""
         seen, order, frontier = {node}, [node], [node]
         while frontier:
             nxt = []
@@ -86,6 +88,8 @@ class Reach:
                         continue
                     if not (Mask(e.propagate).carries(action) or (deny_walk and e.origin)):
                         continue
+                    if not deny_walk and action in CREATION_ONLY and not e.origin:
+                        continue            # share and admin conduct down creation edges only
                     seen.add(e.src)
                     if len(seen) > CEILING:
                         raise Unterminated(f"the walk above {node!r} met over {CEILING} nodes")

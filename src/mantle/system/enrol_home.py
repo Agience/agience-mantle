@@ -8,8 +8,9 @@ identity, asks the source for the owner's keys sealed to it (`POST /keys/home-en
 them and writes each with this node's own master key store: whole under this node's KEK, or
 split under its own custody. Without `--identity-file` the identity lives only in this process.
 With it, the identity is kept in that file, private to its owner, and reused on a later run; with
-`--node` as well, the source registers this node for the owner's home lane, and the node opens
-its lane with that file (`MANTLE_HOME_LANE_IDENTITY`, `mesh.home_lane`). A row here holding a
+`--node` as well, the source registers this node for the owner's home lane, this node records
+the source as its upstream lane (which makes it the owner's home node), and it opens its lane with
+that file (`MANTLE_HOME_LANE_IDENTITY`, `mesh.home_lane`). A row here holding a
 different key refuses the whole bundle; a row holding the same key is left as it is, so running
 it again changes nothing. See `mantle.services.home_enrol`.
 """
@@ -89,6 +90,11 @@ def main(argv=None) -> int:
     except EnrolRefused as exc:
         print(f"enrol_home: refused: {exc}", file=sys.stderr)
         return 2
+    lane = bundle.get("lane") or {}
+    if args.node and lane.get("node"):
+        from mantle.mesh.home_lane import register
+        register(backend.store_handle(), bundle["owner"], lane["node"],
+                 lane.get("recipient") or "", upstream=True)
     print(f"enrol_home: {result['written']} key(s) written, {result['unchanged']} already here")
     return 0
 

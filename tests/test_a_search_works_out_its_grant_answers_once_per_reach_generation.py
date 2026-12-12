@@ -69,12 +69,12 @@ def test_the_granted_artifacts_collections_are_read_once_per_reach_generation(tm
         lc = LightConeResolver(db)
         return _custody_contexts(db, lc, "u-1", "read", "user")
 
-    with _counting("_raw_artifacts", calls), \
+    with _counting("_collections_of", calls), \
             patch("mantle.search.mantle.principal.resolve_cell_principals",
                   side_effect=lambda _db, cols: {c: "cell-" + c for c in cols}):
         assert custody() == [("cell-c-1", "c-1")]
         assert custody() == [("cell-c-1", "c-1")]
-        assert calls == ["_raw_artifacts"], "a second search read the granted artifacts again"
+        assert calls == ["_collections_of"], "a second search read the granted artifacts again"
         _grant(db, "g-b", "b")
         assert custody() == [("cell-c-1", "c-1"), ("cell-c-2", "c-2")]
         assert len(calls) == 2
@@ -91,7 +91,7 @@ def test_a_write_elsewhere_leaves_the_granted_artifacts_collections_held(tmp_pat
     _grant(db, "g-a", "a")
     calls: list = []
     custody = _custody_counted(db, calls)
-    with _counting("_raw_artifacts", calls),             patch("mantle.search.mantle.principal.resolve_cell_principals",
+    with _counting("_collections_of", calls),             patch("mantle.search.mantle.principal.resolve_cell_principals",
                   side_effect=lambda _db, cols: {c: "cell-" + c for c in cols}):
         assert custody() == [("cell-c-1", "c-1")]
         # Another person's grant, on an artifact this person holds a grant on too, and an edge
@@ -101,7 +101,7 @@ def test_a_write_elsewhere_leaves_the_granted_artifacts_collections_held(tmp_pat
                                            state="active"))
         db.graph.add_edges([("c-7", "x-1", "contains", {"is_origin": 1})])
         assert custody() == [("cell-c-1", "c-1")]
-        assert calls == ["_raw_artifacts"], "a write elsewhere made the search read them again"
+        assert calls == ["_collections_of"], "a write elsewhere made the search read them again"
 
 
 def test_an_edge_on_a_granted_artifact_reads_its_collection_again(tmp_path):
@@ -109,7 +109,7 @@ def test_an_edge_on_a_granted_artifact_reads_its_collection_again(tmp_path):
     _grant(db, "g-a", "a")
     calls: list = []
     custody = _custody_counted(db, calls)
-    with _counting("_raw_artifacts", calls),             patch("mantle.search.mantle.principal.resolve_cell_principals",
+    with _counting("_collections_of", calls),             patch("mantle.search.mantle.principal.resolve_cell_principals",
                   side_effect=lambda _db, cols: {c: "cell-" + c for c in cols}):
         custody()
         db.graph.add_edges([("c-7", "a", "contains", {"is_origin": 0})])
@@ -122,10 +122,43 @@ def test_a_step_the_log_no_longer_holds_reads_them_again(tmp_path, monkeypatch):
     _grant(db, "g-a", "a")
     calls: list = []
     custody = _custody_counted(db, calls)
-    with _counting("_raw_artifacts", calls),             patch("mantle.search.mantle.principal.resolve_cell_principals",
+    with _counting("_collections_of", calls),             patch("mantle.search.mantle.principal.resolve_cell_principals",
                   side_effect=lambda _db, cols: {c: "cell-" + c for c in cols}):
         custody()
         db.graph.add_edges([("c-7", "x-1", "contains", {"is_origin": 1})])
         monkeypatch.setattr(lightcone._seq, "REACH_LOG_KEEP", 0)
         custody()
         assert len(calls) == 2
+
+
+def test_the_granted_artifacts_collections_come_from_sql_with_no_document_parsed(tmp_path):
+    # On prod a person holds a grant on each of 74,000 artifacts, and custody parsed each one's
+    # document for its collection on nearly every search (B-7401). Only the field is read now.
+    db = _store(tmp_path)
+    calls: list = []
+    with _counting("_raw_artifacts", calls):
+        got = lightcone._collections_of(db, ["a", "b"])
+    assert got == {"a": "c-1", "b": "c-2"}
+    assert calls == [], "an id the store holds was read whole"
+    assert lightcone._collections_of(db, ["a", "not-held"]) == {"a": "c-1"}
+
+
+def test_the_person_s_own_new_grant_reads_only_its_artifact(tmp_path):
+    # On prod nearly every write is the one person's, and each artifact they make adds their owner
+    # grant: custody reads that artifact's collection alone, not every granted one again (B-7401).
+    db = _store(tmp_path)
+    _grant(db, "g-a", "a")
+    asked: list = []
+    real = lightcone._collections_of
+
+    def counted(store_db, ids):
+        asked.append(sorted(ids))
+        return real(store_db, ids)
+    custody = _custody_counted(db, asked)
+    with patch.object(lightcone, "_collections_of", side_effect=counted), \
+            patch("mantle.search.mantle.principal.resolve_cell_principals",
+                  side_effect=lambda _db, cols: {c: "cell-" + c for c in cols}):
+        custody()
+        _grant(db, "g-b", "b")
+        assert custody() == [("cell-c-1", "c-1"), ("cell-c-2", "c-2")]
+    assert asked == [["a"], ["b"]]

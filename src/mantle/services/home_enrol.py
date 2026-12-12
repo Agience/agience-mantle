@@ -57,7 +57,9 @@ def export_bundle(owner: str, recipient: str, *, oracle=None,
                   node: Optional[str] = None) -> dict:
     """The owner's keys, each sealed whole to `recipient`. Runs as the acting principal, who
     must be `owner` on their own credential. With `node`, that home node is also registered
-    for the owner's lane (`mesh.home_lane`), sealed to the same recipient."""
+    for the owner's lane (`mesh.home_lane`), sealed to the same recipient, and the bundle names
+    this node (`lane`: its mesh id, and its lane recipient when it holds a lane identity), which
+    the home node records as its upstream lane."""
     from mantle.search.mantle.custody import MasterKeyMissing
     from mantle.search.mantle.oracle import KeyPurpose, KeyRequest, collection_key_id
     from mantle.search.mantle.threshold_custody import check_recipient, is_persons_own_credential
@@ -109,7 +111,31 @@ def export_bundle(owner: str, recipient: str, *, oracle=None,
         except MasterKeyMissing:
             continue                          # a collection with no content key yet
         keys.append(_seal_key(collection_key_id(cid), key, recipient))
-    return {"version": BUNDLE_VERSION, "owner": owner, "keys": keys}
+    out = {"version": BUNDLE_VERSION, "owner": owner, "keys": keys}
+    if node:
+        from mantle.mesh.identity import MeshIdentityError
+        try:
+            out["lane"] = upstream_lane()
+        except MeshIdentityError as exc:
+            raise EnrolRefused("this node has no mesh id for a home lane: %s" % exc) from None
+    return out
+
+
+def upstream_lane() -> dict:
+    """This node as a home node's upstream: its mesh id, and its lane recipient when it holds a
+    lane identity (`MANTLE_HOME_LANE_IDENTITY`), else none, and then a home node publishes nothing
+    up to it."""
+    import os
+
+    import pyrage
+
+    from mantle.mesh.home_lane import IDENTITY_ENV, read_identity
+    from mantle.mesh.identity import node_id
+
+    path = (os.getenv(IDENTITY_ENV) or "").strip()
+    recipient = (str(pyrage.x25519.Identity.from_str(read_identity(path)).to_public())
+                 if path else "")
+    return {"node": node_id(), "recipient": recipient}
 
 
 def _open_entry(entry: dict, identity: str) -> tuple:

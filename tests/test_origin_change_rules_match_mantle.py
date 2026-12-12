@@ -317,13 +317,14 @@ def test_an_invite_whose_grantee_id_is_a_person_s_is_no_grant_on_either_side(wor
     ("kim", "C3", "share", False),
     ("lee", "L", "admin", False),    # a deny on W1 reaches L down a link that carries admin
     ("lee", "L", "share", True),     # the deny names admin only
-    ("lee", "C1", "admin", False),   # a grant on W1 does not conduct admin to C1
-    ("lee", "C1", "share", False),
+    ("lee", "C1", "admin", False),   # the deny on W1 holds against C1
+    ("lee", "C1", "share", True),    # share on W1 conducts down C1's creation edge (§51)
+    ("lee", "C3", "share", False),   # C3's creation edge conducts only read and update
     ("lee", "W1", "share", True),
     ("gina", "W1", "admin", True),
 ])
-def test_share_and_admin_hold_directly_and_a_container_deny_refuses_them(world, actor, node,
-                                                                         action, held):
+def test_share_and_admin_conduct_down_creation_edges_and_a_deny_refuses_them(world, actor, node,
+                                                                              action, held):
     from mantle.services import grant_service
 
     db, reach = world

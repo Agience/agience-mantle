@@ -52,9 +52,11 @@ async def test_an_agent_does_only_its_approval_s_actions_inside_its_reach(db):
 def test_an_agent_reads_links_and_a_timer_does_not():
     agent, timer = _agent_auth(USER, ("t",)), _timer_auth(USER, ("t",))
     assert _route(agent, "GET", "/artifacts/t/links") and not _route(timer, "GET", "/artifacts/t/links")
-    for m, p in [("GET", "/artifacts/t"), ("POST", "/artifacts"), ("GET", "/artifacts/t/children")]:
+    # The listing answers inside the approval's reach only, as a job's does (B-7666).
+    for m, p in [("GET", "/artifacts/t"), ("POST", "/artifacts"), ("GET", "/artifacts/t/children"),
+                 ("GET", "/artifacts/visible")]:
         assert _route(agent, m, p), (m, p)
-    for m, p in [("GET", "/artifacts/visible"), ("DELETE", "/artifacts/t"), ("POST", "/grants")]:
+    for m, p in [("POST", "/artifacts/recall"), ("DELETE", "/artifacts/t"), ("POST", "/grants")]:
         assert not _route(agent, m, p), (m, p)
 
 

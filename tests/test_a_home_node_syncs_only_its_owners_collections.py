@@ -120,6 +120,7 @@ def test_a_home_node_syncs_only_its_owners_collections(mesh, tmp_path, monkeypat
     other = _seed(origin)
     ident = pyrage.x25519.Identity.generate()
     home_lane.register(origin, "alice", "home-1", str(ident.to_public()))
+    home_lane.register(home, "alice", "origin", upstream=True)
     identity_path = tmp_path / "lane.identity"
     home_lane.write_identity(str(identity_path), str(ident))
 
@@ -131,7 +132,7 @@ def test_a_home_node_syncs_only_its_owners_collections(mesh, tmp_path, monkeypat
         sync.reconcile_via_s3(store)
 
     _as_node(monkeypatch, "home-1", identity_path)
-    assert home_lane.is_home_node()
+    assert home_lane.is_home_node(home) and not home_lane.is_home_node(origin)
     doc = home.artifacts.get_artifact("m1")
     assert doc is not None and access.can_read(home, doc, "alice")
     assert _edge(home, "col-a", "m1", "contains")
@@ -157,10 +158,8 @@ def test_a_lane_carries_only_the_edges_among_its_rows(mesh) -> None:
     assert lineage["props"].get("order_key") == "a"
 
 
-def test_a_node_without_a_lane_identity_is_not_a_home_node(monkeypatch, tmp_path) -> None:
-    monkeypatch.delenv(home_lane.IDENTITY_ENV, raising=False)
-    assert not home_lane.is_home_node()
-    monkeypatch.setenv(home_lane.IDENTITY_ENV, "  ")
-    assert not home_lane.is_home_node()
-    monkeypatch.setenv(home_lane.IDENTITY_ENV, str(tmp_path / "lane.identity"))
-    assert home_lane.is_home_node()
+def test_a_node_with_an_upstream_lane_is_a_home_node(mesh) -> None:
+    store = mesh("home-1")
+    assert not home_lane.is_home_node(store)
+    home_lane.register(store, "alice", "origin", upstream=True)
+    assert home_lane.is_home_node(store)

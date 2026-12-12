@@ -44,7 +44,7 @@ import sqlite3
 import threading
 import weakref
 from contextlib import contextmanager
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from mantle.db.seq import HeldConnection
 from mantle.search.mantle.sse.limit import bounded
@@ -314,29 +314,46 @@ class SqlitePostingStore:
         return {r["blind_token"]: bytes(r["blob"])
                 for r in self._across("posting", "blob", ((principal_id, t) for t in blind_tokens))}
 
-    def _across(self, table: str, cols: str, pairs) -> List[sqlite3.Row]:
+    def _across(self, table: str, cols: str, pairs) -> List[Dict[str, Any]]:
         """The rows of *table* for many `(principal_id, blind_token)` pairs, over any number of
-        owners and tokens, in one statement: `principal_id`, `blind_token` and *cols* of each.
+        owners and tokens, in one statement: `principal_id`, `blind_token` and *cols* of each, as
+        dicts, a `blob` column as bytes.
 
         The pairs are bound as one JSON array and walked with `json_each`, so the statement binds
         one parameter however many pairs there are; one parameter per pair overruns SQLite's limit
         on bound variables once a reader asks for enough tokens. The `CROSS JOIN` keeps the pairs
         as the outer loop, so each is one keyed probe of the primary key's first two columns and
-        the statement visits exactly the slots asked for.
+        the statement visits exactly the slots asked for. The pairs go in key order, so the probes
+        walk the primary key forward and each page they need is read once, in file order, rather
+        than once per probe in random order.
+
+        The rows come back as one JSON array in one result row (`json_group_array`, a blob as
+        hex). Python's sqlite3 gives up the GIL around each row it steps, and takes it back before
+        the next; beside another busy Python thread each take waits out that thread's switch
+        interval, so a read returning thousands of rows one at a time ran for minutes while the
+        same work as one row runs as fast as alone (B-7667).
 
         On a search's thread the statement is held to the search's time limit (`limit.bounded`):
         over thousands of owners it is the one statement that ran for minutes."""
-        want = list(dict.fromkeys((str(p), str(t)) for p, t in pairs))
+        want = sorted({(str(p), str(t)) for p, t in pairs})
         if not want:
             return []
-        picked = ", ".join("t." + col.strip() for col in cols.split(","))
+        names = ["principal_id", "blind_token"] + [col.strip() for col in cols.split(",")]
+        picked = ", ".join(("hex(t.%s)" if n == "blob" else "t.%s") % n for n in names)
         c = self._conn()
         with bounded(c):
-            return c.execute(
-                "SELECT t.principal_id, t.blind_token, %s FROM json_each(?) AS w "
+            (packed,) = c.execute(
+                "SELECT json_group_array(json_array(%s)) FROM json_each(?) AS w "
                 "CROSS JOIN %s AS t ON t.principal_id = json_extract(w.value, '$[0]') "
                 "AND t.blind_token = json_extract(w.value, '$[1]')" % (picked, table),
-                (json.dumps(want),)).fetchall()
+                (json.dumps(want),)).fetchone()
+        rows = []
+        for values in json.loads(packed or "[]"):
+            row = dict(zip(names, values))
+            if "blob" in row:
+                row["blob"] = bytes.fromhex(row["blob"])
+            rows.append(row)
+        return rows
 
     def get_entries_across(self, pairs) -> Dict[Tuple[str, str], List[Tuple[str, str, bytes]]]:
         """`get_entries` for many `(principal_id, blind_token)` pairs over many owners:

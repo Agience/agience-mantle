@@ -1859,65 +1859,74 @@ async def list_visible(
     # it is fast exactly when `resolve` is slow (a dense cone) and slow when `resolve` is fast.
     truncated_cone = False
     _t0 = time.perf_counter()
-    try:
-        read_authorized: Set[str] = (
-            await offload_sync(resolver.resolve, auth.user_id, "read") if auth.user_id else set()
-        )
-    except EdgesTruncated:
-        logger.info("light cone too large to materialise for %s; paging by candidate instead",
-                    auth.user_id)
-        truncated_cone = True
-        read_authorized = set()
-    #: `and not truncated_cone` is load-bearing. The `except` above sets `read_authorized` to an
-    #: empty set so the scanning pager can answer, but "too many edges to materialise" and "this
-    #: principal has no grants at all" are opposite states producing the identical empty set, and
-    #: only `truncated_cone` separates them. Without this clause a principal with a dense cone
-    #: takes the first-login path on every request: a multi-write provisioning transaction on a
-    #: GET, then a re-resolve that truncates again — and it falls on exactly the accounts the
-    #: fallback exists to serve. `test_a_truncated_cone_is_not_a_new_user.py` pins one
-    #: provisioning call per GET to zero.
-    from mantle.services.dependencies import is_narrowed
-    first_login = bool(auth.user_id and not read_authorized and not truncated_cone)
-    if first_login and is_narrowed(auth):
-        # A persona's delegation does not provision its person: Origin refuses it the root
-        # changes provisioning makes. Their own first request does it, here or on the core (B-7070).
-        pass
-    elif first_login:
+    # A timer's or a run's delegation lists only inside the reach it was approved for: its
+    # candidates are what that reach conducts the action to, each checked against the person's
+    # own cone at the candidate (`visible_of`), so the cost follows the reach, never the person's
+    # whole cone, and nothing is provisioned for the person on a persona's behalf.
+    from mantle.services.dependencies import job_reach_of
+    job = job_reach_of(auth)
+    if job is not None:
+        read_authorized: Set[str] = set()
+    else:
         try:
-            from mantle.services.seed_provisioning import provision_user
-            # Capture profile + tenant from the token (external-IdP logins carry
-            # email/name/issuer); platform users pass None and are unaffected.
-            # Offloaded as ONE call: it is a multi-write provisioning transaction, and
-            # splitting it across threads would break gap-free `_seq` allocation.
-            await offload_sync(
-                provision_user,
-                store_db,
-                user_id=auth.user_id,
-                email=getattr(auth, "email", None),
-                name=getattr(auth, "name", None),
-                tenant=getattr(auth, "authority", None),
+            read_authorized: Set[str] = (
+                await offload_sync(resolver.resolve, auth.user_id, "read") if auth.user_id else set()
             )
-            read_authorized = await offload_sync(resolver.resolve, auth.user_id, "read")
-            logger.info("First-login provisioning completed for user %s", auth.user_id)
-        except Exception:
-            logger.warning(
-                "First-login provisioning failed for user %s (non-fatal)", auth.user_id, exc_info=True
-            )
-    elif auth.user_id and not truncated_cone and auth.user_id not in _EMBER_CHECKED:
-        # A person who held grants before Ember's memory collection existed gets it at a later
-        # sign-in, on their own token (review 11). Asked once per person per process, on the
-        # first list call their own token makes, not on every GET.
-        try:
-            from mantle.services.dependencies import is_narrowed
-            from mantle.services.seed_provisioning.user_provisioning import ensure_ember_memory_for
-            made = await offload_sync(ensure_ember_memory_for, store_db, auth, read_authorized)
-            if not is_narrowed(auth) and getattr(auth, "principal_type", "user") == "user":
-                _EMBER_CHECKED.add(auth.user_id)
-            if made:
+        except EdgesTruncated:
+            logger.info("light cone too large to materialise for %s; paging by candidate instead",
+                        auth.user_id)
+            truncated_cone = True
+            read_authorized = set()
+        #: `and not truncated_cone` is load-bearing. The `except` above sets `read_authorized` to an
+        #: empty set so the scanning pager can answer, but "too many edges to materialise" and "this
+        #: principal has no grants at all" are opposite states producing the identical empty set, and
+        #: only `truncated_cone` separates them. Without this clause a principal with a dense cone
+        #: takes the first-login path on every request: a multi-write provisioning transaction on a
+        #: GET, then a re-resolve that truncates again — and it falls on exactly the accounts the
+        #: fallback exists to serve. `test_a_truncated_cone_is_not_a_new_user.py` pins one
+        #: provisioning call per GET to zero.
+        from mantle.services.dependencies import is_narrowed
+        first_login = bool(auth.user_id and not read_authorized and not truncated_cone)
+        if first_login and is_narrowed(auth):
+            # A persona's delegation does not provision its person: Origin refuses it the root
+            # changes provisioning makes. Their own first request does it, here or on the core (B-7070).
+            pass
+        elif first_login:
+            try:
+                from mantle.services.seed_provisioning import provision_user
+                # Capture profile + tenant from the token (external-IdP logins carry
+                # email/name/issuer); platform users pass None and are unaffected.
+                # Offloaded as ONE call: it is a multi-write provisioning transaction, and
+                # splitting it across threads would break gap-free `_seq` allocation.
+                await offload_sync(
+                    provision_user,
+                    store_db,
+                    user_id=auth.user_id,
+                    email=getattr(auth, "email", None),
+                    name=getattr(auth, "name", None),
+                    tenant=getattr(auth, "authority", None),
+                )
                 read_authorized = await offload_sync(resolver.resolve, auth.user_id, "read")
-        except Exception:
-            logger.warning("Ember's memory collection not made for %s (non-fatal)",
-                           auth.user_id, exc_info=True)
+                logger.info("First-login provisioning completed for user %s", auth.user_id)
+            except Exception:
+                logger.warning(
+                    "First-login provisioning failed for user %s (non-fatal)", auth.user_id, exc_info=True
+                )
+        elif auth.user_id and not truncated_cone and auth.user_id not in _EMBER_CHECKED:
+            # A person who held grants before Ember's memory collection existed gets it at a later
+            # sign-in, on their own token (review 11). Asked once per person per process, on the
+            # first list call their own token makes, not on every GET.
+            try:
+                from mantle.services.dependencies import is_narrowed
+                from mantle.services.seed_provisioning.user_provisioning import ensure_ember_memory_for
+                made = await offload_sync(ensure_ember_memory_for, store_db, auth, read_authorized)
+                if not is_narrowed(auth) and getattr(auth, "principal_type", "user") == "user":
+                    _EMBER_CHECKED.add(auth.user_id)
+                if made:
+                    read_authorized = await offload_sync(resolver.resolve, auth.user_id, "read")
+            except Exception:
+                logger.warning("Ember's memory collection not made for %s (non-fatal)",
+                               auth.user_id, exc_info=True)
 
     #: How the read cone was read, for the timing line: held, carried or rebuilt, at a reach generation.
     read_of = getattr(resolver, "read_of", None)
@@ -1928,8 +1937,12 @@ async def list_visible(
     visible_of = getattr(resolver, "visible_of", None)
     by_target = bool(types and auth.user_id and visible_of is not None
                      and (truncated_cone or action != "read"))
-    if by_target:
-        authorized: Set[str] = set()
+    if job is not None:
+        by_target = False
+        authorized: Set[str] = await offload_sync(
+            _visible_within_job_reach, store_db, resolver, auth, job, action)
+    elif by_target:
+        authorized = set()
     elif action == "read":
         authorized = set(read_authorized)
     else:
@@ -2067,6 +2080,24 @@ async def list_visible(
         more = (offset + limit < total) if total is not None else (len(page) == limit)
     return _page(await offload_sync(_named, results), total=total, has_more=more,
                  next_cursor=next_cursor)
+
+
+
+def _visible_within_job_reach(store_db: Database, resolver: Any, auth: AuthContext, job: tuple,
+                              action: str) -> Set[str]:
+    """What a delegation held to `job` (its `job_reach`) may list for `action`: the nodes its reach
+    conducts the action to, as `dependencies.within_job_reach` decides one, that the person reaches
+    too. Nothing when the reach conducts no such action or the person holds no id."""
+    from mantle.services.dependencies import reach_actions_of, reach_by_of, reach_seeds
+    from mantle.search.mantle.diamond import Reach
+    seeds = reach_seeds(action, job, reach_actions_of(auth), reach_by_of(auth))
+    if not seeds or not auth.user_id:
+        return set()
+    cone = set(Reach(store_db, sorted(seeds), action).closure())
+    visible_of = getattr(resolver, "visible_of", None)
+    if visible_of is not None:
+        return set(visible_of(auth.user_id, cone, action))
+    return cone & resolver.resolve(auth.user_id, action)
 
 
 class PlatformOperator(BaseModel):

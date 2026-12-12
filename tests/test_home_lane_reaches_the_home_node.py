@@ -64,6 +64,11 @@ def _db(tmp_path, name):
     return la.open_database(str(tmp_path / f"{name}.db"), origin=f"test-{name}")
 
 
+@pytest.fixture(autouse=True)
+def _origin_node(monkeypatch):
+    monkeypatch.setenv("EMBER_NODE_ID", "origin")
+
+
 @pytest.fixture()
 def origin(tmp_path):
     return _db(tmp_path, "origin")
@@ -105,9 +110,19 @@ def _private_collection(origin):
     return _grant(origin, "col-a", "alice")
 
 
+def _pull_as_home(store, ident):
+    """Pull as `home-1`, whose upstream is `origin`."""
+    home_lane.register(store, "alice", "origin", upstream=True)
+    os.environ["EMBER_NODE_ID"] = "home-1"
+    try:
+        return home_lane.pull_lanes(store, str(ident))["origin"]
+    finally:
+        os.environ["EMBER_NODE_ID"] = "origin"
+
+
 def _round(origin, home, ident):
     home_lane.publish_lanes(origin)
-    return home_lane.pull_lane(home, str(ident), node="home-1")
+    return _pull_as_home(home, ident)
 
 
 def _reads(store, who):
@@ -132,11 +147,11 @@ def test_no_other_peer_opens_the_lane(origin, home, other, ident, plane) -> None
     home_lane.register(origin, "alice", "home-1", str(ident.to_public()))
     home_lane.publish_lanes(origin)
 
-    raw = plane.get(home_lane.lane_key("home-1"))
+    raw = plane.get(home_lane.lane_key("origin", "home-1"))
     assert raw and b"private note" not in raw
     stranger = pyrage.x25519.Identity.generate()
     with pytest.raises(home_lane.LaneRefused):
-        home_lane.pull_lane(other, str(stranger), node="home-1")
+        _pull_as_home(other, stranger)
     assert other.artifacts.get_artifact("m1") is None
 
 
@@ -175,7 +190,8 @@ def test_the_round_pulls_with_the_configured_identity(origin, home, ident, tmp_p
     assert home_lane.round_(origin)["publish"]["put"] == 1
     monkeypatch.setenv(home_lane.IDENTITY_ENV, str(path))
     monkeypatch.setenv("EMBER_NODE_ID", "home-1")
-    assert home_lane.round_(home)["pull"]["lane"] == "applied"
+    home_lane.register(home, "alice", "origin", upstream=True)
+    assert home_lane.round_(home)["pull"]["origin"]["lane"] == "applied"
     assert _reads(home, "alice")
 
 

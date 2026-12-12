@@ -125,6 +125,9 @@ _cones_lock = threading.Lock()
 GRANTS_CACHE_SIZE = 64
 
 _grants_held: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+#: Per store, `held_by_id`'s answers: `(generation, {id: value or None})` under
+#: `(principal, kind, name)`, at most GRANTS_CACHE_SIZE of them.
+_by_id_held: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
 
 class ByResource(dict):
@@ -668,6 +671,14 @@ class LightConeResolver:
         answers for the principal stands."""
         return self._held_entry(principal_id, principal_type)[1]
 
+    def held_up_chain(self, principal_id: str, target: str, action: str, *,
+                      principal_type: str = "user") -> bool:
+        """Does the principal hold *action* on *target* by an allow on it or above it on its
+        creation chain, met before any deny of it (`held_up_chain`, from the principal's seeds)?
+        The walk share and admin take (architecture §51, `attenuation.CREATION_ONLY`)."""
+        allow, deny = self.seeds(principal_id, principal_type, action)
+        return held_up_chain(_store_of(self._db), target, action, allow, deny)
+
     def seeds(self, principal_id: str, principal_type: str,
               action: str) -> Tuple[FrozenSet[str], FrozenSet[str]]:
         """`_seed_sets` of the principal's grants for *action*, worked out once per request
@@ -706,40 +717,64 @@ class LightConeResolver:
         h[4][name] = (h[0], got)
         return got
 
-    def held_while_unnamed(self, principal_id: str, principal_type: str, name: tuple,
-                           ids: Any, make: Callable[[], Any]) -> Any:
-        """`make()`, held beside the principal's grants (`_held_entry`) while they are the grants it
-        was made from and no reach step since names any of `ids` (`_unnamed`): for an answer read
-        from the store about those ids alone, which a write elsewhere leaves as it was. On a node
-        where people write all the time, `held_at_generation` made such an answer afresh on nearly
-        every read (B-7401). Made afresh for a principal whose grants are not held."""
+    def held_by_id(self, principal_id: str, principal_type: str, name: tuple, ids: Any,
+                   read: Callable[[list], Dict[str, Any]]) -> Dict[str, Any]:
+        """`read(ids)` ({id: value}, an id the store does not hold left out), held per id for the
+        principal: a later read reads only the ids it holds no answer for (a grant added since, as
+        each artifact the person makes adds one) and the ids a reach step since names (an edge or a
+        grant on one); a relabel, a removal of many edges at once or a gap in the log reads them
+        all. On a node where one person writes nearly everything, remaking the whole answer each
+        time their grants changed held a search for seconds (B-7401). Read afresh for a principal
+        whose grants are not held."""
+        wanted = frozenset(str(i) for i in ids)
         if not self._holds_grants(principal_type):
-            return make()
-        h = self._held_entry(principal_id, principal_type)
-        was = h[4].get(name)
-        if was is not None and len(was) == 3 and was[2] is h[2] and (
-                was[0] == h[0] or self._unnamed(was[0], h[0], ids)):
-            h[4][name] = (h[0], was[1], h[2])
-            return was[1]
-        got = make()
-        h[4][name] = (h[0], got, h[2])
-        return got
+            return read(sorted(wanted))
+        # The generation before the read, so a write between the two names its id next time.
+        gen = reach_generation(self._db)
+        conn, key = self._db.conn, (principal_id, principal_type, name)
+        with _cones_lock:
+            held = _by_id_held.get(conn)
+            was = held.get(key) if held is not None else None
+        have: Dict[str, Any] = {}
+        if was is not None:
+            named = self._named_since(was[0], gen)
+            if named is not None:
+                have = {k: v for k, v in was[1].items() if k in wanted and k not in named}
+        missing = sorted(wanted - have.keys())
+        if missing:
+            got = read(missing)
+            for i in missing:
+                have[i] = got.get(i)
+        with _cones_lock:
+            held = _by_id_held.get(conn)
+            if held is None:
+                held = _by_id_held[conn] = OrderedDict()
+            if key not in held or held[key][0] <= gen:
+                held[key] = (gen, have)
+            held.move_to_end(key)
+            while len(held) > GRANTS_CACHE_SIZE:
+                held.popitem(last=False)
+        return {k: v for k, v in have.items() if v is not None}
 
-    def _unnamed(self, since: int, gen: int, ids: Any) -> bool:
-        """Did every reach step after generation *since*, up to *gen*, leave `ids` alone: none an
-        edge or a grant naming one of them, a relabel, or a removal of many edges at once, and the
-        log holding every step? False when it cannot tell."""
+    def _named_since(self, since: int, gen: int) -> Optional[Set[str]]:
+        """The ids the reach steps after generation *since*, up to *gen*, name (an edge's ends, a
+        grant's holder and resource); None when every answer must be read again: a relabel, a
+        removal of many edges at once, or the log not holding every step."""
+        if gen == since:
+            return set()
         if gen < since or gen - since > _seq.REACH_LOG_KEEP:
-            return False
+            return None
         rows = self._db.conn.read().execute(
             "SELECT kind, src, dst FROM reach_change WHERE gen > ? AND gen <= ?",
             (since, gen)).fetchall()
         if len(rows) != gen - since:
-            return False
+            return None
+        named: Set[str] = set()
         for kind, src, dst in rows:
-            if kind in ("relabel", "remove_all") or src in ids or dst in ids:
-                return False
-        return True
+            if kind in ("relabel", "remove_all"):
+                return None
+            named.update(str(x) for x in (src, dst) if x)
+        return named
 
     def grants_by_resource(self, principal_id: str, principal_type: str) -> Dict[str, list]:
         """The grants this principal holds (`_grants_for`), by the resource each sits on: what
@@ -909,6 +944,26 @@ class LightConeResolver:
         return got
 
 
+def held_up_chain(db: Any, target: str, action: str, allow: AbstractSet[str],
+                  deny: AbstractSet[str]) -> bool:
+    """Is *target* held for *action* by an allow seed on it or above it on its creation chain
+    (`lattice_api.origin_chain`, each creation edge carrying the action), met before any deny seed?
+    No secondary edge or link is walked: the rule share and admin take (architecture §51,
+    `attenuation.CREATION_ONLY`). A malformed chain holds nothing."""
+    from mantle.db.lattice_api import origin_chain
+    if not allow or not target:
+        return False
+    try:
+        for node in origin_chain(db, str(target), action):
+            if node in deny:
+                return False
+            if node in allow:
+                return True
+    except Exception:  # noqa: BLE001 — a malformed chain authorizes nothing
+        return False
+    return False
+
+
 def _store_of(db: Any) -> Any:
     """The store behind *db*: a deferred handle (the oracle's grant verifier holds one, since it is
     built before the store opens) resolved to the store it stands for. Read through the wrapper,
@@ -1004,6 +1059,37 @@ def _raw_artifacts(store_db, artifact_ids):
         if doc:
             out[artifact_id] = doc
     _resolve_roots(store_db, wanted, out)
+    return out
+
+
+def _collections_of(store_db, artifact_ids) -> Dict[str, str]:
+    """Each id's `collection_id` ("" when its document names none), for MANY ids; an id the store
+    does not hold is absent. Custody needs only this field of each granted artifact, and a person
+    holds a grant on every artifact they made, so the field is read in SQL, 400 ids a statement,
+    and no document is parsed in Python: parsing 74,000 of them held a search on prod for 6.5 s
+    (B-7401). An id answered only by its root (`_resolve_roots`), or a store with no SQL, is read
+    whole by `_raw_artifacts`, as before."""
+    wanted = [str(a) for a in artifact_ids]
+    out: Dict[str, str] = {}
+    try:
+        conn = store_db.artifacts.db.read()
+    except Exception:  # noqa: BLE001 — no SQL handle: every id is read whole below
+        conn = None
+    if conn is not None:
+        try:
+            for start in range(0, len(wanted), 400):
+                chunk = wanted[start:start + 400]
+                for artifact_id, collection_id in conn.execute(
+                        "SELECT id, json_extract(doc, '$.collection_id') FROM vertex WHERE id IN (%s) "
+                        "AND json_valid(doc)" % ",".join("?" * len(chunk)), chunk):
+                    out[str(artifact_id)] = str(collection_id or "")
+        except Exception:  # noqa: BLE001 — the SQL shape did not work here: read them whole
+            out = {}
+    missing = [a for a in wanted if a not in out]
+    if missing:
+        for artifact_id, doc in _raw_artifacts(store_db, missing).items():
+            if doc:
+                out[str(artifact_id)] = str(doc.get("collection_id") or "")
     return out
 
 
@@ -1188,8 +1274,28 @@ def _reaches(store_db, artifact_id: str, action: str, allow: set, deny: set,
     return False
 
 
+def _collection_ids(store_db, content_type: str) -> List[str]:
+    """The ids of the store's live collections, in id order: the rows `list_artifacts` would give
+    for the type (archived left out), their ids read in SQL with no document parsed. Every custody
+    answer lists them, and parsing every collection's document cost each first search and each
+    warmed holder a fixed tenth of a second on a store of thousands of collections (B-6984). A
+    store with no SQL handle lists them whole."""
+    try:
+        conn = store_db.artifacts.db.read()
+        return [str(i) for (i,) in conn.execute(
+            "SELECT id FROM vertex WHERE ct = ? AND json_extract(doc, '$.state') IS NOT 'archived' "
+            "ORDER BY id", (content_type,)) if i]
+    except Exception:  # noqa: BLE001 — no SQL handle: the documents are read
+        pass
+    try:
+        return [str(a.get("id")) for a in store_db.artifacts.list_artifacts(content_type=content_type)
+                if a.get("id")]
+    except Exception:  # noqa: BLE001 — no collection listing is an empty custody answer
+        return []
+
+
 def _custody_contexts(store_db, lightcone, principal_id: str, action: str,
-                      principal_type: str, sets=None) -> list:
+                      principal_type: str, sets=None, collections=None) -> list:
     """The `(cell_principal, collection)` pairs this principal may hold keys for.
 
     Derived from the COLLECTIONS, not from every artifact the principal can reach. Those are two
@@ -1221,6 +1327,12 @@ def _custody_contexts(store_db, lightcone, principal_id: str, action: str,
     # confers no custody; substituting the collection id would derive the wrong key.
     wanted: list = []
     seen: set = set()
+    t = [time.perf_counter()]
+    parts: Dict[str, float] = {}
+
+    def part(name: str) -> None:
+        now = time.perf_counter()
+        parts[name], t[0] = now - t[0], now
 
     def _add(collection_id: str) -> None:
         if not collection_id or collection_id in seen:
@@ -1228,12 +1340,10 @@ def _custody_contexts(store_db, lightcone, principal_id: str, action: str,
         seen.add(collection_id)
         wanted.append(collection_id)
 
-    try:
-        collections = [str(a.get("id")) for a in
-                       store_db.artifacts.list_artifacts(content_type=COLLECTION_CONTENT_TYPE)
-                       if a.get("id")]
-    except Exception:  # noqa: BLE001 — no collection listing is an empty custody answer
-        collections = []
+    # A caller asking for many principals at once (the warm-up) lists the collections once.
+    if collections is None:
+        collections = _collection_ids(store_db, COLLECTION_CONTENT_TYPE)
+    part("listing")
     # Which collections the principal may read, from the diamond resolver in one call over all of
     # them (`LightConeResolver.visible_of`): the held cone when one is current, else one walk from
     # both ends, where a walk up from each collection cost a seek per node per collection.
@@ -1245,38 +1355,36 @@ def _custody_contexts(store_db, lightcone, principal_id: str, action: str,
     for collection_id in collections:
         if collection_id in readable:
             _add(collection_id)
+    part("reachable")
 
     # The granted artifacts read in batches, not one read each: a person holds a grant on every
     # artifact they made, and one read per grant held a first search for seconds.
     direct_ids = frozenset(r for r in allow if r not in deny)
 
-    def _direct_collections() -> Tuple[str, ...]:
-        direct = sorted(direct_ids)
+    def _read(ids) -> Dict[str, str]:
         try:
-            docs = _raw_artifacts(store_db, direct)
-        except Exception:  # noqa: BLE001
-            docs = {}
-        out = []
-        for resource in direct:
-            doc = docs.get(resource) if isinstance(docs, dict) else None
-            if doc:
-                out.append(str(doc.get("collection_id") or resource))
-        return tuple(out)
+            return _collections_of(store_db, ids)
+        except Exception:  # noqa: BLE001 — an unreadable artifact confers no custody
+            return {}
 
-    # Held beside the principal's grants until a reach step names one of the granted artifacts
-    # (`held_while_unnamed`). Each grant or edge anyone writes moves the generation, so an answer
-    # held only at the generation was read again for almost every search on a busy node: 1.4 s of
-    # a 1.6 s search at 60,000 grants (B-7401).
-    held = getattr(lightcone, "held_while_unnamed", None)
-    for collection_id in (held(principal_id, principal_type, ("direct collections", action),
-                               direct_ids, _direct_collections)
-                          if held is not None else _direct_collections()):
-        _add(collection_id)
+    # Each granted artifact's collection, held per artifact (`held_by_id`): a new grant reads its
+    # own artifact alone, and an edge or grant on one reads that one again (B-7401).
+    held = getattr(lightcone, "held_by_id", None)
+    found = (held(principal_id, principal_type, ("collection of",), direct_ids, _read)
+             if held is not None else _read(sorted(direct_ids)))
+    for resource in sorted(direct_ids):
+        if resource in found:
+            _add(found[resource] or resource)
+    part("direct")
 
     try:
         cells = resolve_cell_principals(store_db, wanted)
     except Exception:  # noqa: BLE001 — no principal resolved confers no custody
         cells = {}
+    part("cells")
+    # Custody's own parts, so a slow custody on a node names the part (B-7401).
+    logger.info("custody: %d collections, %d direct grants; %s", len(collections), len(direct_ids),
+                " ".join("%s=%.2fs" % kv for kv in parts.items()))
     return sorted((cell, c) for c, cell in cells.items() if cell)
 
 

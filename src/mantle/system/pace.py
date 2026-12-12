@@ -10,9 +10,9 @@ release manifest) goes through one `Pace`:
   as a 502 under load), waits and tries again: `BACKOFF_S` doubling to `BACKOFF_CAP_S`, at most
   `TRIES` tries. Each one also halves the job's speed. A refusal is not transient and is raised
   at once, as before.
-- Probe. Every `PROBE_EVERY_S` the probe times Origin's `/health` (`ORIGIN_URI`); an answer slower
-  than `MANTLE_JOB_SLOW_MS`, or none, halves the speed, down to `MIN_FACTOR` of the rate, and a
-  fast one doubles it back. With no rate set, a slow probe paces the job at `SLOW_RATE`.
+- Probe. Every `PROBE_EVERY_S` the probe times Origin's health route (`ORIGIN_HEALTH`, at
+  `ORIGIN_URI`); an answer slower than `MANTLE_JOB_SLOW_MS`, or none, halves the speed, down to
+  `MIN_FACTOR` of the rate, and a fast one doubles it back. With no rate set, a slow probe paces the job at `SLOW_RATE`.
 
 A migration paces every write it makes to the store with `writes(db)`: each artifact written or
 deleted is one item, and one that fails on a transient error is rolled back by the store (its
@@ -62,8 +62,13 @@ def transient(exc: BaseException) -> bool:
     return False
 
 
+#: The route Origin answers its health check on (`origin/main.py`). A route it does not serve
+#: answers 404, which reads as no answer, and every paced job slows to its floor (B-7457).
+ORIGIN_HEALTH = "/healthz"
+
+
 def origin_health(timeout: float = 5.0) -> Optional[float]:
-    """Seconds Origin's `/health` took to answer 200, or None when it did not."""
+    """Seconds Origin's `ORIGIN_HEALTH` took to answer 200, or None when it did not."""
     import httpx
 
     from mantle import config
@@ -73,7 +78,7 @@ def origin_health(timeout: float = 5.0) -> Optional[float]:
         return 0.0
     start = time.monotonic()
     try:
-        ok = httpx.get(f"{base}/health", timeout=timeout).status_code == 200
+        ok = httpx.get(f"{base}{ORIGIN_HEALTH}", timeout=timeout).status_code == 200
     except httpx.HTTPError:
         return None
     return time.monotonic() - start if ok else None

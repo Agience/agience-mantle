@@ -31,7 +31,7 @@ from mantle.db.backend import (
     update_grant,
     get_active_grants_for_grantee,
 )
-from mantle.attenuation import ACTIONS, FLAG_OF, Mask
+from mantle.attenuation import ACTIONS, CREATION_ONLY, FLAG_OF, Mask
 from mantle.entities.grant import grant_is_deny, Grant as GrantEntity, mask_of
 from mantle.services.grant_key_service import hash_token
 
@@ -74,17 +74,20 @@ def prepared_claim_token(grant_id: str) -> str:
 
 
 def _direct(db: Database, user_id: str, resource_id: str, actions) -> Tuple[set, set]:
-    """Which of *actions* *user_id*'s grants on *resource_id* itself allow, and which a deny grant
-    there names, as the diamond resolver seeds its cone (`LightConeResolver.seeds`), the one
-    reader that turns grants into access.
+    """Which of *actions* *user_id* holds on *resource_id*, and which a deny grant names there, as
+    the diamond resolver seeds its cone (`LightConeResolver.seeds`), the one reader that turns
+    grants into access.
 
-    Share and admin are held directly on the resource, not conducted down from a container. A deny
-    is the one deny rule: on the resource, up its creation chain whatever each edge conducts, or
-    down any edge that carries the action (`diamond.Reach(deny=True)`), and it beats a direct
-    allow. Origin co-signs each grant change by the same rule (`authority_reach.Reach.has_any_action`,
-    `effective_actions`, `denied_at`), so Mantle and Origin answer alike. A deny grant's bits name
-    what it denies; an action outside the CRUDEASIO vocabulary is held by nobody. The principal's grants
-    are read once for all of *actions* (`oracle.one_read`)."""
+    An action is held by an allow on the resource or reaching it. Share and admin reach it only up
+    its creation chain (`LightConeResolver.held_up_chain`, each creation edge carrying the action), never
+    down a secondary edge or a link (`CREATION_ONLY`); every other action reaches it through the
+    light cone, as `check_access` reads it. A deny is the one deny rule: on the resource, up its
+    creation chain whatever each edge conducts, or down any edge that carries the action
+    (`diamond.Reach(deny=True)`), and it beats every allow. Origin co-signs each grant change by the
+    same rule (`authority_reach.Reach.has_any_action`, `effective_actions`), so Mantle and Origin
+    answer alike. A deny grant's bits name what it denies; an action outside the CRUDEASIO
+    vocabulary is held by nobody. The principal's grants are read once for all of *actions*
+    (`oracle.one_read`)."""
     if not user_id or not resource_id:
         return set(), set()
     from mantle.search.mantle.diamond import Reach
@@ -98,10 +101,17 @@ def _direct(db: Database, user_id: str, resource_id: str, actions) -> Tuple[set,
             if a not in ACTIONS:
                 continue
             allow, deny = resolver.seeds(user_id, "user", a)
-            if resource_id in allow:
-                allowed.add(a)
             if resource_id in deny or (deny and Reach(db, deny, a, deny=True).of({resource_id})):
                 denied.add(a)
+            if not allow:
+                continue
+            if resource_id in allow:
+                allowed.add(a)
+            elif a in CREATION_ONLY:
+                if resolver.held_up_chain(user_id, resource_id, a):
+                    allowed.add(a)
+            elif resource_id in resolver.visible_of(user_id, [resource_id], a):
+                allowed.add(a)
     return allowed, denied
 
 

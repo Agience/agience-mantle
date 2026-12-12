@@ -525,6 +525,85 @@ def _withhold_unverified_authority(batch, *, stats=None):
     return kept, len(refused)
 
 
+#: This node's record of the rows other shards wrote that their writers may not write here, by id:
+#: `[origin, seq, writer, action]`. Operational, like the declined record: it never replicates.
+_REFUSED_WRITES_ID = "mesh.unauthorised.refused"
+_REFUSED_WRITES_CAP = 10000
+
+
+def _may_write(store, writer: str, target: str, action: str) -> bool:
+    """Whether `writer` holds `action` on `target` by this node's grants alone."""
+    from fastapi import HTTPException
+    from mantle.services.dependencies import check_access
+    from mantle.services.on_create import _auth_of
+    try:
+        check_access(_auth_of(writer), target, action, store, consult_origin=False)
+    except HTTPException:
+        return False
+    return True
+
+
+def _withhold_unauthorised_writes(store, batch, *, stats=None):
+    """On the node that signs grants, split off the rows another shard wrote that their writer may
+    not write here. `(kept, refused_count)`.
+
+    That node holds every grant, and so every revoke, so it is where a write made while two shards
+    were apart is checked against the grants as they stand now. A row that changes one this node
+    holds needs its writer (`modified_by`) to hold update on it; a new row needs its writer
+    (`created_by`) to hold create on its collection. A refused row is not applied and is recorded by
+    id (`refused_writes_report`); the shard that wrote it keeps it, so its writer still sees it.
+
+    Every other node applies what arrives: what the signing node passes on, it has checked. A row
+    this node wrote, an authority row (verified by its signature), a row that names no writer, and a
+    new root with no collection pass unchecked. Each refusal is counted into
+    `stats["refused_unauthorised_writes"]`."""
+    from mantle.mesh import authority
+    if not batch or authority.signing_key() is None:
+        return batch, 0
+    me = _origin_of(store)
+    kept, newly = [], {}
+    for d in batch:
+        rid = str(d.get("id"))
+        if d.get("_origin") == me or _confers_authority(d.get("content_type")):
+            kept.append(d)
+            continue
+        exists = store.artifacts.get_artifact(rid) is not None
+        writer = d.get("modified_by") if exists else d.get("created_by")
+        writer = writer or d.get("created_by")
+        target, action = (rid, "update") if exists else (d.get("collection_id"), "create")
+        if not writer or not target or _may_write(store, str(writer), str(target), action):
+            kept.append(d)
+            continue
+        newly[rid] = [d.get("_origin"), d.get("_seq"), str(writer), action]
+    if newly:
+        d = store.artifacts.get_artifact(_REFUSED_WRITES_ID) or {}
+        merged = dict(d.get("seen") if isinstance(d.get("seen"), dict) else {})
+        merged.update(newly)
+        overflow = len(merged) > _REFUSED_WRITES_CAP
+        if overflow:
+            merged = {k: merged[k] for k in sorted(merged)[:_REFUSED_WRITES_CAP]}
+        _put_op(store, {"id": _REFUSED_WRITES_ID, "content_type": _S3SYNC_CT, "state": "live",
+                        "seen": merged, "n": len(merged), "truncated": overflow,
+                        "note": "written by a principal this node's grants do not let write it"})
+        if stats is not None:
+            stats["refused_unauthorised_writes"] = (
+                stats.get("refused_unauthorised_writes", 0) + len(newly))
+        first = next(iter(newly.items()))
+        log.warning("mesh apply refused %d row(s) their writers may not write here. First: id=%r "
+                    "origin=%r writer=%r action=%r", len(newly), first[0], first[1][0],
+                    first[1][2], first[1][3])
+    return kept, len(newly)
+
+
+def refused_writes_report(store) -> Dict[str, Any]:
+    """The rows other shards wrote that this node refused, as `unordered_report` reports declined
+    ones: how many, whether the record is truncated, and a sample of ids."""
+    d = store.artifacts.get_artifact(_REFUSED_WRITES_ID) or {}
+    seen = d.get("seen") if isinstance(d.get("seen"), dict) else {}
+    return {"refused": len(seen), "truncated": bool(d.get("truncated")), "sample": sorted(seen)[:20],
+            "rows": {k: seen[k] for k in sorted(seen)[:20]}}
+
+
 def _normalise_legacy_state(doc: Dict[str, Any]) -> Dict[str, Any]:
     """``doc`` with a legacy `committed` or `draft` state rewritten to `live` (a copy when it
     changes; the same dict when it does not)."""
@@ -569,8 +648,9 @@ def _apply_artifacts(store, items: List[Dict[str, Any]], *, stats: Optional[Dict
     batch = [d for d in items if d.get("id") and _is_replicated(d.get("content_type"))
              and not str(d.get("id")).startswith(_KEY_ROW_PREFIX)]
     batch, refused_authority = _withhold_unverified_authority(batch, stats=stats)
+    batch, refused_writes = _withhold_unauthorised_writes(store, batch, stats=stats)
     if not batch:
-        return refused_authority
+        return refused_authority + refused_writes
     nd = None
     if stats is not None or _DELIVER_PEER_SIGNALS:   # additive metric — a read, never the write path
         nd = _new_docs(store, batch)
@@ -583,7 +663,7 @@ def _apply_artifacts(store, items: List[Dict[str, Any]], *, stats: Optional[Dict
     if _vertices(store) is not None:
         batch, declined = _split_unordered(store, batch)
         if not batch:
-            return declined
+            return declined + refused_writes
     # A peer that has not migrated sends the legacy `committed` and `draft`. Both are `live`
     # (`db/constants.state_of`), so the replica is stored as `live` — the value this node's own
     # rows carry once `system/manage_state_collapse` has run — keeping the incoming
@@ -605,7 +685,7 @@ def _apply_artifacts(store, items: List[Dict[str, Any]], *, stats: Optional[Dict
     # still holds its copy — exactly the status `put_many` gives an LWW-rejected doc. Counting it
     # keeps the caller's `written < len(batch)` guard meaning "something errored", which is the one
     # thing that must hold the cursor.
-    return n + declined
+    return n + declined + refused_writes
 
 
 # ── peer-apply reaches cognition ──────────────────────────────────────────────────────────────────
@@ -1428,7 +1508,7 @@ def reconcile_via_s3(store, *, max_leaves: int = 256,
     half = (max_seconds / 2.0) if max_seconds else 0.0
     pub = publish_merkle_incremental(store, max_seconds=half)
     # A home node is scoped to its owner: it takes its lane, never the peers' leaves.
-    rec = reconcile_merkle(store, max_leaves=0 if home_lane.is_home_node() else max_leaves,
+    rec = reconcile_merkle(store, max_leaves=0 if home_lane.is_home_node(store) else max_leaves,
                            max_seconds=half)
     lane = home_lane.round_(store)
     return {"home_lane": lane, "published_leaves": pub.get("uploaded", 0), "publish_reason": pub.get("reason"),

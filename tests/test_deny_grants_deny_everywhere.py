@@ -296,19 +296,22 @@ def test_a_deny_grant_is_not_a_ceiling_an_invite_can_be_minted_against(store) ->
     assert held["can_admin"] is False, "the deny must remove what it names, whatever the order"
 
 
-def test_share_and_admin_are_held_on_the_resource_itself_as_origin_rules(store) -> None:
-    """Share and admin read through the diamond resolver's seeds (B-4932), and stay held directly
-    on the resource: Origin co-signs a grant change only for admin (or share, for an invite) held
-    on the resource itself (`authority_reach.Reach.has_any_action`), so a share grant on a
-    container gives no share on its member, and a deny on the member takes a direct grant away."""
+def test_share_and_admin_conduct_down_creation_edges_as_origin_rules(store) -> None:
+    """Share and admin read through the diamond resolver's seeds (B-4932) and conduct down creation
+    edges only (architecture §51), as Origin co-signs a grant change (`prism.trust.reach`
+    `Reach.has_any_action`): a share grant on a container gives share on what was made in it, never
+    on what was placed in it by a secondary edge, and a deny on the member takes it away."""
     from mantle.db import lattice_api as la
     from mantle.services import grant_service
 
     la.add_artifact_to_collection(store, "shelf", "doc", origin=True, propagate=None)
+    la.add_artifact_to_collection(store, "shelf", "placed", origin=False, propagate=None)
     _grant(store, resource_id="shelf", grantee="u", effect="allow", actions={"read", "share"})
     assert grant_service.can_share(store, "u", "shelf") is True
-    assert grant_service.can_share(store, "u", "doc") is False, "not conducted to the member"
-    assert grant_service.effective_flags(store, "u", "doc")["can_share"] is False
+    assert grant_service.can_share(store, "u", "doc") is True, "made in the shelf: conducted"
+    assert grant_service.effective_flags(store, "u", "doc")["can_share"] is True
+    assert grant_service.can_share(store, "u", "placed") is False, "placed in the shelf: not"
+    assert grant_service.effective_flags(store, "u", "placed")["can_share"] is False
 
     _grant(store, resource_id="doc", grantee="u", effect="allow", actions={"share", "admin"})
     _grant(store, resource_id="doc", grantee="u", effect="deny", actions={"share"})

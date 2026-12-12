@@ -309,8 +309,9 @@ def validate_field_rules(fields: Any) -> List[str]:
     ``on_create: {"stamp": "token", "prefix": <prefix>, "hint"|"acts"|"reach"|"actions"|"ends":
     <field>}``: on create it is the hash of a bearer token issued once to the create (see
     `TOKEN_FIELDS`). A field may carry
-    ``on_update: {"stamp": "caller" | "time", "when": <field>}``: an update that changes ``when``
-    sets it to the caller or the time."""
+    ``on_update: {"stamp": "caller" | "time", "when": <field>, "to": [<value>, ...]}``: an update
+    that changes ``when`` sets it to the caller or the time; with ``to``, only an update that
+    changes ``when`` to one of those values does."""
     if fields is None:
         return []
     if not isinstance(fields, dict):
@@ -380,7 +381,7 @@ def _stamp_problems(name: str, stamp: Any) -> List[str]:
     if not isinstance(stamp, dict):
         return [f"{where} must be an object"]
     problems = []
-    unknown = set(stamp) - {"stamp", "when"}
+    unknown = set(stamp) - {"stamp", "when", "to"}
     if unknown:
         problems.append(f"{where} has unknown keys {', '.join(sorted(unknown))}")
     if stamp.get("stamp") not in STAMPS:
@@ -388,6 +389,10 @@ def _stamp_problems(name: str, stamp: Any) -> List[str]:
     when = stamp.get("when")
     if not isinstance(when, str) or not when.strip() or when == name:
         problems.append(f"{where}.when must name another field")
+    to = stamp.get("to")
+    if to is not None and (not isinstance(to, list) or not to
+                           or not all(isinstance(v, (str, int, float, bool)) for v in to)):
+        problems.append(f"{where}.to must be a non-empty list of values")
     return problems
 
 

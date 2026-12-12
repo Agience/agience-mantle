@@ -112,7 +112,8 @@ def test_one_who_reaches_the_child_and_parent_through_their_container_makes_it(w
     every action asked: a workflow saved in a workspace holds invoke on each step's operator."""
     authority = ledger(_Authority(), mode)
     from mantle.services import grant_service
-    assert not grant_service.effective_flags(world, OWNER, ARTIFACT)["can_invoke"]   # none on it
+    # No grant on the artifact itself: invoke is held through the workspace (architecture §51).
+    assert grant_service.effective_flags(world, OWNER, ARTIFACT)["can_invoke"]
     made = _make(world, authority, who=OWNER, can_invoke=True, can_read=False)
     sent, _proof = authority.entries[-1]
     assert sent["actions"] == ["invoke"]

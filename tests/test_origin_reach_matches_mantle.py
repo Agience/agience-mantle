@@ -81,7 +81,7 @@ GRANTS = [
     _g("g16", "jill", "W1", ("read", "create"), effect="deny"),   # a deny farther up the allow
     _g("g17", "kim", "C3", ("admin", "share")),
     _g("g18", "kim", "C1", ("admin", "share"), effect="deny"),  # up C3's creation chain
-    _g("g19", "lee", "W1", ("admin", "share")),                 # held on W1 only: no conduct
+    _g("g19", "lee", "W1", ("admin", "share")),                 # down W1's creation edges
     _g("g20", "lee", "L", ("admin", "share")),
     _g("g21", "lee", "W1", ("admin",), effect="deny"),           # down the link W1 -> L
     _g("g22", "mo", "C1", ("read",)),                            # C3's creation parent

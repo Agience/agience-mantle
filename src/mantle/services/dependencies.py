@@ -12,6 +12,7 @@
 # check_access — verify principal has permission on an artifact
 # _check_grant_permission — grant permission helper
 
+import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
@@ -291,7 +292,18 @@ class AuthContext:
 #: Swagger affordance only; it is not a second claim about who the issuer is.
 _AUTHORITY = (config.AUTHORITY_ISSUER or "").rstrip("/")
 
-oauth2_scheme = OAuth2AuthorizationCodeBearer(
+class _BearerOrDPoP(OAuth2AuthorizationCodeBearer):
+    """The access token from `Authorization: Bearer`, or from `Authorization: DPoP` (RFC 9449),
+    the scheme a client sends a key-bound token with. Its proof is checked in `resolve_auth`."""
+
+    async def __call__(self, request: Request) -> Optional[str]:
+        scheme, _, param = (request.headers.get("Authorization") or "").partition(" ")
+        if scheme.lower() == "dpop" and param.strip():
+            return param.strip()
+        return await super().__call__(request)
+
+
+oauth2_scheme = _BearerOrDPoP(
     authorizationUrl=f"{_AUTHORITY}/auth/authorize" if _AUTHORITY else "",
     tokenUrl=f"{_AUTHORITY}/auth/token" if _AUTHORITY else "",
 )
@@ -339,6 +351,44 @@ def _external_actor(payload: dict) -> Optional[str]:
     act = payload.get("act")
     sub = act.get("sub") if isinstance(act, dict) else None
     return str(sub) if isinstance(sub, str) and sub else None
+
+
+class _SpentProofs:
+    """The one-use check for DPoP proofs (`prism...agent_credentials.SeenProofs`' method), kept in
+    the store's challenge ledger, which every worker of the process shares: a proof replayed to
+    another worker is refused there too."""
+
+    def __init__(self, store_db: Any) -> None:
+        self._store_db = store_db
+
+    def first_use(self, jti: str, now: float) -> bool:
+        from prism.trust.identity.agent_credentials import PROOF_WINDOW_SECONDS
+        digest = "dpop:" + hashlib.sha256(jti.encode()).hexdigest()
+        return _spend_challenge(self._store_db, digest, now + 2 * PROOF_WINDOW_SECONDS)
+
+
+def _require_dpop(payload: dict, token: str, request: Optional[Request], store_db: Any) -> None:
+    """An external issuer's token bound to a key (`cnf.jkt`, RFC 9449) is taken only with a fresh
+    DPoP proof from that key, made for this request and this token, and used once. The proof names
+    the node's declared address (`MANTLE_URI`) and the path, so a proxy in front changes nothing.
+    A token bound to no key passes unchanged."""
+    cnf = payload.get("cnf")
+    if not (isinstance(cnf, dict) and cnf.get("jkt")):
+        return
+    from prism.trust.identity import ProviderError
+    from prism.trust.identity.agent_credentials import require_bound, verify_dpop_proof
+    proof = (getattr(request, "headers", None) or {}).get("DPoP", "") if request is not None else ""
+    try:
+        thumbprint = None
+        if proof:
+            base = config.declared_public_uri()
+            url = base + request.url.path if base else str(request.url)
+            thumbprint = verify_dpop_proof(proof, request.method, url, seen=_SpentProofs(store_db),
+                                           access_token=token)
+        require_bound(payload, thumbprint)
+    except ProviderError as e:
+        raise HTTPException(status_code=401, detail=str(e),
+                            headers={"WWW-Authenticate": 'DPoP error="invalid_dpop_proof"'}) from None
 
 
 def _claim_email(payload: dict) -> Optional[str]:
@@ -573,6 +623,7 @@ _CORE_GET_ID = ("GET", re.compile(_CORE_NODE + r"/?$"))
 _CORE_PUT_ID = ("PUT", re.compile(_CORE_NODE + r"/?$"))
 _CORE_GET_CHILDREN = ("GET", re.compile(_CORE_NODE + r"/(children|links)/?$"))
 _CORE_VISIBLE = ("GET", re.compile(r"^/core/(visible|roots)/?$"))
+_VISIBLE = ("GET", re.compile(r"^/artifacts/visible/?$"))
 _CORE_SEARCH = ("GET", re.compile(r"^/core/search/?$"))
 _CORE_CREATE = ("POST", re.compile(r"^/core/nodes/?$"))
 _CORE_FILE = ("POST", re.compile(_CORE_NODE + r"/(children|links)/?$"))
@@ -926,8 +977,10 @@ JOB_SERVER_ROUTES = {"lumen": (_PATCH_ID, _EVENTS), "crystal": (_PATCH_ID, _CORE
 
 #: What a timer's work calls, each addressed by id or creating inside one, so that every one is
 #: decided by `check_access` against the reach. The event stream is among them because it asks
-#: `check_access` of each event it delivers, so a job hears only what its reach holds. Listing and
-#: search routes and grants are not: those answer from the person's whole reach.
+#: `check_access` of each event it delivers, so a job hears only what its reach holds. The listings
+#: a step lists with (`_VISIBLE`, and the core's `_CORE_VISIBLE`) answer only inside the reach
+#: (`artifacts_router._visible_within_job_reach`, the core session's seeds). Search routes and
+#: grants are not: those answer from the person's whole reach.
 #: `_MY_ACCESS`: Crystal's gate asks it before running a timer's target (every
 #: firing failed "upstream 403 from /grants/my-access"). It answers through `check_access`, which
 #: holds the job to its reach, so it says yes only within what the grant reaches.
@@ -935,11 +988,12 @@ JOB_SERVER_ROUTES = {"lumen": (_PATCH_ID, _EVENTS), "crystal": (_PATCH_ID, _CORE
 #: The core's routes for the same work (`core/router.py`), each held to the reach by the session's
 #: seeds (`reach_seeds`): a node read and written, its children and links read, a node made and
 #: filed or linked inside one. Crystal's client reads and writes the core, so without them every
-#: run answered 403 (B-7462). Not the core's listings, search or Trash.
+#: run answered 403 (B-7462). Not the core's search or Trash.
 JOB_REACH_ROUTES = (_GET_ID, _PATCH_ID, _GET_CHILDREN, _GET_CONTENT, _CREATE, _USE, _OP, _QUEUE,
                     _OPERATORS, _MY_ACCESS, _EVENTS, ("POST", re.compile(r"^/artifacts/batch/?$")),
                     ("GET", re.compile(r"^/type-definitions/[^/]+/?$")),
-                    _CORE_GET_ID, _CORE_PUT_ID, _CORE_GET_CHILDREN, _CORE_CREATE, _CORE_FILE)
+                    _CORE_GET_ID, _CORE_PUT_ID, _CORE_GET_CHILDREN, _CORE_CREATE, _CORE_FILE,
+                    _VISIBLE, _CORE_VISIBLE)
 
 #: The actions a timer's reach conducts: it reads, writes, adds and runs; it never deletes,
 #: evicts, shares or administers.
@@ -951,9 +1005,10 @@ AGENT_SCOPE = "mantle:agent"
 #: What an agent session's delegation reaches: a timer's routes, and an artifact's links, which
 #: name its inbox and whom it may message. Each is decided by `check_access` against the reach.
 #: A Key artifact's token (`services.artifact_tokens`) also speaks MCP, whose tools dispatch
-#: into these same handlers, and reads what it is (`GET /credentials/self`).
+#: into these same handlers, and reads what it is (`GET /credentials/self`) and whose ids it acts
+#: with (`GET /credentials/whoami`).
 AGENT_ROUTES = (*JOB_REACH_ROUTES, ("GET", re.compile(rf"^/artifacts/{_ID}/links/?$")),
-                ("POST", re.compile(r"^/mcp/?$")), ("GET", re.compile(r"^/credentials/self/?$")))
+                ("POST", re.compile(r"^/mcp/?$")), ("GET", re.compile(r"^/credentials/(self|whoami)/?$")))
 NARROWED_SCOPE_ROUTES[AGENT_SCOPE] = AGENT_ROUTES
 
 
@@ -1300,6 +1355,7 @@ def resolve_auth(
             # or no verified `email`) is refused; its raw `sub` is never taken as an Agience id.
             raise HTTPException(status_code=401, detail="token names no subject this issuer maps")
         if ext_uid:
+            _require_dpop(payload, raw_token, request, store_db)
             # An agent's token (`act.sub`, RFC 8693) does only what its scopes name. Every request
             # reads, so one whose scopes do not name read reaches nothing and is refused here.
             actor = _external_actor(payload)
