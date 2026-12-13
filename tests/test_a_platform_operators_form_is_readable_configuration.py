@@ -1,6 +1,6 @@
 """A platform operator's input form and wiring are readable configuration; its title stays sealed.
 
-John, 2026-11-10 (BUG-057): on staging every platform operator read "Operator", with no input
+On staging every platform operator read "Operator", with no input
 fields, because the copies are sealed under production's keys and staging holds none of them. The
 operators the platform seeds are its public definition, so they join the readable types: input
 form, wiring and description in the open, the title alone sealed. A node that cannot open the title
@@ -108,7 +108,7 @@ def test_the_rc_converges_a_row_it_cannot_seal_with_nothing_sealed(db, monkeypat
 
 
 def test_a_step_can_answer_from_or_read_a_single_note():
-    """BUG-052, reopened 2026-11-10: the evidence picker offered collections alone, because the
+    """The evidence picker offered collections alone, because the
     field named no type and the picker then lists collections."""
     by_slug = {o["slug"]: o for o in P.OPERATORS}
     for slug, field in (("op-answer-from-my-notes", "evidence"), ("op-read-an-item", "artifact_id")):

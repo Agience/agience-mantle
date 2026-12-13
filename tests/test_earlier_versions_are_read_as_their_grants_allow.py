@@ -4,7 +4,7 @@
 A content edit keeps the version it replaces as an archived snapshot named by `parent_id`; these
 routes walk that line. A version is an artifact, so whether a principal sees it is `check_access`
 on that version's own id: a grant on the artifact reaches every version through its root, and a
-grant or a deny on one version reaches that version alone (John, 2026-10-27: "only access to the
+grant or a deny on one version reaches that version alone ("only access to the
 versions I can see"). A restore is refused when it would show a version to someone it is denied to.
 """
 from __future__ import annotations

@@ -388,7 +388,7 @@ def _read_denied(auth: AuthContext, resource_id: str, store_db: Any) -> bool:
         return False
     try:
         # Diamond's deny side decides, from the caller's read-deny seeds: the same rule
-        # `check_access` applies, so a deny seeded on this id or reaching it is the deny (B-5310).
+        # `check_access` applies, so a deny seeded on this id or reaching it is the deny.
         from mantle.search.mantle.diamond import Visible
         from mantle.search.mantle.lightcone import LightConeResolver
         _allow, deny = LightConeResolver(store_db).seeds(str(auth.user_id), "user", "read")

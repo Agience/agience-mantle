@@ -1,5 +1,5 @@
 """The admin seed route also provisions the platform operators, on the calling admin's credential
-(John, 2026-11-11: the home test node is seeded through the admin route, with no job grant).
+(the home test node is seeded through the admin route, with no job grant).
 
 Mantle's startup provisions them too, but on a fresh node it starts before Origin answers and finds
 no operator. A bare principal of the operator's id holds no credential, and under custody it is given

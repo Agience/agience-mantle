@@ -3,7 +3,7 @@
 Crystal registers a relay (`crystal/relay_registry.py`) on the delegation Origin narrowed to the
 relay (scope `relay:host`): it finds the node among the person's roots of the mcp-server type,
 makes it once, and reads and writes its online flag. Each of those reaches the core
-(`RELAY_SERVER_ROUTES`), and `relay_core_allowed` holds each to that one node (B-7057).
+(`RELAY_SERVER_ROUTES`), and `relay_core_allowed` holds each to that one node.
 """
 from __future__ import annotations
 

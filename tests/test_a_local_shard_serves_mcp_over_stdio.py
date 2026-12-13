@@ -95,14 +95,14 @@ def test_a_client_lists_the_tools_writes_an_artifact_and_recalls_it(client):
     assert init["result"]["serverInfo"]["name"]
     client.tell("notifications/initialized")                    # a notification: no answer
     tools = {t["name"] for t in client.ask("tools/list")["result"]["tools"]}
-    assert {"create_artifact", "recall"} <= tools
+    assert {"create_artifact", "search"} <= tools
 
-    # Recall reads the title, description and tags, never the body.
+    # Search reads the title, description and tags, never the body.
     made = client.call("create_artifact", {"content": "notes from stdio",
                                            "name": "the vermilionquartz note"})
     made_id = (made.get("structuredContent") or json.loads(_text(made)))["id"]
-    found = client.call("recall", {"query_text": "vermilionquartz"})
-    assert made_id in json.dumps(found), "recall did not find what the same client wrote"
+    found = client.call("search", {"query": "vermilionquartz"})
+    assert made_id in json.dumps(found), "search did not find what the same client wrote"
     assert client.close() == 0
 
 

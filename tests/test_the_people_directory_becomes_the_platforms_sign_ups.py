@@ -1,5 +1,5 @@
 """`mantle.system.people_to_signups`: the old People directory becomes the platform's sign-up
-collection (John, 2026-11-02).
+collection.
 
 It renames the collection and revokes each member's owner grant on their old card, so the platform
 owns those cards and members hold nothing on them. A revocation is a narrowing, so Origin takes it

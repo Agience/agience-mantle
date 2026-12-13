@@ -1,4 +1,4 @@
-"""An approval is an artifact whose decision only the node's authority makes (B-7084, B-6616): the move
+"""An approval is an artifact whose decision only the node's authority makes: the move
 to approved or declined is guarded by ``signed``, so its ``decision`` field must be a token the
 authority signed for this artifact, over the request's digest and the state entered. Anything else
 is refused and writes nothing."""

@@ -1,7 +1,7 @@
 """A title is part of an artifact's content: sealed under the body's key at rest, restored for an
 authorized reader, and carried by no event.
 
-2026-10-19 (John): "Title is really just part of content, and the content type definition should
+"Title is really just part of content, and the content type definition should
 provide for that. It's a field inherited from the root artifact type." Measured 2026-10-18 on
 staging: a title was in plain text in the artifact row (`vertex.doc`) and in the event log.
 
@@ -58,7 +58,7 @@ async def test_the_stored_row_carries_the_title_only_sealed(db):
     raw = _raw(db, doc["id"])
     assert WORD not in json.dumps(raw), "the title is in the stored row in plain text"
     ctx = json.loads(raw["context"])
-    # Sealing is the default and structure the exception (John, 2026-10-29): `kind` is sealed too.
+    # Sealing is the default and structure the exception: `kind` is sealed too.
     assert set(ctx) <= doc_boundary.STRUCTURAL_CONTEXT_KEYS | {doc_boundary.SEALED}, sorted(ctx)
     assert "title" not in ctx and "kind" not in ctx
     assert set(ctx[doc_boundary.SEALED]) == {"p", "blob"}

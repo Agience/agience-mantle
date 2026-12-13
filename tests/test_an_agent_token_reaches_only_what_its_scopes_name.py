@@ -1,5 +1,5 @@
 """An agent's provider token reaches only the actions its scopes name, and never more than the person
-in ``sub`` holds (B-7064: the token carried the person's full reach, the agent in ``act.sub`` only
+in ``sub`` holds (the token carried the person's full reach, the agent in ``act.sub`` only
 recorded). A scope names one action: ``agience:read``, ``agience:update`` and so on. A token whose
 scopes name no read reaches nothing, and is refused at sign-in.
 """

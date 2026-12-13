@@ -1,4 +1,4 @@
-"""Crystal, as the desktop relay's host, writes the person's relay server artifact and nothing else (B-892).
+"""Crystal, as the desktop relay's host, writes the person's relay server artifact and nothing else.
 
 Origin exchanges a delegation narrowed to the relay (scope `relay:host`) from Crystal only, for
 Crystal's server delegation with that scope. Mantle lets that delegation create the person's relay

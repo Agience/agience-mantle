@@ -1,6 +1,6 @@
 """An artifact whose body the caller can't open still links, as a collection (which has no body) does.
 
-BUG-062 (2026-11-11, production): Lumen's Add step links a step's evidence under the persona's
+Lumen's Add step links a step's evidence under the persona's
 delegation, which opens no person's content key. The link loaded the note strictly, the body
 didn't open, and the call answered 500. Picking the note's collection worked. A link writes an
 edge and needs no body, so it reads the artifact without refusing over the body.

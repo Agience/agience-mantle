@@ -1,9 +1,9 @@
 """CRUDEASIO: each action stands alone, and no action but Read releases a content key
-(architecture §51; John, 2026-11-01).
+(architecture §51).
 
 A sender holding Add (intake) or Create on an inbox, and not Read, writes into it without ever
 being given its collection key, in Mantle's process or at Origin: what lets them is their Add grant
-(John, 2026-11-03: "It's not a drop key. It's a grant with Add rights and nothing else."), and what
+("It's not a drop key. It's a grant with Add rights and nothing else."), and what
 they write is sealed to the inbox's public Add seal, which this store derives from the collection
 key when a reader opens it. They cannot read their own drop afterwards. The owner reads it, which
 re-keys it under the collection key and indexes it as the owner, and then finds it by search.

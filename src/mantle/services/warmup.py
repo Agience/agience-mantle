@@ -66,7 +66,7 @@ def warm_one(db: Any, principal_id: str,
 
     The cone comes before custody: custody asks which collections the principal reads
     (`LightConeResolver.visible_of`), which the held cone answers at once, where with no cone held
-    it walks up from every collection in the store (B-6984). `collections` is the store's
+    it walks up from every collection in the store. `collections` is the store's
     collection ids when the caller has read them for every holder (`run`)."""
     from mantle.search.mantle.lightcone import LightConeResolver, _custody_contexts, _grant_sets
     lc = LightConeResolver(db)

@@ -2,7 +2,7 @@
 
 The web makes artifacts on the core; the persona servers read and write them through `/artifacts`
 (Iris's MCP server, Lumen's workflow and its runs). Each route answers from the core, as the
-caller, when the current store has no such artifact (B-7072, B-7071, B-7073).
+caller, when the current store has no such artifact.
 """
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ async def test_a_persona_reads_writes_and_lists_in_a_core_workspace(client, worl
 
 @pytest.mark.asyncio
 async def test_an_artifact_names_the_workspace_it_was_made_in(client, world):
-    """Lumen makes a workflow's Runs collection where the workflow is (B-7071), so a read names it."""
+    """Lumen makes a workflow's Runs collection where the workflow is, so a read names it."""
     desk, _ = world
     flow = (await client.post("/artifacts", json={
         "container_id": desk, "content_type": "application/vnd.agience.workflow+json",
@@ -89,7 +89,7 @@ async def test_someone_else_reaches_nothing_there(client, world):
 @pytest.mark.asyncio
 async def test_lumen_reads_a_core_workflow_and_its_links_for_run_now(client, world):
     """Run now asks Lumen what a run reaches before the web offers Continue at Origin; Lumen reads
-    the workflow and its links through `/artifacts` on the person's delegation (B-7073)."""
+    the workflow and its links through `/artifacts` on the person's delegation."""
     desk, _ = world
     core = core_router.open_core()
     ann = core.session("ann")

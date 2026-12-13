@@ -1,4 +1,4 @@
-"""A timer's delegation reaches only what its job grant names (John, 2026-11-10, BUG-024/BUG-035).
+"""A timer's delegation reaches only what its job grant names.
 
 A timer runs on an Origin job grant: the delegations Origin mints for its firings, and every one
 exchanged from them, carry the grant's reach (`job_reach`). Mantle holds such a delegation to that
@@ -83,12 +83,12 @@ def test_a_timer_s_delegation_reaches_only_the_routes_its_work_calls():
     for m, p in [("GET", "/artifacts/t"), ("PATCH", "/artifacts/t"), ("POST", "/artifacts"),
                  ("GET", "/artifacts/t/children"), ("POST", "/artifacts/t/op/invoke"),
                  ("GET", "/artifacts/platform-operators"), ("POST", "/artifacts/batch"),
-                 # Crystal's gate before it runs the timer's target (BUG-041); `check_access`
+                 # Crystal's gate before it runs the timer's target; `check_access`
                  # answers it, inside the reach.
                  ("GET", "/grants/my-access"),
                  # The event stream asks `check_access` of each event it sends.
                  ("GET", "/events"),
-                 # A step lists inside the reach only (B-7666: Run now's "List my collections").
+                 # A step lists inside the reach only (Run now's "List my collections").
                  ("GET", "/artifacts/visible")]:
         assert _route(auth, m, p), (m, p)
     for m, p in [("POST", "/artifacts/recall"),
@@ -173,7 +173,7 @@ async def test_a_timer_creates_nothing_at_the_top_level_and_archives_nothing(db)
 
 
 def test_sealing_a_row_names_it_so_a_writer_with_no_key_seals_to_its_drop(monkeypatch):
-    """BUG-041 (2026-11-10): a timer's run, written back to the timer on its job delegation, was
+    """A timer's run, written back to the timer on its job delegation, was
     refused: the seal asked for a key with no row named, so the writer that may not have one could
     not fall back to the collection's drop key either."""
     from mantle.db import doc_boundary as B
@@ -218,7 +218,7 @@ def test_crystal_runs_a_job_on_the_core_routes_its_client_calls():
     """Crystal's client reads and writes the core: a run's delegation (Run now, or a timer's) reaches
     the core's node, children and links, makes a node and files or links it, and writes its node,
     each held to the reach by the core session's seeds; never the core's search or Trash
-    (B-7462: every run answered 403)."""
+    (every run answered 403)."""
     def run_auth():
         return D.AuthContext(principal_id=USER, principal_type="user", user_id=USER,
                              actor="agience-server-crystal", delegation_aud="agience-server-crystal",
@@ -249,7 +249,7 @@ async def _listed(db, auth, content_type):
 
 
 async def test_a_job_lists_only_inside_its_reach(db):
-    """A run's step lists what it may see (Run now's "List my collections", B-7666): on a job's
+    """A run's step lists what it may see (Run now's "List my collections"): on a job's
     delegation the listing answers inside the reach, never the person's whole cone, and never past
     what the person holds."""
     space, runs, timer, other, record = await _space(db)

@@ -1,7 +1,7 @@
 """One access rule answers listing, search and a collection key check alike: the diamond resolver's.
 
 An allow reaches down every `contains` edge whose propagate mask carries the action, a creation
-edge or a link. A link conducts only when its writer held Share on the item (BUG-074), so a link
+edge or a link. A link conducts only when its writer held Share on the item, so a link
 widens nothing its writer could not share. A live deny for an action reaches down every creation
 edge whatever it conducts, and down every contains edge that carries the action, and beats every
 allow however that allow reaches. The key check is `visible_of` over the collection, so it opens

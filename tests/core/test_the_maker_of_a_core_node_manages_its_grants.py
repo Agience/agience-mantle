@@ -3,7 +3,7 @@
 The web makes a workspace on the core, where it is its maker's own root. Grants are still made and
 listed through `/grants`, whose checks read the grant ledger, which holds no grant for a node's
 maker: the core's answer is the one that knows the node. Read alone, the ledger refused the share
-dialog its list of members, so its Role stayed disabled (B-7068).
+dialog its list of members, so its Role stayed disabled.
 """
 from __future__ import annotations
 

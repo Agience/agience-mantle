@@ -331,7 +331,7 @@ class SqlitePostingStore:
         hex). Python's sqlite3 gives up the GIL around each row it steps, and takes it back before
         the next; beside another busy Python thread each take waits out that thread's switch
         interval, so a read returning thousands of rows one at a time ran for minutes while the
-        same work as one row runs as fast as alone (B-7667).
+        same work as one row runs as fast as alone.
 
         On a search's thread the statement is held to the search's time limit (`limit.bounded`):
         over thousands of owners it is the one statement that ran for minutes."""

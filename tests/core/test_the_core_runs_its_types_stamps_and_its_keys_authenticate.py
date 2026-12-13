@@ -136,7 +136,7 @@ def test_a_rule_over_a_named_link_no_container_names_is_refused_and_nothing_is_w
 
 def test_a_key_made_in_the_core_authenticates_after_a_restart(world, tmp_path, monkeypatch):
     """A Key made on the core still authenticates once the node restarts: a new core on the
-    same file and secret, opened as the server opens it (B-7080)."""
+    same file and secret, opened as the server opens it."""
     client, _, core = world
     ws = _post(client, "text/markdown", {"title": "Board"}).json()["id"]
     token = _key(client, ws).json()["issued"]["token_hash"]

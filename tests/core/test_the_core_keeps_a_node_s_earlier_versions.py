@@ -1,5 +1,5 @@
 """The core keeps each update's replaced version of a node, and History lists, reads and restores
-them, each held to the node's reach (B-6915: History read the old store, so a card edited since
+them, each held to the node's reach (History read the old store, so a card edited since
 the cutover showed stale versions)."""
 from __future__ import annotations
 

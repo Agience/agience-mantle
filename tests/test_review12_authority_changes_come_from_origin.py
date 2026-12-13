@@ -1,8 +1,8 @@
 """Review 12, decision 1 and L13: Mantle applies the authority changes a person makes at Origin from
 Origin's feed, verified.
 
-* A grant, an invite, a deny or a claim is written in Mantle, and the authority co-signs it
-  (B-4991). A grant key and its members are minted at Origin's own page: with the ledger
+* A grant, an invite, a deny or a claim is written in Mantle, and the authority co-signs it.
+  A grant key and its members are minted at Origin's own page: with the ledger
   installed, Mantle's key routes answer 409 naming it.
 * Mantle applies every entry made in a person's Origin session (`origin_session`, the kind
   Origin writes for it; review 17) from the feed:
@@ -216,7 +216,7 @@ def test_every_key_route_carries_origin_s_key_rule(method, path):
     ("POST", "/grants/{grant_id}/accept"),
 ])
 def test_a_grant_is_written_here_with_an_authority_named(method, path):
-    """B-4991: grants are written and decided in Mantle; the authority co-signs each under the
+    """Grants are written and decided in Mantle; the authority co-signs each under the
     ledger's mode (tests/test_grants_are_managed_through_mcp.py)."""
     from mantle.routers import grants_router
 
@@ -239,7 +239,7 @@ def _key_body(state="active"):
 
 
 def test_a_key_minted_at_origin_s_page_authenticates_here_with_what_its_members_carry(db):
-    """John, 2026-11-14: a key is minted at Origin's own page; this node applies it, and the token
+    """A key is minted at Origin's own page; this node applies it, and the token
     resolves to the key's own principal with its members' actions, never to the person."""
     from mantle.services import grant_key_service
     member = {**_grant_body("m-1", actions=("read",)), "grantee_id": "k-1",

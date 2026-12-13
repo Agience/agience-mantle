@@ -117,7 +117,7 @@ async def _untrash(db, root):
 
 
 # 2026-10-23, a tester: an archived artifact deleted and then restored from Trash came back live.
-# A restore from Trash undoes the delete and nothing else (John, 2026-10-27).
+# A restore from Trash undoes the delete and nothing else.
 async def test_a_restore_from_trash_returns_an_archived_artifact_archived(db, monkeypatch):
     inbox, root = _note(db, monkeypatch)
     with acting_as(USER, principal_type="user"):
@@ -297,3 +297,35 @@ async def test_the_inbox_is_trashed_like_any_artifact(db, monkeypatch):
     inbox, _root = _note(db, monkeypatch)
     with acting_as(USER, principal_type="user"):
         assert (await _trash(db, inbox))["state"] == "archived"
+
+
+async def test_a_trashed_artifact_whose_content_will_not_open_is_still_purged(db, monkeypatch):
+    """Deleting reads no content: on prod three trashed artifacts whose content the key service
+    would not open failed every purge pass with a traceback. The purge deletes them."""
+    _inbox, root = _note(db, monkeypatch)
+    await _trash(db, root)
+    _sealed(monkeypatch)
+    assert trash.purge_expired(db, now=_days_on(31)) == {"deleted": 1, "refused": 0, "failed": 0}
+    assert not db.artifacts.versions_of(root)
+
+
+async def test_a_trashed_workspace_whose_content_will_not_open_is_still_purged(db, monkeypatch):
+    """The prod failures were trashed workspaces, deleted with no container above them."""
+    space = _container(db, "Old projects")
+    await _trash(db, space)
+    _sealed(monkeypatch)
+    assert trash.purge_expired(db, now=_days_on(31)) == {"deleted": 1, "refused": 0, "failed": 0}
+    assert not db.artifacts.versions_of(space)
+
+
+def _sealed(monkeypatch):
+    """Every body reads as one the key service will not open: a strict read raises, as prod's did,
+    and a lenient one drops the body."""
+    from mantle.db import doc_boundary
+    from mantle.services import content_service
+
+    def sealed(raw, *, strict=True):
+        if strict:
+            raise content_service.ContentDecryptionError("stored object could not be decrypted")
+        raw.pop("content", None)
+    monkeypatch.setattr(doc_boundary, "decrypt_artifact_content", sealed)

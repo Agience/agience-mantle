@@ -1,5 +1,5 @@
 """Review 11: narrowed delegations are recognised from Origin's claims and fail closed, and Ember
-makes no grant at all (John, 2026-11-02: sharing happens only in the person's own session).
+makes no grant at all (sharing happens only in the person's own session).
 
 A narrowed delegation is one Origin's token exchange issued: a delegation whose `aud` equals its
 `act.sub` and names a narrow audience (`MANTLE_NARROW_AUDIENCES`, default Ember and the personas),
@@ -133,7 +133,7 @@ def test_a_token_from_before_its_person_s_sign_in_bound_is_refused(monkeypatch):
 
 
 def test_a_stale_bounds_refusal_says_so_and_a_sign_out_says_sign_in_again(monkeypatch):
-    """B-1326: under load the bounds poll went stale and every call was refused as signed out,
+    """Under load the bounds poll went stale and every call was refused as signed out,
     sending the person to sign in again, which does not help. Each refusal names its reason."""
     from prism.trust import not_before
 
@@ -200,7 +200,7 @@ def test_the_memory_collection_is_never_made_on_a_narrowed_delegation(monkeypatc
 
 
 def test_seraph_s_own_delegation_reads_and_writes_nothing():
-    """FR-006 (John, 2026-11-10): Seraph's archive goes through the person, not its own delegation."""
+    """FR-006: Seraph's archive goes through the person, not its own delegation."""
     server = _auth("agience-server-seraph", None, act="agience-server-seraph")
     server.narrowed = True
     assert _reach(server, "GET", "/artifacts/abc") and _reach(server, "GET", "/artifacts/abc/children")

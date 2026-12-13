@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tupl
 
 from . import constants as K
 from . import reach_journal as _journal
+from . import lineage as _lineage
 from . import schema as _schema
 from . import seq as _seq
 # `edge` imports only constants/schema/seq, so this is not a cycle — see `edge_mark` below for why
@@ -428,6 +429,10 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                 d["created_time"] = pdoc["created_time"]
                 if pdoc.get(self.TIME_CLAIM_KEY) is not None:
                     d[self.TIME_CLAIM_KEY] = pdoc[self.TIME_CLAIM_KEY]
+            if origin == self.origin:
+                # A version written here names the one it replaces, so a peer can tell an edit
+                # made after it from one made apart from it (`lineage`).
+                _lineage.written_over(d, {**pdoc, "_origin": prev["_origin"], "_seq": prev["_seq"]})
 
         # A grant written is journaled for the authority ledger (`reach_journal`). An invite's
         # target digest is carried forward when this write could not compute it (its address
@@ -1223,6 +1228,19 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
             params.append(int(limit))
         for r in self.db.read().execute(q, params):
             yield json.loads(r["doc"])
+
+    def made_by(self, *, content_type: str, created_by: str) -> List[Tuple[str, str]]:
+        """`(id, created_time)` of each live row of one type that one principal made, in id order.
+
+        Seeks `ix_v_ct` and reads the `created_by` and `created_time` columns; no doc is parsed
+        but each match's state. A person's own workspaces, say, cost what they made, never what
+        they can reach: an owner reaching thousands of workspaces they did not make reads none of
+        them here."""
+        rows = self.db.read().execute(
+            "SELECT id, created_time FROM vertex WHERE ct = ? AND created_by = ?"
+            " AND json_extract(doc, '$.state') IS NOT 'archived' ORDER BY id",
+            (content_type, created_by))
+        return [(r["id"], r["created_time"] or "") for r in rows]
 
     def page_by_ct(self, *, content_type: str, after_seq: int = 0,
                    limit: int = 512) -> List[Dict[str, Any]]:

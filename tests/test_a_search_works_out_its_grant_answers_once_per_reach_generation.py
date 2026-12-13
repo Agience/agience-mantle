@@ -7,7 +7,7 @@ for many times their own work. The seed sets are held beside the grants they com
 granted artifacts' collections beside them until a reach step names one of those artifacts: a grant
 of the principal's or an edge into or out of a granted artifact moves past them and the next search
 sees it, and a write elsewhere, which moves the generation on a busy node every few seconds, does
-not make every search read them again (B-7401).
+not make every search read them again.
 """
 from __future__ import annotations
 
@@ -133,7 +133,7 @@ def test_a_step_the_log_no_longer_holds_reads_them_again(tmp_path, monkeypatch):
 
 def test_the_granted_artifacts_collections_come_from_sql_with_no_document_parsed(tmp_path):
     # On prod a person holds a grant on each of 74,000 artifacts, and custody parsed each one's
-    # document for its collection on nearly every search (B-7401). Only the field is read now.
+    # document for its collection on nearly every search. Only the field is read now.
     db = _store(tmp_path)
     calls: list = []
     with _counting("_raw_artifacts", calls):
@@ -145,7 +145,7 @@ def test_the_granted_artifacts_collections_come_from_sql_with_no_document_parsed
 
 def test_the_person_s_own_new_grant_reads_only_its_artifact(tmp_path):
     # On prod nearly every write is the one person's, and each artifact they make adds their owner
-    # grant: custody reads that artifact's collection alone, not every granted one again (B-7401).
+    # grant: custody reads that artifact's collection alone, not every granted one again.
     db = _store(tmp_path)
     _grant(db, "g-a", "a")
     asked: list = []

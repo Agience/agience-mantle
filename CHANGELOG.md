@@ -5,16 +5,33 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-12
+
+### Fixed
+- An account's Inbox is found among the workspaces the person made, oldest first, not by opening every workspace they reach, so the first request of a person who reaches many workspaces no longer holds other requests behind it.
+
 ## [0.3.7] - 2026-12-12
 
 ### Added
+- Each write on the core is a version signed by its writer that names the digest of the version it replaces, so a node's versions verify back to its first and a version changed by anyone but its writer is refused. The release migration `mantle.system.sign_core_versions` signs each record the core held before, in place, as its node's first version.
+- An agent's one search joins the vector arm to the words': the MCP `search` tool and `POST /core/search` take the query's `vector` and its `space_id`. Both arms give candidates; the vector orders every one with an embedding in that space, and the words' hits with none follow, with no weight blending the two. Each result the vector ranks names its embedding's model, dimension and space and its distance. `create_artifact` and `update_artifact` take the `model_id` that made a supplied `vector`.
+- A local shard's owner reads their encrypted content while Origin cannot be reached, across a restart: `POST /device-seal` with a passphrase seals each key their own sign-in opens to the device (under the passphrase, stretched with scrypt, and the device's own `device-seal.key`), and after a restart `POST /device-seal/unseal` opens them again. Offline, only the owner who unsealed is served, on their own credential, and only a key that matches the key check stored with this node's share; an answer from Origin is never overridden, and a copy of the sealed files without the device's key opens nothing.
+- The core's store has its own backup and restore: `GET /system/backup/core` (platform admin) and `python -m mantle.scripts.backup --core --to FILE` take a consistent copy of `mantle-core.db` that records the check values of `core.key` and `content.key`, and `python -m mantle.scripts.restore --core FILE` puts it back beside the restored store, refusing keys it was not taken under. A shard restored this way finds by search what the shard it came from found. The route answers 404 on a node with no core.
 - `GET /credentials/whoami`, and the MCP tool `whoami`, answer any caller its own ids: the principal it acts as, that principal's kind, and its user id. A grant key is its own principal and has no user id, so a client holding one can learn the id it acts with; a person's token names its user id. Nothing but the caller's own ids is answered.
 - `python -m mantle.system.collapse_grants --as PERSON | --all [--dry-run]` drops each owner grant a person's grants on containers already cover: an active allow the person issued themselves, on a node they reach for every action it carries from the grants they keep. Every deny and every share is kept, grants are decided parents first, and each revocation is journaled to Origin as a narrowing by the system principal. It is resumable (a rerun finds the revoked grants gone), and `--dry-run` decides and counts and writes nothing. Its report is the check: what the person, and each person they shared with, reaches before and after, action by action; it exits 1 when that changes.
 
 ### Changed
+- A create inside a workspace or collection whose owner's rights the creator holds writes no grant on the new artifact: the creator reaches it through its creation edge (ownership comes from containment), so a person's grants no longer grow with everything they make. A creator without those rights (an Inbox's create-only sender) still gets one update-only grant, and a create inside another artifact that holds members (a stream's segments) keeps its grant, which puts that home in its creator's recall. Archiving decides by reach on the container, not by a grant on it alone. The commit mirror copies a person's allow to the core only where reach does not already give its actions from above, as the migration does; denies and shares are copied as before.
+- The MCP tool for finding artifacts is `search`: `{"query": "..."}`, with an optional `size` (10, at most 50). It answers `results`, best first, each with the artifact's `id`, `title`, `content_type`, `text`, the `collection_id` it was made in (when the caller may read that collection), `created_by`, `modified_time` and `score`, and `total`. It replaces the `recall` tool, whose `query_text`, filters, vector, sort and paging arguments the node's search never read. `POST /artifacts/recall` is unchanged.
 - Share and admin conduct down creation edges. A root's owner shares and administers what was made inside it through the root's grant, with no grant on each artifact: `can_share`, `can_admin`, `effective_flags` and the core's reach count share and admin held on a node above the artifact on its creation chain, each creation edge carrying the action. A secondary containment edge or a link never conducts them, so placing an artifact in someone's container gives them no authority over its grants. The other actions an invite may hand on from an artifact are the ones the person reaches it with. Origin co-signs by the same rule (agience-prism-py `prism.trust.reach`).
 
 ### Fixed
+- Under `MANTLE_KEY_PROVIDER=keychain`, a key store that cannot keep a key is refused, never read as one with no keys: on Linux the node stores a probe item through `secret-tool` and reads it back, so a keyring that is locked or has no D-Bus session stops the start with its reason, where a lookup that failed in silence read as a missing key and could lead to new keys. `mantle-init-keys` refuses, even with `--force`, to write a keyset into the store while secret files are still in `KEYS_DIR`. A key the node mints at first start is stored once when two processes mint it at the same moment. `python -m mantle.scripts.keys_to_keychain` moves a keyset into this machine's own store, the Windows Credential Manager and the Secret Service included, where it used the macOS Keychain on every platform.
+- Under `MANTLE_KEY_PROVIDER=keychain`, each secret is stored as an entry of its keyset, named by the resolved `KEYS_DIR`, so a second keyset on the machine (another shard, or `mantle-init-keys --keys-dir` elsewhere) neither overwrites the first's keys nor reads them as its own, and a restore's key check reads the keyset it is given. Entries stored by bare name stay with the first keyset that reads them.
+- `GET /core/visible` takes `named`: only the nodes whose title holds that text, case aside, so a picker finds a collection from part of a word ("Boar" finds "Board"), which search's whole-word matching cannot.
+- `GET /core/search` reads its query in the search language: field filters such as `type:`, `tag:` and `title:` keep the nodes that meet them, `!` before one excludes them, and a filter that cannot be resolved answers 400. A filter was searched as words, so a picker's query for one collection by name found other nodes whose titles held those words and showed no results.
+- A delete on the core erases what the node held from the shard's files: each file blob of the node and of every kept version is removed from the content store when no other row names it, a blob another row still names is kept and listed under `shared_blobs`, and the core's store zeroes the freed pages (`secure_delete`) and checkpoints them out of the WAL. `DELETE /core/nodes/{id}` answers `deleted`, `blobs` and `shared_blobs`.
+- `POST /artifacts` into a workspace on the core keeps the `tags` it is given, as the node's tags, where it dropped them.
 - A search over many collections reads the posting store about half as much. A token with no entries is looked up in the legacy layout only for owners that still hold legacy postings, and an owner's tokens are read in key order. The narrowing's log line splits the prefetch into `tokens`, `entries` and `legacy`.
 - A node's start-up warm-up takes less time per grant holder. It resolves each holder's read cone before the collections the holder keeps keys for, so that step asks the held cone which collections the holder reads, where it walked up from every collection in the store; and it lists the store's collection ids once, by id, for every holder, where each holder's step read and parsed every collection.
 - A workflow run's step can list what it may see. On a run's or a timer's delegation, `GET /artifacts/visible` and the core's `/core/visible` and `/core/roots` answer only inside the reach the person approved, so Run now no longer fails with 403 on a step such as "List my collections".
@@ -318,8 +335,8 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 ## [0.1.24] - 2026-11-11
 
 ### Fixed
-- A request refused by the rate limiter reaches the web app as a 429, not a CORS failure: the limiter answers outside the CORS middleware, so its answer now carries the CORS headers for an allowed origin itself, as the catch-all error handler does (BUG-056). On staging, a fast acceptance run read it as "blocked by CORS policy".
-- A run that links a collection answers from the notes it holds (BUG-052). Sage lists a linked collection's children, and a narrowed Sage delegation was refused that route, so the collection read as empty and the run had no evidence. Sage may now list children. Each child is still decided by the caller's access and, on a run, by the job's reach.
+- A request refused by the rate limiter reaches the web app as a 429, not a CORS failure: the limiter answers outside the CORS middleware, so its answer now carries the CORS headers for an allowed origin itself, as the catch-all error handler does. On staging, a fast acceptance run read it as "blocked by CORS policy".
+- A run that links a collection answers from the notes it holds. Sage lists a linked collection's children, and a narrowed Sage delegation was refused that route, so the collection read as empty and the run had no evidence. Sage may now list children. Each child is still decided by the caller's access and, on a run, by the job's reach.
 
 ### Changed
 - The home node holds test custody while it is the test gate: with `AGIENCE_PLANE=home`, an issuer under `home.agience.ai`, no peers (`EMBER_PEERS`) and its own keys folder, `custody_plane` lets it hold custody over its own keys, so runs, timers and their approvals can be accepted there before promote. Every other plane but production is still refused, and production's own rule is unchanged.
@@ -327,28 +344,28 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 ## [0.1.23] - 2026-11-11
 
 ### Fixed
-- A list of artifacts answers when a body in it can't be read (BUG-059): `/artifacts/visible` dropped the unreadable body and then decrypted the same row again, strictly, in `_normalize_artifact_doc`, so the page failed with a 500 after all. A list page now stays non-strict throughout, and a single read still refuses. On staging, which holds none of production's bodies, every typed listing failed, so the pickers read "No results".
-- A note filed in a collection links as a workflow step's evidence (BUG-062). The link loaded the artifact strictly, so a body the caller holds no key to (Lumen's Add step runs on the persona's delegation) failed the call with a 500. A link writes an edge and needs no body, so it reads the artifact without refusing over it. A container's children list is non-strict, as every list is.
-- A run that links a collection reads the notes it holds (BUG-052). A job delegation opens the key of an artifact its grant lists, or of one held under a listed artifact along edges that conduct a read, the walk access already decides a job's reach by. Writes still go to the drop key.
+- A list of artifacts answers when a body in it can't be read: `/artifacts/visible` dropped the unreadable body and then decrypted the same row again, strictly, in `_normalize_artifact_doc`, so the page failed with a 500 after all. A list page now stays non-strict throughout, and a single read still refuses. On staging, which holds none of production's bodies, every typed listing failed, so the pickers read "No results".
+- A note filed in a collection links as a workflow step's evidence. The link loaded the artifact strictly, so a body the caller holds no key to (Lumen's Add step runs on the persona's delegation) failed the call with a 500. A link writes an edge and needs no body, so it reads the artifact without refusing over it. A container's children list is non-strict, as every list is.
+- A run that links a collection reads the notes it holds. A job delegation opens the key of an artifact its grant lists, or of one held under a listed artifact along edges that conduct a read, the walk access already decides a job's reach by. Writes still go to the drop key.
 
 ## [0.1.22] - 2026-11-10
 
 ### Changed
-- The operators the platform seeds are readable platform configuration (BUG-057): their input form, wiring and description are kept in the open, and their title alone is sealed. A reader that can't open the title is shown the title of the operator's definition in the platform's catalogue. A row sealed before this moves into the open on its next write. A person's own operator is unchanged and stays sealed, since its wiring may name a private server. On the release candidate, which holds none of production's keys, the seeder converges a copied operator it can't seal with nothing sealed, instead of failing, so staging shows every operator's form.
-- "Answer from my notes" and "Read an item" take a note, a text file, a PDF, a collection or a workspace (BUG-052): the field names those types, so the picker offers single items as well as collections.
+- The operators the platform seeds are readable platform configuration: their input form, wiring and description are kept in the open, and their title alone is sealed. A reader that can't open the title is shown the title of the operator's definition in the platform's catalogue. A row sealed before this moves into the open on its next write. A person's own operator is unchanged and stays sealed, since its wiring may name a private server. On the release candidate, which holds none of production's keys, the seeder converges a copied operator it can't seal with nothing sealed, instead of failing, so staging shows every operator's form.
+- "Answer from my notes" and "Read an item" take a note, a text file, a PDF, a collection or a workspace: the field names those types, so the picker offers single items as well as collections.
 
 ### Fixed
-- A server error reaches the web app as itself, not as a CORS failure (BUG-056): the catch-all handler answers outside the CORS middleware, so it now adds the CORS headers for an allowed origin itself. A refusal to seal (Mantle never writes plaintext) is a 503 that says the collection's key isn't available on this server, not a bare 500.
+- A server error reaches the web app as itself, not as a CORS failure: the catch-all handler answers outside the CORS middleware, so it now adds the CORS headers for an allowed origin itself. A refusal to seal (Mantle never writes plaintext) is a 503 that says the collection's key isn't available on this server, not a bare 500.
 
 ## [0.1.21] - 2026-11-10
 
 ### Changed
-- "Answer from my notes" is served by Sage's grounded `ask` and answers from the item linked to it (BUG-052): inside a workflow a run's grant reaches what it lists and never a search across everything, and Lumen could not reach Sage for its retrieval (one hop). It takes `question` and `evidence`; a step made earlier with `input` still runs. An operator may now declare its own argument mapping.
+- "Answer from my notes" is served by Sage's grounded `ask` and answers from the item linked to it: inside a workflow a run's grant reaches what it lists and never a search across everything, and Lumen could not reach Sage for its retrieval (one hop). It takes `question` and `evidence`; a step made earlier with `input` still runs. An operator may now declare its own argument mapping.
 
 ## [0.1.20] - 2026-11-10
 
 ### Fixed
-- A list of artifacts answers when one of its bodies cannot be opened by the reader (BUG-051): `GET /artifacts/visible` failed whole (500) for a persona's delegation, which opens no person's content key, when one listed artifact's stored body could not be decrypted for it. A page drops that body from its row, as the boundary does for every list; a single read still refuses.
+- A list of artifacts answers when one of its bodies cannot be opened by the reader: `GET /artifacts/visible` failed whole (500) for a persona's delegation, which opens no person's content key, when one listed artifact's stored body could not be decrypted for it. A page drops that body from its row, as the boundary does for every list; a single read still refuses.
 
 ### Added
 - A platform operator, "Read an item" (Sage, `get_artifact`): one item, named by a link. A scheduled workflow can read with Sage, since a timer's grant reaches the items it lists and no listing.
@@ -356,7 +373,7 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 ## [0.1.19] - 2026-11-10
 
 ### Fixed
-- A timer's firing runs and is recorded (BUG-041). Crystal's gate asks `GET /grants/my-access` before running a timer's target, and a timer's job delegation could not reach that route, so every firing failed "upstream 403 from /grants/my-access"; it now may, and `check_access` still answers only within the timer's reach. Writing the run back to the timer was refused too: the seal asked for a key without naming the row, so a writer given no key could not fall back to the collection's drop key. It now names the row, as a read does.
+- A timer's firing runs and is recorded. Crystal's gate asks `GET /grants/my-access` before running a timer's target, and a timer's job delegation could not reach that route, so every firing failed "upstream 403 from /grants/my-access"; it now may, and `check_access` still answers only within the timer's reach. Writing the run back to the timer was refused too: the seal asked for a key without naming the row, so a writer given no key could not fall back to the collection's drop key. It now names the row, as a read does.
 
 ## [0.1.18] - 2026-11-10
 
@@ -371,12 +388,12 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 ## [0.1.16] - 2026-11-10
 
 ### Added
-- A delegation that carries Origin's `job_reach` (a timer's, BUG-024 and BUG-035) reaches only those ids and what they contain, along edges that conduct the action, for create, read, update, invoke and add, and never past what the person holds; and only on routes that name the artifact they touch (`JOB_REACH_ROUTES`). It creates nothing at the top level and archives or restores nothing. A timer's own Lumen delegation may update what it reaches: the timer's state.
+- A delegation that carries Origin's `job_reach` (a timer's) reaches only those ids and what they contain, along edges that conduct the action, for create, read, update, invoke and add, and never past what the person holds; and only on routes that name the artifact they touch (`JOB_REACH_ROUTES`). It creates nothing at the top level and archives or restores nothing. A timer's own Lumen delegation may update what it reaches: the timer's state.
 
 ## [0.1.15] - 2026-11-10
 
 ### Fixed
-- An edit never puts an artifact back in a container it was removed from (BUG-034). Every write re-placed the row's home membership when its edge was missing, so an artifact removed from its home and still held elsewhere came back there on its next edit (through the edit itself, and through the prior version's snapshot). A row now places a membership only when it is new to its lineage's collection, or names a new one; the home (`collection_id`, its creation edge at Origin) is kept for authority.
+- An edit never puts an artifact back in a container it was removed from. Every write re-placed the row's home membership when its edge was missing, so an artifact removed from its home and still held elsewhere came back there on its next edit (through the edit itself, and through the prior version's snapshot). A row now places a membership only when it is new to its lineage's collection, or names a new one; the home (`collection_id`, its creation edge at Origin) is kept for authority.
 
 ### Changed
 - The personas the app now calls directly (FR-006) are narrow audiences here too (`DEFAULT_NARROW_AUDIENCES`): each `persona:<name>` scope reaches the platform operators' verdict alone. A persona's own server delegation reaches what its code calls: Aria, Astra and Ophan the operators' verdict, Seraph an artifact and a container's children. Seraph's archive is the person's, never its own delegation's: no write.
@@ -389,12 +406,12 @@ All notable changes to `agience-mantle` are recorded here. The format follows
 ## [0.1.13] - 2026-11-10
 
 ### Fixed
-- Persona tool calls through Crystal work again (BUG-030). Crystal's operator gate asks `GET /artifacts/platform-operators` before every persona tool call, with the delegation the app sends the persona (narrowed to that persona, or to Crystal), and Mantle refused that delegation on every route ("this delegation's scope does not reach this route"); the gate failed closed and every call answered 503, a Timer's arm among them. Each `persona:*` scope now reaches that one read: the verdict of which operators the caller may invoke, never content and no write, as `ember:read` reaches its own verdict.
+- Persona tool calls through Crystal work again. Crystal's operator gate asks `GET /artifacts/platform-operators` before every persona tool call, with the delegation the app sends the persona (narrowed to that persona, or to Crystal), and Mantle refused that delegation on every route ("this delegation's scope does not reach this route"); the gate failed closed and every call answered 503, a Timer's arm among them. Each `persona:*` scope now reaches that one read: the verdict of which operators the caller may invoke, never content and no write, as `ember:read` reaches its own verdict.
 
 ## [0.1.12] - 2026-11-09
 
 ### Fixed
-- A person granted create on a shared workspace creates in the collections it holds (BUG-015). `POST /artifacts` with a `container_id` authorized the caller against a grant on that container alone, so a Collaborator on a shared workspace was refused with a 404 "Workspace not found" creating in its Backlog collection. The create now asks the light cone (`dependencies.check_access`, Create or else Add), as every read and update does; an in-process writer with no caller keeps asking the container's own grant. A reader of the workspace is still refused.
+- A person granted create on a shared workspace creates in the collections it holds. `POST /artifacts` with a `container_id` authorized the caller against a grant on that container alone, so a Collaborator on a shared workspace was refused with a 404 "Workspace not found" creating in its Backlog collection. The create now asks the light cone (`dependencies.check_access`, Create or else Add), as every read and update does; an in-process writer with no caller keeps asking the container's own grant. A reader of the workspace is still refused.
 - Four lint issues in packaging and tests (an unused-placeholder f-string, a joined import, a lambda, an ambiguous name).
 
 ### Added

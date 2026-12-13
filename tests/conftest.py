@@ -341,6 +341,9 @@ def override_dependencies():
     app.dependency_overrides[get_person] = _person
     app.dependency_overrides[get_end_user_claims] = _user_claims
     app.dependency_overrides[get_store_db] = _store_db
+    # Each test's store is new, so no account is made in it yet (`account_made`).
+    from mantle.services.seed_provisioning import user_provisioning
+    user_provisioning._made.clear()
 
     yield
     app.dependency_overrides.clear()

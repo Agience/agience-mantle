@@ -1,7 +1,7 @@
 """The platform's own operators are granted artifacts: seeded in a collection, owned by the platform
 operator, and granted to every account one operator at a time — invoke and read, nothing more.
 
-2026-10-21 (John): tools should carry grants; "we may not want everyone to be able to send email, or
+Tools should carry grants; "we may not want everyone to be able to send email, or
 someone else might provide a send email tool, and connect it to their own server/host." The workflow
 builder offered every persona tool to everyone.
 """
@@ -94,7 +94,7 @@ async def test_the_platform_names_its_operators_and_which_the_caller_may_invoke(
 
 
 async def test_the_platform_search_is_named_only_to_a_caller_who_may_run_it(db):
-    """B-580: a client runs the named Search by its `invoke` op; one named to a caller who may not
+    """A client runs the named Search by its `invoke` op; one named to a caller who may not
     invoke it answered 404 on every search. Unnamed, the client recalls instead."""
     from mantle.routers import artifacts_router as artifacts
     P.ensure_platform_operators(db)

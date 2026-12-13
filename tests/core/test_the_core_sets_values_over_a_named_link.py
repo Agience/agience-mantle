@@ -76,13 +76,13 @@ def _link(client, src, label, dst):
 def test_a_numbered_container_numbers_each_item_made_in_it_or_below_it(world):
     client, _, core = world
     ws = _make(client, "text/markdown", {"title": "Board"})["id"]
-    counter = _make(client, NUMBERS, {"prefix": "B", "width": 3, "last": 0}, parent=ws)["id"]
+    counter = _make(client, NUMBERS, {"prefix": "W", "width": 3, "last": 0}, parent=ws)["id"]
     _link(client, ws, "numbered_by", counter)
     first = _make(client, ITEM, {"title": "one", "number": 99}, parent=ws)
     shelf = _make(client, "text/markdown", {"title": "shelf"}, parent=ws)["id"]
     second = _make(client, ITEM, {"title": "two"}, parent=shelf)
-    assert (first["context"]["number"], first["context"]["key"]) == (1, "B-001")
-    assert (second["context"]["number"], second["context"]["key"]) == (2, "B-002")
+    assert (first["context"]["number"], first["context"]["key"]) == (1, "W-001")
+    assert (second["context"]["number"], second["context"]["key"]) == (2, "W-002")
     assert client.get(f"/core/nodes/{counter}").json()["context"]["last"] == 2
 
 

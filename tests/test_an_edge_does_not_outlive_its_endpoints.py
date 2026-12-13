@@ -1,6 +1,6 @@
 """An edge publishes only if BOTH its endpoints do.
 
-Why this test exists [John's ruling, 2026-08-25]. `sync.py`'s leaf assembly filtered VERTICES by
+Why this test exists. `sync.py`'s leaf assembly filtered VERTICES by
 `_is_replicated` and shipped EDGES unconditionally. Excluding a content type therefore sent the edge
 and withheld its vertex, and the peer ended up holding a membership edge to an artifact that is not
 there — which is exactly `contains_edges_to_missing_vertex`, the invariant

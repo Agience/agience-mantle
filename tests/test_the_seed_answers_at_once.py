@@ -1,6 +1,6 @@
 """`POST /system/seed` answers 202 at once and the seed runs on; `GET /system/seed/{run_id}` follows it.
 
-BUG-122 (2026-11-16): on a fresh store the first seed ran past 30 s with no answer at all.
+On a fresh store the first seed ran past 30 s with no answer at all.
 """
 from __future__ import annotations
 

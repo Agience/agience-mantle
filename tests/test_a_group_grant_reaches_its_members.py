@@ -1,4 +1,4 @@
-"""A grant can name a provider group as its grantee (B-4602). A trusted issuer's token carries a
+"""A grant can name a provider group as its grantee. A trusted issuer's token carries a
 `groups` claim; each name in it, within the issuer's tenant, is a group id (`db.group_claims`), and
 the token's groups are recorded until it expires. A member reaches what the group's grants allow,
 by their actions, in `check_access`, in the light cone and in the key oracle. Someone the provider

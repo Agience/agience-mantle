@@ -78,3 +78,21 @@ async def test_created_order_needs_a_content_type(db):
         await artifacts.list_visible(content_type=None, action="read", order="created", limit=10,
                                      offset=0, auth=_auth(USER), store_db=db)
     assert refused.value.status_code == 400
+
+
+def test_the_inbox_is_read_from_what_the_person_made_not_from_every_workspace_they_reach(db, monkeypatch):
+    """B-7883: on the prod-sized account the owner's Inbox was found by reading every workspace in
+    their reach, about 5,000, which held every other request on the node for seconds. The Inbox
+    is read from what they made: a workspace they reach and did not make is never read."""
+    shared = []
+    for i in range(3):
+        w = _make(db, OTHER, "Team %d" % i)
+        with acting_as(OTHER, principal_type="user"):
+            _, token = grant_service.create_invite(db, user_id=OTHER, resource_id=w, role="viewer")
+        grant_service.claim_invite(db, USER, token, "")
+        shared.append(w)
+    own = _make(db, USER, "Inbox")
+    _make(db, USER, "Projects")
+    monkeypatch.setattr(ws, "list_workspaces", lambda *a, **k: pytest.fail("read every workspace"))
+    assert up.inbox_of(db, USER) == own
+    assert up.inbox_of(db, "u-nobody") is None

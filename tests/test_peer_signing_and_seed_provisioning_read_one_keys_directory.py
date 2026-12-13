@@ -64,7 +64,7 @@ def test_seed_file_templates_and_the_authority_manifest_read_the_same_directory(
 def test_an_instance_uuid_that_does_not_read_is_never_replaced(unset_keys_dir, monkeypatch):
     """Every platform id derives from the namespace, so a read that fails (text that is not a
     UUID, or an OS error such as running out of file handles) is refused and the file kept: a new
-    namespace would move the system principal, and every type definition with it (B-7080)."""
+    namespace would move the system principal, and every type definition with it."""
     import errno
     import os
     import pathlib

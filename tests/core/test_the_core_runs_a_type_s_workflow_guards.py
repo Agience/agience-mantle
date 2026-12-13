@@ -1,6 +1,6 @@
 """A type's workflow guards its state on the core as on /artifacts (`services.workflow`): a new one
 starts in the initial state, a move is a declared transition whose guard holds, and a refused move
-answers the guard's reason and writes nothing (B-6905: the core's writes skipped every guard)."""
+answers the guard's reason and writes nothing (the core's writes skipped every guard)."""
 from __future__ import annotations
 
 import os

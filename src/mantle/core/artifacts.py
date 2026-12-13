@@ -18,12 +18,14 @@ from typing import Any, Dict, List, Optional
 from fastapi import HTTPException
 
 from mantle.core.service import NotFound, Session, Stale
+from mantle.search.field_filters import QueryFilterError
 from mantle.services.artifact_identity import derive_artifact_id
 from mantle.db.constants import STATE_ARCHIVED, STATE_LIVE
 
 #: The MCP tools the core answers; every other tool stays on the current store.
 TOOLS = frozenset({"get_artifact", "get_children", "create_artifact", "update_artifact",
-                   "delete_artifact", "list_artifacts", "recall", "list_links", "remove_links"})
+                   "delete_artifact", "list_artifacts", "search", "list_links", "remove_links",
+                   "append_to_artifact"})
 
 
 
@@ -60,6 +62,26 @@ def as_artifact(node: Dict[str, Any], container_id: Optional[str] = None) -> Dic
     }
 
 
+def _result(s: Session, node: Dict[str, Any]) -> Dict[str, Any]:
+    """One search result, ready for an agent's context: the artifact's text, type, the collection
+    it was made in when the reader may read that collection, who made it and when it last changed."""
+    ctx = node.get("context") or {}
+    content = node.get("content")
+    made_in = next((e.src for e in s.core.store.parents(node["id"]) if e.origin), None)
+    return {
+        "id": node["id"],
+        "title": ctx.get("title") if isinstance(ctx.get("title"), str) else None,
+        "content_type": node.get("content_type"),
+        "text": "" if content is None else content if isinstance(content, str) else json.dumps(content),
+        "collection_id": made_in if made_in and s.reach.can(made_in, "read") else None,
+        "created_by": node.get("created_by") or None,
+        "modified_time": _iso(node["updated_at"]),
+        "score": node.get("covers") or 0,
+        **({"distance": node["distance"], "embedding": node["embedding"]}
+           if "embedding" in node else {}),
+    }
+
+
 def _found(fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
@@ -82,6 +104,21 @@ def _made(fn, *args):
         raise HTTPException(422, str(exc)) from None
 
 
+def _vectors(args: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    """The call's supplied vector, in the shape `Session.create`, `update` and `search` take."""
+    if args.get("vector") is None:
+        return None
+    from mantle.api.vectors import VectorIngressError
+    from mantle.core.vectors import checked
+    given = [{"values": args["vector"], "space_id": args.get("space_id"),
+              "model_id": args.get("model_id")}]
+    try:
+        checked(given)
+    except VectorIngressError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return given
+
+
 def call(s: Session, name: str, args: Dict[str, Any]) -> Any:
     """Answer the MCP tool ``name`` with ``args`` from the core, as `/artifacts` would."""
     if name == "list_artifacts":
@@ -89,16 +126,16 @@ def call(s: Session, name: str, args: Dict[str, Any]) -> Any:
         kinds = [kinds] if isinstance(kinds, str) else list(kinds or [])
         nodes = (s.visible(kinds, action=args.get("action") or "read") if kinds else s.roots())
         return _page([as_artifact(n) for n in nodes], args)
-    if name == "recall":
-        text = str(args.get("query_text") or args.get("query") or "")
-        start = max(0, int(args.get("from_", args.get("from", 0)) or 0))
-        size = max(1, min(int(args.get("size", 20) or 20), 200))
-        found = s.search(text, limit=start + size)[start:]
-        hits = [{"id": n["id"], "root_id": n["id"], "version_id": n["version"],
-                 "score": float(n.get("covers") or 0), "collection_id": None} for n in found]
-        return {"hits": hits, "total": len(hits), "query_text": text, "ordering": "coverage",
-                "applied_filters": [], "corrections": [], "from_": start, "size": size,
-                "artifacts": [as_artifact(n) for n in found]}
+    if name == "search":
+        size = max(1, min(int(args.get("size", 10) or 10), 50))
+        given = _vectors(args)
+        try:
+            found = s.search(str(args["query"]), limit=size,
+                             vector=given[0]["values"] if given else None,
+                             space_id=given[0]["space_id"] if given else None)
+        except QueryFilterError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {"results": [_result(s, n) for n in found], "total": len(found)}
     if name == "list_links":
         rel = args.get("relationship")
         links = [dict(as_artifact(k), relationship=k["relationship"], direction=k["direction"])
@@ -144,22 +181,24 @@ def call(s: Session, name: str, args: Dict[str, Any]) -> Any:
         nid = (derive_artifact_id(s.principal, str(args["identity"]))
                if args.get("identity") else None)
         if nid and s.core.store.node(nid) is not None:
-            made = _found(s.update, nid, content=args.get("content"),
-                          context=ctx if "context" in args or args.get("name") else None)
+            made = _found(lambda: s.update(nid, content=args.get("content"), vectors=_vectors(args),
+                         context=ctx if "context" in args or args.get("name") else None))
         else:
-            made = _found(s.create, content_type=args.get("content_type") or "text/markdown",
-                          context=ctx, content=args.get("content"),
-                          parent=args.get("container_id") or None, node_id=nid)
+            made = _found(lambda: s.create(
+                content_type=args.get("content_type") or "text/markdown", context=ctx,
+                content=args.get("content"), parent=args.get("container_id") or None,
+                node_id=nid, vectors=_vectors(args)))
         return as_artifact(made, args.get("container_id"))
     if name == "update_artifact":
         aid = args["artifact_id"]
         state = args.get("state")
         tag = args.get("if_match")
-        changes = "context" in args or "content" in args
+        changes = "context" in args or "content" in args or args.get("vector") is not None
         try:
-            node = (_found(s.update, aid, context=_context(args["context"]) if "context" in args
-                           else None, content=args.get("content"),
-                           if_match=tag.strip('"') if isinstance(tag, str) else None)
+            node = (_found(lambda: s.update(
+                aid, context=_context(args["context"]) if "context" in args else None,
+                content=args.get("content"), vectors=_vectors(args),
+                if_match=tag.strip('"') if isinstance(tag, str) else None))
                     if changes else None)
         except Stale as exc:
             current = as_artifact(_found(s.read, aid))
@@ -172,6 +211,18 @@ def call(s: Session, name: str, args: Dict[str, Any]) -> Any:
             kept = s.core.store.kept_among([aid])
             node = _found(s.unarchive if kept else s.untrash, aid)
         return as_artifact(node or _found(s.read, aid))
+    if name == "append_to_artifact":
+        aid = args["artifact_id"]
+        out: Dict[str, Any] = {"id": aid}
+        if args.get("text") is not None:
+            from mantle.core.service import StreamFinal
+            try:
+                out = _found(s.append, aid, str(args["text"]))
+            except StreamFinal:
+                raise HTTPException(409, "the artifact is finalised; it takes no appends") from None
+        if args.get("finalise") is True:
+            out = {**out, **_found(s.finalise, aid)}
+        return out
     if name == "delete_artifact":
         _found(s.delete, args["artifact_id"])
         return {"id": args["artifact_id"], "deleted": True}

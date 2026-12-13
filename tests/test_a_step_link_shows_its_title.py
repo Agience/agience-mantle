@@ -1,6 +1,6 @@
 """A workflow's step links are listed with the name a person knows them by: each linked artifact
 comes back with its context, title included, to a reader who may read it. A persona's narrowed
-delegation reads no sealed field, so to it the same links come back untitled (BUG-053).
+delegation reads no sealed field, so to it the same links come back untitled.
 """
 from __future__ import annotations
 
@@ -80,7 +80,7 @@ async def test_lumen_s_delegation_lists_the_step_links_without_their_sealed_titl
 
 async def test_a_narrowed_list_of_sealed_rows_logs_no_warning(db, caplog):
     """Each sealed row a narrowed delegation lists is refused its key once, at debug: no warning
-    per row per key candidate (B-507)."""
+    per row per key candidate."""
     import logging
 
     from mantle.services.acting_principal import acting_as

@@ -1,4 +1,4 @@
-"""A request on the owner's node pulls only its routed regions and ranks the set the origin ranks (B-1088).
+"""A request on the owner's node pulls only its routed regions and ranks the set the origin ranks.
 
 A seeded world on an origin node: six anchors, the owner's two collections and another
 principal's collection, each spread over every anchor's cell, published as one signed shard per

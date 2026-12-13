@@ -150,7 +150,7 @@ The token's `subject` is the principal, and an artifact made with no container i
 the one grant on it, which is why the next call can find it.
 
 **Send `content_type`.** Omitted, it is `text/markdown`, so anything else stored without it comes
-back as markdown and every `type:` filter that would have found it misses.
+back as markdown.
 
 **Send `identity` for anything you will store more than once.** It names the *thing* the artifact is
 of — `file:/repo/README.md`, `session:7c7bcb7b` — and the artifact's id is derived from it
@@ -182,22 +182,23 @@ place rather than filing a second member.
 curl -s http://localhost:8081/mcp \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"recall",
-       "arguments":{"query_text":"kickoff"}}}'
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search",
+       "arguments":{"query":"kickoff"}}}'
 ```
 
 <!-- quickstart: output -->
 ```json
 {"jsonrpc":"2.0","id":2,"result":{"structuredContent":{
-  "hits":[{"id":"df65a79f-1a57-4a5b-b10d-62f4032557fc","score":1.0,
-           "root_id":"df65a79f-1a57-4a5b-b10d-62f4032557fc","collection_id":null}],
-  "total":1,"ordering":"coverage","applied_filters":[],"corrections":[],
-  "query_text":"kickoff","size":20,"from_":0}}}
+  "results":[{"id":"df65a79f-1a57-4a5b-b10d-62f4032557fc","title":"Kickoff notes",
+              "content_type":"text/markdown",
+              "text":"We agreed to ship the encrypted lexical arm first.",
+              "collection_id":null,"score":1}],
+  "total":1}}}
 ```
 
-Results are under **`hits`**, and each hit's artifact, with its name and content, is under
-`artifacts` in the same order. `ordering: "coverage"` is the lexical match answering, and `score` is
-the count of the query's words the hit covers. A search reads an artifact's title, description and
+Each result carries the artifact's text, its type, the collection it was made in (when you may read
+that collection), who made it and when it last changed, best first; `score` is the count of the
+query's words the result covers. A search reads an artifact's title, description and
 tags, not its content. The create sent no `title` in its `context` JSON, so the artifact is titled
 by its `name`.
 

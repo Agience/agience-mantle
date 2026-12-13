@@ -1,7 +1,7 @@
 """The mesh runs over a directory when one is named, with no S3 anywhere.
 
-RULING 1, STEP 2 — PLANE [John, 2026-08-26: *"'BACKUP' is not a thing… make the peering work,
-seamless"*, decomposed **TRUST → PLANE → SWEEP**].
+RULING 1, STEP 2 — PLANE [backup is not a thing of its own: peering works, seamlessly;
+decomposed **TRUST → PLANE → SWEEP**].
 
 Peering as built required S3, which is why the ruling was hard to honour. `mantle_common.sh` says
 it outright — *"the mesh plane IS the durable content tier — there is no separate mesh bucket"* — and

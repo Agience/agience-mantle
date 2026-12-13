@@ -1,4 +1,4 @@
-"""A run whose grant lists a collection lists it and reads the notes it holds (BUG-052).
+"""A run whose grant lists a collection lists it and reads the notes it holds.
 
 2026-11-11, production 2026.11.24: with a single note as evidence the run answered from it, and
 with the note's collection as evidence it answered "no grounded evidence". The run's job delegation

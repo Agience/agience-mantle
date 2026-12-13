@@ -1,4 +1,4 @@
-"""Recall has no top-k: the beacon cut alone decides how many answers there are (B-1086).
+"""Recall has no top-k: the beacon cut alone decides how many answers there are.
 
 A seeded world: one collection of two hundred artifacts in one anchor cell. Three of them lie
 close around one direction; the other hundred and ninety-seven are spread at random. A query

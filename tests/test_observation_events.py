@@ -70,13 +70,24 @@ def test_an_unprovisioned_principal_records_nothing(monkeypatch):
 
 # ── 1. no body, ever ────────────────────────────────────────────────────────────────────
 
-def test_a_descriptor_drops_the_body_it_was_handed():
-    """`recall` hits carry `content`. The descriptor built from one must not."""
+def test_a_descriptor_drops_the_body_and_the_sealed_title_it_was_handed():
+    """A `search` result carries its text and title, both sealed at rest. The descriptor built from
+    one carries neither: id, score, content type and collection only."""
     out = observation.descriptors([
-        {"id": "a1", "score": 3.0, "title": "T", "content": "PLAINTEXT",
-         "content_encrypted": "CIPHERTEXT"},
+        {"id": "a1", "score": 3.0, "title": "SEALED TITLE", "text": "PLAINTEXT",
+         "content": "PLAINTEXT", "content_encrypted": "CIPHERTEXT",
+         "content_type": "text/plain", "collection_id": "c1"},
     ])
-    assert out == [{"id": "a1", "score": 3.0, "title": "T"}]
+    assert out == [{"id": "a1", "score": 3.0, "content_type": "text/plain", "collection_id": "c1"}]
+
+
+def test_a_search_s_observed_event_holds_no_title(captured):
+    observation.record_observation(
+        store_db=None, principal_id="p1", tool="search", query_text="q",
+        hits=[{"id": "a1", "score": 1.0, "title": "SEALED TITLE", "content_type": "text/plain"}])
+    (event,) = captured
+    assert "SEALED TITLE" not in repr(event.payload)
+    assert event.payload["artifacts"] == [{"id": "a1", "score": 1.0, "content_type": "text/plain"}]
 
 
 def test_the_published_payload_carries_no_body_anywhere(captured):
@@ -180,7 +191,7 @@ def test_the_emit_names_every_declared_tool_on_the_current_store_by_covering_the
     each tool the current store answers, and none the core answers."""
     from mantle.core import artifacts as core_artifacts
 
-    assert len(mcp_router._TOOLS_BY_NAME) == 17, "tool count changed — re-check the funnel claim"
+    assert len(mcp_router._TOOLS_BY_NAME) == 20, "tool count changed — re-check the funnel claim"
     assert set(core_artifacts.TOOLS) <= set(mcp_router._TOOLS_BY_NAME)
     for tool in set(mcp_router._TOOLS_BY_NAME) - set(core_artifacts.TOOLS):
         assert f'name == "{tool}"' in _SRC or f"name == '{tool}'" in _SRC, \
@@ -190,7 +201,7 @@ def test_the_emit_names_every_declared_tool_on_the_current_store_by_covering_the
 
 
 @pytest.mark.parametrize("shape,expected", [
-    ({"hits": [{"id": "a"}]}, [{"id": "a"}]),          # recall
+    ({"results": [{"id": "a"}]}, [{"id": "a"}]),       # search
     ({"result": [{"id": "b"}]}, [{"id": "b"}]),        # list envelope
     ([{"id": "c"}], [{"id": "c"}]),                    # bare list
     ({"id": "d"}, [{"id": "d"}]),                      # a single artifact
@@ -203,4 +214,4 @@ def test_results_are_read_out_of_each_tools_own_shape(shape, expected):
 def test_only_recall_carries_a_question():
     """The others are addressed by id. An entry here that named one of them would put an
     argument in the `query` field that was never a query."""
-    assert mcp_router._QUERY_ARG == {"recall": "query_text"}
+    assert mcp_router._QUERY_ARG == {"search": "query"}

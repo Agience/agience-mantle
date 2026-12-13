@@ -1,6 +1,6 @@
 """A person granted create on a shared workspace creates in the collections it holds.
 
-BUG-015, 2026-11-10: a Collaborator on a shared workspace was refused (404 "Workspace not found")
+A Collaborator on a shared workspace was refused (404 "Workspace not found")
 creating in the workspace's Backlog collection: the create asked for a grant on the collection
 itself and never walked up to the workspace, as every read and update does
 (`dependencies.check_access`). A person whose grant does not reach create is still refused.

@@ -1,9 +1,11 @@
-"""A workflow ``stays`` rule writes its fields on an artifact that has stayed in a state for a time.
+"""A workflow ``stays`` rule writes its fields on an artifact that has stayed in a state, unchanged,
+for a time.
 
-The test type's rule marks a ticket ``aged`` once it has been open 60 seconds. The clock the
-workflow reads is the test's own, and the rule runs from the queue's lease sweep, as on a node.
-It writes once per entry into the state, and again after the ticket leaves and comes back. A
-ticket already open when the type takes the rule is armed from that moment. Runs on a real node:
+The test type's rule marks a ticket ``aged`` once it has been open 60 seconds with no write. The
+clock the workflow reads is the test's own, and the rule runs from the queue's lease sweep, as on a
+node. It writes once per stay: again after a write in the state, or after the ticket leaves and
+comes back, each once 60 quiet seconds have passed. A ticket already open when the type takes the
+rule is armed from that moment. Runs on a real node:
 real store, real light cone, real sealing."""
 from __future__ import annotations
 
@@ -115,7 +117,7 @@ def test_a_stays_rule_is_checked():
         "a stays rule alone needs no state that closes"
 
 
-async def test_the_field_is_set_once_it_has_stayed_and_not_before_nor_twice(db, clock):
+async def test_the_field_is_set_once_it_has_stayed_and_not_before_nor_twice_for_one_stay(db, clock):
     space = _space(db)
     t = await _create(db, space)
 
@@ -128,10 +130,17 @@ async def test_the_field_is_set_once_it_has_stayed_and_not_before_nor_twice(db, 
     assert _ctx(db, t).get("aged") == "yes"
     assert _ctx(db, t).get("status") == "open"
 
-    await _update(db, t, status="open")          # clears aged, stays open
     clock.t += 3600
     _sweep(db)
-    assert "aged" not in _ctx(db, t), "written twice for one stay in the state"
+    assert _ctx(db, t).get("aged") == "yes"
+
+    await _update(db, t, status="open")          # clears aged, stays open: a new stay
+    clock.t += 59
+    _sweep(db)
+    assert "aged" not in _ctx(db, t), "the stay counted from before the last write"
+    clock.t += 1
+    _sweep(db)
+    assert _ctx(db, t).get("aged") == "yes", "not written after 60 quiet seconds since the write"
 
 
 async def test_it_is_set_again_after_the_artifact_leaves_the_state_and_comes_back(db, clock):
@@ -173,9 +182,3 @@ async def test_a_ticket_already_in_the_state_when_the_rule_comes_is_armed_from_t
     clock.t += 1
     _sweep(db)
     assert _ctx(db, t).get("aged") == "yes"
-
-    await _update(db, t, status="open")
-    type_offers._arm_stays(db, [TICKET])
-    clock.t += 3600
-    _sweep(db)
-    assert "aged" not in _ctx(db, t), "a later load armed a rule already written for this stay"

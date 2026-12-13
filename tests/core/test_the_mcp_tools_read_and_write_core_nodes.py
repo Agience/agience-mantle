@@ -166,9 +166,9 @@ def test_what_a_client_writes_it_finds_lists_and_unlinks_on_the_core(world):
     key(None)                                     # list and recall answer the person's whole reach
     made = _call(client, "create_artifact", {"container_id": ids["board"], "content_type": NOTE,
                                              "context": {"title": "Quasar lantern"}})["structuredContent"]
-    found = _call(client, "recall", {"query_text": "quasar"})["structuredContent"]
-    assert [h["root_id"] for h in found["hits"]] == [made["id"]]
-    assert found["artifacts"][0]["name"] == "Quasar lantern"
+    found = _call(client, "search", {"query": "quasar"})["structuredContent"]
+    assert [r["id"] for r in found["results"]] == [made["id"]]
+    assert found["results"][0]["title"] == "Quasar lantern"
     listed = _call(client, "list_artifacts", {"content_type": NOTE})["structuredContent"]
     assert [i["id"] for i in listed["items"]] == [made["id"]]
     _call(client, "create_artifact", {"container_id": made["id"], "source_artifact_id": ids["ticket"],
@@ -207,3 +207,18 @@ def test_a_create_naming_an_identity_again_writes_the_one_artifact_it_made(world
     page = _call(client, "get_children", {"artifact_id": ids["ticket"]})["structuredContent"]
     assert [i["id"] for i in page["items"]] == [first["id"]]
     assert core.session("ann").read(first["id"])["content"] == "second"
+
+
+def test_a_key_appends_to_a_note_and_finalises_it_on_the_core(world):
+    client, _, core, ids = world
+    for text in ("opening remarks", "closing remarks"):
+        added = _call(client, "append_to_artifact", {"artifact_id": ids["ticket"], "text": text})
+        assert added.get("isError") is not True, added
+    done = _call(client, "append_to_artifact", {"artifact_id": ids["ticket"],
+                                                "finalise": True})["structuredContent"]
+    assert (done["stream"]["state"], done["stream"]["segments"]) == ("final", 2)
+    assert core.session("ann").read(ids["ticket"])["content"] == "opening remarks\nclosing remarks"
+    late = _call(client, "append_to_artifact", {"artifact_id": ids["ticket"], "text": "late"})
+    assert late["isError"] is True and late["content"][0]["text"].startswith("409")
+    outside = _call(client, "append_to_artifact", {"artifact_id": ids["other"], "text": "x"})
+    assert outside["isError"] is True, "a key appends only within its reach"

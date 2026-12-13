@@ -54,7 +54,7 @@ def _on_shelf(db, root):
 
 
 def test_an_adopt_that_changes_reach_while_another_write_lands_is_written(db, monkeypatch):
-    col, provider, items = _imported(db, ["BUG-3: one", "BUG-12: two", "TASK-4: theirs"])
+    col, provider, items = _imported(db, ["ISSUE-3: one", "ISSUE-12: two", "TASK-4: theirs"])
     db.artifacts.put_artifact({"id": SHELF, "state": "live"})
     _files_each_update_on_a_shelf(monkeypatch, db)
     origin = _install(OriginWithAWriterMeanwhile(db, lambda n: db.artifacts.put_artifact(
@@ -65,10 +65,10 @@ def test_an_adopt_that_changes_reach_while_another_write_lands_is_written(db, mo
         report = on_create.adopt(db, provider, col, PATTERN, dry_run=False)
 
     assert db.artifacts.get_artifact("plain-1"), "the other writer landed during the ask"
-    assert sorted(c["key"] for c in report["changes"]) == ["BUG-12", "BUG-3"]
+    assert sorted(c["key"] for c in report["changes"]) == ["ISSUE-12", "ISSUE-3"]
     one, two = _ctx(db, items[0].id), _ctx(db, items[1].id)
-    assert (one["number"], one["key"], one["title"]) == (3, "BUG-3", "one")
-    assert (two["number"], two["key"], two["title"]) == (12, "BUG-12", "two")
+    assert (one["number"], one["key"], one["title"]) == (3, "ISSUE-3", "one")
+    assert (two["number"], two["key"], two["title"]) == (12, "ISSUE-12", "two")
     assert "number" not in _ctx(db, items[2].id)
     assert _ctx(db, provider)["last"] == 12, "the counter moved once, with the numbers"
     assert _on_shelf(db, items[0].root_id) and _on_shelf(db, items[1].root_id)

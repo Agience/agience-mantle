@@ -31,7 +31,7 @@ def test_a_quiet_tree_moves_nothing():
 
 
 def test_a_probe_the_suite_writes_while_the_quiet_tree_check_runs_moves_nothing():
-    """B-6852: a probe written into tests/ by a race test on another worker made the quiet-tree check fail."""
+    """A probe written into tests/ by a race test on another worker made the quiet-tree check fail."""
     now = time.time()
     time.sleep(0.05)
     probe = pathlib.Path(__file__).parent / f"{race.PROBE}quiet_{_unique()}.py"
@@ -144,7 +144,7 @@ def test_both_outcomes_are_reported():
 def _unique() -> str:
     """A probe's own name. Concurrent dev_checks on the CI node run this file in one shared mantle
     tree, and a fixed name let one run's cleanup delete the probe another was about to collect
-    (B-4453: 'file or directory not found', exit 4)."""
+    ('file or directory not found', exit 4)."""
     import os
     import uuid
     return f"{os.getpid()}_{uuid.uuid4().hex[:8]}"

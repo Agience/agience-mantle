@@ -26,8 +26,15 @@ What the origin's lane carries, for the owner who enrolled the node:
 The home node's lane carries the rows of that lane it wrote itself, and the edges among them. The
 origin applies them as the owner's writes (`owners_writes`): a row the owner may update there, or a
 new row its owner created in a container where the owner may create. Anything else is refused and
-counted, and so is every grant: a grant takes effect only signed by the origin's authority key,
-which a home node does not hold, so the origin's grants stay as they are.
+counted, and so is every grant the home node wrote: a grant takes effect only signed by the origin's
+authority key, which a home node does not hold. A share or an invite the owner made on the home
+node is written there `pending` (`authority.signs_elsewhere`), and reaches the origin as a request
+(`signed_requests`): where the owner may administer its resource, the origin writes its own grant,
+active, narrowed to what the owner holds and naming the request it answers. A row has one writer, so
+the origin's grant is a row of its own; when it reaches the home node by the origin's lane, the home
+node marks its pending row `applied` (`settle_requests`). An invite crosses as its token hash and
+its target's digest, its address sealed under the home node's key, so the origin's answer is
+claimed there with the token the inviter was given, by the person the digest names.
 
 Grants on the origin's lane are signed as on the leaves (`sync._published`), and every lane is
 applied through `sync._apply_artifacts`, so an unsigned or altered grant is refused there as on any
@@ -259,6 +266,74 @@ def owners_writes(store, rows: List[Dict[str, Any]], owner: str) -> tuple:
     return kept + edges, refused
 
 
+def _answer_id(request_id: str) -> str:
+    """The id of the grant that answers pending grant `request_id`: the same on every round."""
+    import uuid
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "agience:pending-grant:" + request_id))
+
+
+def signed_requests(store, rows: List[Dict[str, Any]], owner: str) -> tuple:
+    """On the node that signs grants: each pending grant `owner` made on a home node, answered here
+    by a grant of this node's own when `owner` may administer its resource. `(rest, granted)`: the
+    rows left for `owners_writes`, and how many requests were granted this round.
+
+    The answer is active, narrowed to what `owner` holds here (`grant_service.clamp_grant_to_issuer`),
+    and names its request (`answers`). A request already answered, and one the home node has marked
+    applied, are settled and leave the lane quietly; one `owner` may not grant is left for
+    `owners_writes` to refuse."""
+    from mantle.db import access
+    from mantle.db import lattice_api as la
+    from mantle.entities.grant import Grant
+    from mantle.mesh.authority import confers_authority, signing_key
+    from mantle.services.grant_service import clamp_grant_to_issuer
+
+    if signing_key() is None:
+        return rows, 0
+    rest, granted = [], 0
+    for d in rows:
+        mine = (d.get("id") and confers_authority(d.get("content_type"))
+                and str(d.get("granted_by") or "") == owner)
+        if not mine or d.get("state") not in (Grant.STATE_PENDING, Grant.STATE_APPLIED):
+            rest.append(d)
+            continue
+        answer = _answer_id(str(d["id"]))
+        if d.get("state") == Grant.STATE_APPLIED or store.artifacts.get_artifact(answer) is not None:
+            continue
+        if not access.may(store, d.get("resource_id"), owner, "admin"):
+            rest.append(d)
+            continue
+        g = clamp_grant_to_issuer(access._DB(store), Grant.from_dict(d), owner)
+        g.id, g.state, g.answers = answer, Grant.STATE_ACTIVE, str(d["id"])
+        la.create_grant(store, g)
+        granted += 1
+    return rest, granted
+
+
+def settle_requests(store, rows: List[Dict[str, Any]]) -> int:
+    """On a home node: each pending grant it wrote that a grant in `rows` answers, marked
+    `applied` once that grant holds here (its signature verified on apply), in whatever state it
+    has reached: an answered invite claimed to its limit arrives revoked. Returns how many."""
+    from mantle.db import lattice_api as la
+    from mantle.entities.grant import Grant
+    from mantle.mesh import sync
+
+    me, settled = sync._origin_of(store), 0
+    for d in rows:
+        if not d.get("answers"):
+            continue
+        if store.artifacts.get_artifact(str(d.get("id") or "")) is None:
+            continue
+        mine = la.get_grant_by_id(store, str(d["answers"]))
+        if mine is None or mine.state != Grant.STATE_PENDING:
+            continue
+        if (store.artifacts.get_artifact(mine.id) or {}).get("_origin") != me:
+            continue
+        mine.state = Grant.STATE_APPLIED
+        la.update_grant(store, mine)
+        settled += 1
+    return settled
+
+
 def pull_lanes(store, identity: Optional[str] = None, plane=None) -> Dict[str, Any]:
     """Open each lane sealed to this node and apply it: the origin's as it is, a home node's as its
     owner's writes (`owners_writes`). No identity configured is no lane, not an error."""
@@ -286,14 +361,17 @@ def pull_lanes(store, identity: Optional[str] = None, plane=None) -> Dict[str, A
             raise LaneRefused("this node's identity does not open its lane from %s"
                               % reg["node"]) from None
         rows = [json.loads(line) for line in body.decode("utf-8").splitlines() if line.strip()]
-        refused = 0
+        refused, granted = 0, 0
         if not reg.get("upstream"):
+            rows, granted = signed_requests(store, rows, reg["owner"])
             rows, refused = owners_writes(store, rows, reg["owner"])
         stats: Dict[str, int] = {}
         applied = sync._apply_artifacts(store, rows, stats=stats) if rows else 0
         edges = sync._apply_edges(store, rows) if rows else 0
+        settled = settle_requests(store, rows) if reg.get("upstream") and rows else 0
         out[reg["node"]] = {"lane": "applied", "rows": len(rows), "applied": applied,
-                            "edges": edges, "refused": refused, **stats}
+                            "edges": edges, "refused": refused, "granted": granted,
+                            "settled": settled, **stats}
     return out
 
 

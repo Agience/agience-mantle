@@ -105,6 +105,22 @@ def read(s: Session, artifact_id: str) -> Dict[str, Any]:
     return {**doc, "child_count": count, "has_children": count > 0}
 
 
+def append(s: Session, artifact_id: str, text: str) -> Dict[str, Any]:
+    """`POST /artifacts/{id}/segments`: the segment goes onto the node itself (`Session.append`),
+    and the answer is the stream as it reads now, with the segment's number."""
+    from mantle.core.service import StreamFinal
+    try:
+        added = _found(s.append, artifact_id, text)
+    except StreamFinal:
+        raise HTTPException(409, "the stream is finalised; it takes no appends") from None
+    return {**read(s, artifact_id), "segment": added["segment"]}
+
+
+def finalise(s: Session, artifact_id: str) -> Dict[str, Any]:
+    """`POST /artifacts/{id}/finalise`, in its own shape: the id and `{state, segments, sha256}`."""
+    return _found(s.finalise, artifact_id)
+
+
 def children(s: Session, artifact_id: str, *, content_type: Optional[str], limit: int,
              cursor: Optional[str], archived: bool, links: Optional[str]) -> Dict[str, Any]:
     """`GET /artifacts/{id}/children`: its members, or with `links` its typed links out."""
@@ -137,6 +153,8 @@ def create(s: Session, body: Dict[str, Any]) -> Dict[str, Any]:
         ctx["title"] = body["name"]
     if body.get("description") and "description" not in ctx:
         ctx["description"] = body["description"]
+    if body.get("tags") and "tags" not in ctx:
+        ctx["tags"] = list(body["tags"])
     node = _found(s.create, content_type=body.get("content_type") or "text/markdown",
                   context=ctx, content=body.get("content"), parent=container,
                   before=body.get("before_id"))

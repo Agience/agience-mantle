@@ -1,6 +1,6 @@
 """The platform operators, provisioned on the operator's own credential against a real Origin app:
 the operators' collection comes into being at Origin before any creation edge from it is asked
-for, so Origin co-signs every edge. B-978, the home test node on rc.9: "Origin did not co-sign this
+for, so Origin co-signs every edge. Seen on a test node: "Origin did not co-sign this
 edge.add change: the collection is unknown to Origin's replica"."""
 from __future__ import annotations
 

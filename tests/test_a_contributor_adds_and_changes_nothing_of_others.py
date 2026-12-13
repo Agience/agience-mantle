@@ -70,7 +70,7 @@ async def _add(db, who, container, text):
 
 
 async def test_a_contributor_may_change_what_they_add_and_nothing_else(db):
-    """BUG-118: whoever creates an artifact may change it. A `contributor` gets update alone on
+    """Whoever creates an artifact may change it. A `contributor` gets update alone on
     what they add; they read it through the collection, cannot delete it, and still cannot change
     anything another member made. The collection's owner keeps every right on it."""
 

@@ -3,7 +3,7 @@
 The persona host created each tool's definition as an artifact in the platform operators'
 collection, as the system principal: a creation grant and a containment edge per definition, which
 Origin's rules never co-sign for background work. Every fresh install wrote 51 of each with no
-receipt, and the ledger then reported this store's reach diverging from Origin's replica (B-7095).
+receipt, and the ledger then reported this store's reach diverging from Origin's replica.
 A definition describes a tool; it is not something a person reaches. It is stored as a type
 definition is, with no grant and no edge, and persists in this store, so a restart serves it before
 the host publishes again.

@@ -1,4 +1,4 @@
-"""Every collection's content is keyed under its own random collection key (John, 2026-10-31), and
+"""Every collection's content is keyed under its own random collection key, and
 existing content is moved onto it by a one-time pass at the cutover.
 
 A grantee on one collection opens that collection's key and no sibling's, and content keyed under
@@ -121,7 +121,7 @@ def test_a_collection_key_is_cached_under_its_own_id_for_30_seconds(node, monkey
 
 def test_a_moved_artifact_stays_under_its_creation_parent_s_key(node):
     """The content key follows the creation parent; a move is secondary containment and does not
-    re-key. Since BUG-074 (John, 2026-11-14) a grant flows along every containment edge, so the
+    re-key. A grant flows along every containment edge, so the
     move target's readers reach the artifact and open it, under the creation parent's key."""
     from mantle.entities.artifact import Artifact
 

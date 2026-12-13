@@ -1,4 +1,4 @@
-"""Two nodes that pack the same collection agree on every region and address (B-1076).
+"""Two nodes that pack the same collection agree on every region and address.
 
 The bridge places each artifact in the anchor cell its vector routes to and addresses it by its
 owner's key. Built in two orders, the nodes hold the same regions with the same addresses; a query

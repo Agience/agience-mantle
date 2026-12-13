@@ -1,5 +1,5 @@
 """A timer's job delegation asks for a person's content key only to read an artifact its job grant
-lists by id (John, 2026-11-10, Q9). Every other narrowed delegation still asks for none, and a
+lists by id. Every other narrowed delegation still asks for none, and a
 job's writes still go to the drop key; Origin decides the release on the same rule.
 """
 from __future__ import annotations
@@ -47,7 +47,7 @@ def test_the_acting_principal_carries_the_reach_origin_signed():
 
 
 async def test_it_reads_the_key_of_an_item_held_in_a_collection_its_grant_lists(tmp_path, monkeypatch):
-    """BUG-052 (John, 2026-11-11): a run that links a collection answers from the notes it holds,
+    """A run that links a collection answers from the notes it holds,
     including one filed after the grant was approved. An item outside the collection stays shut."""
     import json
 

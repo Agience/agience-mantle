@@ -62,6 +62,10 @@ credential:
   * a grant key (``agk_…``) is Mantle's own credential, which Origin cannot verify: refused
     (:class:`GrantKeyCannotOpenShare`), on a cached key too
 
+Offline, the owner of a local shard reads their own content from the keys they opened while
+Origin answered, sealed to the device (`device_seal`): only after Origin cannot be reached, only on
+their own credential once they unsealed, and only a key that matches the stored key check.
+
 What each node yields alone. Mantle's store (a disk, a backup) holds share 1 under the KEK: one
 share, which reveals nothing of the key. The durable store holds share 3 sealed to an offline key.
 Origin holds share 2 and releases it only for a credential that reaches the key. A running Mantle
@@ -562,7 +566,13 @@ class ThresholdMasterKeyStore:
                  "artifact_id": self._root_of(artifact_id)}
         if scope != whole and self._held(principal_id, scope):
             return
-        self._origin_share(principal_id, scope)        # Origin decides; a refusal raises
+        try:
+            self._origin_share(principal_id, scope)    # Origin decides; a refusal raises
+        except ShareRefused:
+            raise
+        except MasterKeyUnavailable:
+            if self._sealed_for_owner(principal_id) is None:
+                raise                                  # Origin is down and no owner holds it here
 
     def _held(self, principal_id: str, scope: dict, *, refused: bool = False) -> bool:
         import time as _time
@@ -727,18 +737,55 @@ class ThresholdMasterKeyStore:
             why = "Origin's share does not recombine with this node's to the stored key check"
         elif not why:
             why = "Origin holds no share for it"
+        else:
+            sealed = self._sealed_for_owner(principal_id)   # Origin is down: the owner's own seal
+            if sealed is not None:
+                return sealed
 
         raise MasterKeyUnavailable(
             f"the master key for {principal_id!r} cannot be combined: {why}. Refusing to mint a "
             f"replacement. Recovery combines this node's share with the escrow share "
             f"(MANTLE_MASTER_KEY_RECOVERY=escrow, MANTLE_ESCROW_IDENTITY_FILE).")
 
+    def _owner(self) -> Optional[str]:
+        """The acting person, when they act on their own credential: the one whose keys the
+        device seal keeps and serves."""
+        from mantle.services.acting_principal import current_acting_principal
+
+        acting = current_acting_principal()
+        return acting.principal_id if is_persons_own_credential(acting) else None
+
+    def _sealed_for_owner(self, principal_id: str) -> Optional[bytes]:
+        """`principal_id`'s key from the device seal, for the acting owner who unsealed it, when it
+        matches the key check stored with this node's share; else None."""
+        from mantle.search.mantle import device_seal
+
+        owner = self._owner()
+        if not owner:
+            return None
+        key = device_seal.device_seal().held(owner, principal_id)
+        if key is None:
+            return None
+        doc = self._row(principal_id)
+        if not device_seal.matches(principal_id, key, (doc or {}).get("kcv") or ""):
+            return None
+        return key
+
     def _owner_called(self, principal_id: str, key: bytes) -> bytes:
-        """A person's own credential opened their own master key: re-key their content still
-        under it, in the background (`services/owner_rekey.py`, review 26, open item a). A
-        collection key, a non-person principal and anyone else's credential start nothing.
-        Never fails the call."""
+        """A person's own credential opened a key: sealed to the device when they armed it
+        (`device_seal`), and, for their own master key, their content still under it is re-keyed
+        in the background (`services/owner_rekey.py`, review 26, open item a). A collection key,
+        a non-person principal and anyone else's credential start no re-key. Never fails the
+        call."""
         from prism.trust.ledger import COLLECTION_KEY_PREFIX
+
+        owner = self._owner()
+        if owner:
+            try:
+                from mantle.search.mantle import device_seal
+                device_seal.device_seal().keep(owner, principal_id, key)
+            except Exception:  # noqa: BLE001
+                logger.warning("key not sealed to the device for %s", principal_id, exc_info=True)
 
         try:
             if (not str(principal_id).startswith(COLLECTION_KEY_PREFIX)

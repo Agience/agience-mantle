@@ -1,6 +1,6 @@
 """A new account's workflow builder offers every operator it may invoke, the platform's included.
 
-BUG-091 (71/test 202611.15.1, Tester runs 27 and 28): a new workflow in a fresh workspace offered
+A new workflow in a fresh workspace offered
 no operators and no recipes. The builder lists `/artifacts/visible` for operators the caller may
 invoke; its first call is the account's first sign-in.
 """

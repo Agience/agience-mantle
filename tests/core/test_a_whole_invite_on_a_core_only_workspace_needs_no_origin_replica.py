@@ -6,7 +6,7 @@ Build 4: the co-sign, the parent, then the preview). For a node only the core ho
 every step from the core: the preview and its digest, the invite made on that preview, and the
 claim Origin hands over with the claimant's verified address digest; the invitee then reads the
 workspace through the core. No authority is installed here, so nothing can be asked of Origin
-(B-7107).
+.
 """
 from __future__ import annotations
 

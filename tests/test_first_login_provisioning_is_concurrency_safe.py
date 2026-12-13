@@ -151,7 +151,7 @@ def test_a_caller_cannot_derive_its_way_onto_the_inbox():
 
 
 def test_one_account_is_provisioned_once_at_a_time(monkeypatch):
-    """BUG-091: a new account's first page load provisions from several requests at once. Run
+    """A new account's first page load provisions from several requests at once. Run
     side by side, the second's creation grants are refused at Origin and its listing goes out
     empty before "New accounts receive" lands. The second waits for the first instead, and the
     grant memo is dropped after each, so what Origin granted opens at once."""

@@ -1,6 +1,6 @@
 """The release pass leaves a new operators collection to the seed route, which Origin co-signs.
 
-B-978: the `platform_operators` migration carries no operator credential, so a collection it
+The `platform_operators` migration carries no operator credential, so a collection it
 wrote on a store whose changes to reach go to Origin was unknown to Origin's replica, and the
 seed's creation edges into it were refused.
 """

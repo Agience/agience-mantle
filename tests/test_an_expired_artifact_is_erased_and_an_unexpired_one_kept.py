@@ -1,6 +1,6 @@
 """The expiry run erases an artifact past its expiry, as a delete erases it, and keeps the rest.
 
-B-4861 (pilot A15): a retention policy on an artifact (`PUT /artifacts/{id}/retention`) or on its
+A retention policy on an artifact (`PUT /artifacts/{id}/retention`) or on its
 type (`retention_days` in the type's definition), and a run that erases what has expired through
 `artifact_erasure.erase_artifact`, so expiry leaves no version or blob behind.
 

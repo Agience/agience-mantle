@@ -17,8 +17,10 @@ that declares a well-formed one (as ``events`` is):
                  "set": {"resolved_by": {"of": "actor"}, "resolved_at": {"of": "now"}}}]
     }
 
-Every write goes through the store (`lattice_api.create_artifact` and `update_artifact`), so the API,
-MCP and every other surface meet the same check:
+Every write goes through the store (`lattice_api.create_artifact` and `update_artifact`) or the
+core (`mantle.core.service.Session`), so the API, MCP and every other surface meet the same check.
+The core keeps its own ``workflow_stay`` and ``workflow_due`` rows and runs its rules on the same
+sweep (`Core.fire_rules`); the ``closes`` rules run on the store path only:
 
 - a create takes ``initial`` when it leaves the field out, and is refused a state other than it;
 - an update that changes the field must be a declared transition whose guard holds on the new
@@ -32,12 +34,14 @@ MCP and every other surface meet the same check:
   whose kept field is empty moves to the queue's ``open`` state instead, so a rule that restores
   needs a ``queue``;
 - a ``stays`` rule (``{"on": "stays", "stays": {"state": S, "seconds": N, "set": {...}}}``) writes
-  ``set`` on an artifact that has been in ``S`` for ``N`` seconds, as the platform and through
-  the same check, once per entry into ``S``. Each create in ``S`` and each move into it arms a
-  row of ``workflow_stay`` (its root, the rule, when it falls due) in the write's transaction, and
-  a move out of ``S`` drops it; :func:`sweep_stays`, run by the queue's lease sweep
-  (``work_queue.sweep``), writes each row that has fallen due and marks it fired, so it is not
-  written again until the artifact leaves ``S`` and comes back. When a platform type's ``stays``
+  ``set`` on an artifact that has been in ``S`` and unchanged for ``N`` seconds, as the platform
+  and through the same check: a stall check that hands an item back is a ``stays`` rule on the
+  held state whose ``set`` names the open state. Each create in ``S``, each move into it and each
+  other write while in it (but a rule's own) arms a row of ``workflow_stay`` (its root, the rule,
+  when it falls due) in the write's transaction, and a move out of ``S`` drops it;
+  :func:`sweep_stays`, run by the queue's lease sweep (``work_queue.sweep``), writes each row that
+  has fallen due and marks it fired, so it is not written again until the artifact is written or
+  leaves ``S`` and comes back. When a platform type's ``stays``
   rules change, the artifacts of the type already in ``S`` are armed from that moment
   (:func:`arm_existing`), since when each one entered is not recorded.
 - a ``due`` rule (``{"on": "due", "due": {"field": F, "to": S}}``) moves an artifact to ``S`` once
@@ -649,11 +653,12 @@ def check_create(entity: Any, db: Any = None, scope: Optional[Scope] = None) -> 
     return flow
 
 
-def check_write(db: Any, entity: Any) -> Tuple[Optional[dict], Optional[Tuple[dict, str, str]]]:
+def check_write(db: Any, entity: Any, scope: Optional[Scope] = None
+                ) -> Tuple[Optional[dict], Optional[Tuple[dict, str, str]]]:
     """:func:`check_update`, answering also the workflow that guards the write (None for a type
     with none), for :func:`after_write`."""
     seen: Dict[str, Any] = {}
-    move = _check_update(db, entity, seen)
+    move = _check_update(db, entity, seen, scope)
     return seen.get("flow"), move
 
 
@@ -993,22 +998,26 @@ def by_rule() -> Iterator[None]:
         _by_rule.reset(token)
 
 
-def after_create(db: Any, entity: Any, flow: Optional[dict]) -> None:
+def after_create(db: Any, entity: Any, flow: Optional[dict], *, rows: Any = None) -> None:
     """In the create's transaction: arm the ``stays`` rules of the state it starts in, and its
-    ``due`` rules at the times its fields hold."""
+    ``due`` rules at the times its fields hold. ``rows`` is as for :func:`arm`."""
     if flow and _stays_of(flow):
-        arm(db, _root(entity), flow, flow["initial"])
+        arm(db, _root(entity), flow, flow["initial"], rows=rows)
     if flow and _dues_of(flow):
-        arm_due(db, _root(entity), flow, _ctx(entity)[0])
+        arm_due(db, _root(entity), flow, _ctx(entity)[0], rows=rows)
 
 
 def after_write(db: Any, entity: Any, flow: Optional[dict],
-                move: Optional[Tuple[dict, str, str]]) -> None:
-    """In an update's transaction: :func:`after_move`, and the ``due`` rules armed again at the
-    times the written fields hold."""
-    after_move(db, entity, move)
+                move: Optional[Tuple[dict, str, str]], *, rows: Any = None) -> None:
+    """In an update's transaction: :func:`after_move`; for a write that keeps the state, the
+    ``stays`` rules of its state armed again from now (a rule's own write excepted), so a stay is
+    counted from the last change; and the ``due`` rules armed again at the times the written
+    fields hold. ``rows`` is as for :func:`arm`."""
+    after_move(db, entity, move, rows=rows)
+    if flow and not move and not _by_rule.get() and _stays_of(flow):
+        arm(db, _root(entity), flow, _ctx(entity)[0].get(flow["field"]), rows=rows)
     if flow and _dues_of(flow):
-        arm_due(db, _root(entity), flow, _ctx(entity)[0])
+        arm_due(db, _root(entity), flow, _ctx(entity)[0], rows=rows)
 
 
 def queue_move(doc: Optional[Dict[str, Any]]) -> Optional[Tuple[dict, Optional[str], str]]:
@@ -1024,23 +1033,42 @@ def queue_move(doc: Optional[Dict[str, Any]]) -> Optional[Tuple[dict, Optional[s
     return (flow, None, to) if isinstance(to, str) else None
 
 
-def after_move(db: Any, entity: Any, move: Optional[Tuple[dict, Optional[str], str]]) -> None:
+def after_move(db: Any, entity: Any, move: Optional[Tuple[dict, Optional[str], str]], *,
+               rows: Any = None) -> None:
     """In the write's transaction: arm the ``stays`` rules of the state it moves into, dropping
     those of the state it left. Once the write commits: run the rules of a move into a state that
     closes. ``entity`` is the artifact moved, or its stored doc. Every move reaches it: a PATCH
-    (``check_update``) and each queue move (``queue_move``)."""
+    (``check_update``) and each queue move (``queue_move``). With no ``db`` (the core, which
+    passes its ``rows``), only the ``stays`` rules are armed: the core runs :func:`after_closes`
+    itself once its write commits."""
     if not move:
         return
     flow, _, to = move
-    arm(db, _root(entity), flow, to)
+    arm(db, _root(entity), flow, to, rows=rows)
+    if db is not None and _closes_rules(move):
+        db.conn.after_commit(lambda: after_closes(entity, move, Items(db)))
+
+
+def _closes_rules(move: Optional[Tuple[dict, Optional[str], str]]) -> List[dict]:
+    """The ``closes`` rules a move runs: its workflow's, when it moves into a state that closes."""
+    if not move:
+        return []
+    flow, _, to = move
     if not (flow["states"].get(to) or {}).get("closes"):
-        return
-    rules = [r for r in flow.get("rules") or [] if r.get("on") == "closes"]
+        return []
+    return [r for r in flow.get("rules") or [] if r.get("on") == "closes"]
+
+
+def after_closes(entity: Any, move: Optional[Tuple[dict, Optional[str], str]],
+                 items: "Items") -> int:
+    """Once a move into a state that closes has committed: wake what waits on ``entity`` by its
+    workflow's ``closes`` rules, read and written through ``items``. Answers how many moved."""
+    rules = _closes_rules(move)
     if not rules:
-        return
-    root = _root(entity)
+        return 0
+    flow = move[0]
     queue = {"field": flow["field"], **flow["queue"]} if isinstance(flow.get("queue"), dict) else None
-    db.conn.after_commit(lambda: wake(db, root, rules, queue))
+    return wake(None, _root(entity), rules, queue, items=items)
 
 
 def _woken(ctx: Dict[str, Any], wake_: dict, queue: Optional[Dict[str, str]]) -> Dict[str, Any]:
@@ -1060,24 +1088,17 @@ def _woken(ctx: Dict[str, Any], wake_: dict, queue: Optional[Dict[str, str]]) ->
 
 
 def wake(db: Any, closed_id: str, rules: List[dict],
-         queue: Optional[Dict[str, str]] = None) -> int:
+         queue: Optional[Dict[str, str]] = None, *, items: Optional["Items"] = None) -> int:
     """Apply each rule's ``set`` (and ``restore``) to the artifacts whose ``edge`` points to
-    ``closed_id``, as the platform; ``queue`` (the workflow's, with its field) is where a waiter
-    with nothing kept goes. A waiter the workflow will not move is logged and left. Answers how
-    many moved."""
-    from mantle.db import lattice_api
-    from mantle.services.system_identity import system_acting_context
+    ``closed_id``, read and written through ``items`` as it acts (the platform, on the store
+    path); ``queue`` (the workflow's, with its field) is where a waiter with nothing kept goes. A
+    waiter the workflow will not move is logged and left. Answers how many moved."""
+    items = Items(db) if items is None else items
     moved = 0
-    with system_acting_context(scope="workflow.rule"):
+    with items.acting():
         for rule in rules:
-            edge = rule["wake"]["edge"]
-            waiters = []
-            for label in dict.fromkeys((lattice_api._stored_label(edge), edge)):
-                for e in db.graph.edges_of(closed_id, label=label, direction="in") or []:
-                    if e.get("src") and e["src"] not in waiters:
-                        waiters.append(e["src"])
-            for waiter in waiters:
-                entity = lattice_api.get_artifact(db, waiter)
+            for waiter in items.waiters(closed_id, rule["wake"]["edge"]):
+                entity = items.get(waiter)[0]
                 if entity is None:
                     continue
                 ctx, as_string = _ctx(entity)
@@ -1088,7 +1109,7 @@ def wake(db: Any, closed_id: str, rules: List[dict],
                 entity.context = json.dumps(ctx) if as_string else ctx
                 try:
                     with by_rule():
-                        lattice_api.update_artifact(db, entity)
+                        items.put(entity)
                     moved += 1
                 except TransitionRefused as e:
                     logger.warning("workflow rule: %s waits on %s, which closed, and was not moved: %s",
@@ -1116,10 +1137,45 @@ def _stay_store(db: Any) -> Any:
     return store if hasattr(store, "write") and hasattr(store, "read") else None
 
 
-def arm(db: Any, root: str, flow: dict, state: Any) -> None:
-    """``root`` is now in ``state``: drop its rows for the state it left and arm each ``stays``
-    rule on ``state`` to fall due its ``seconds`` from now."""
-    store = _stay_store(db)
+class Items:
+    """Where a rule sweep reads and writes one artifact, and as whom. This is the store path's:
+    `lattice_api`, as the platform. The core passes its own (`mantle.core.service.Core`)."""
+
+    def __init__(self, db: Any) -> None:
+        self.db = db
+
+    def get(self, root: str) -> Tuple[Any, Optional[dict]]:
+        """The artifact and its workflow, or ``(None, None)`` when it is gone."""
+        from mantle.db import lattice_api
+        entity = lattice_api.get_artifact(self.db, root, strict=False)
+        if entity is None:
+            return None, None
+        return entity, _flow_for(self.db, entity, _type(entity, _ctx(entity)[0]))
+
+    def put(self, entity: Any) -> None:
+        from mantle.db import lattice_api
+        lattice_api.update_artifact(self.db, entity)
+
+    def waiters(self, target: str, edge: str) -> List[str]:
+        """The artifacts that point to ``target`` by ``edge``, each once."""
+        from mantle.db import lattice_api
+        found: List[str] = []
+        for label in dict.fromkeys((lattice_api._stored_label(edge), edge)):
+            for e in self.db.graph.edges_of(target, label=label, direction="in") or []:
+                if e.get("src") and e["src"] not in found:
+                    found.append(e["src"])
+        return found
+
+    def acting(self) -> Any:
+        from mantle.services.system_identity import system_acting_context
+        return system_acting_context(scope="workflow.rule")
+
+
+def arm(db: Any, root: str, flow: dict, state: Any, *, rows: Any = None) -> None:
+    """``root`` is now in ``state``, or was written there: drop its rows and arm each ``stays``
+    rule on ``state`` to fall due its ``seconds`` from now. ``rows`` is the store the rows live in,
+    the store under ``db`` when None."""
+    store = _stay_store(db) if rows is None else rows
     if store is None or not root:
         return
     import sqlite3
@@ -1172,14 +1228,15 @@ def arm_existing(db: Any, content_type: str) -> int:
     return armed
 
 
-def sweep_stays(db: Any, *, limit: int = STAYS_LIMIT) -> int:
-    """Write ``set`` on each artifact whose ``stays`` rule has fallen due, as the platform and
-    through the workflow's check, and mark the rule fired for this entry into its state. A rule
-    the artifact's workflow no longer has, or an artifact gone or no longer in the state, drops
-    its row. A write the workflow refuses is logged and not tried again. Answers how many were
-    written."""
+def sweep_stays(db: Any, *, limit: int = STAYS_LIMIT, rows: Any = None,
+                items: Optional[Items] = None) -> int:
+    """Write ``set`` on each artifact whose ``stays`` rule has fallen due, through the workflow's
+    check, as ``items`` acts (the platform, on the store path), and mark the rule fired for this
+    stay. A rule the artifact's workflow no longer has, or an artifact gone or no longer in the
+    state, drops its row. A write the workflow refuses is logged and not tried again. Answers how
+    many were written."""
     import sqlite3
-    store = _stay_store(db)
+    store = _stay_store(db) if rows is None else rows
     if store is None:
         return 0
     try:
@@ -1188,19 +1245,17 @@ def sweep_stays(db: Any, *, limit: int = STAYS_LIMIT) -> int:
             "ORDER BY due_at LIMIT ?", (_now(), int(limit))).fetchall()
     except sqlite3.OperationalError:
         return 0
-    from mantle.services.system_identity import system_acting_context
+    items = items or Items(db)
     written = 0
-    with system_acting_context(scope="workflow.rule"):
+    with items.acting():
         for root, key in due:
-            written += _stay_fires(db, store, str(root), str(key))
+            written += _stay_fires(items, store, str(root), str(key))
     return written
 
 
-def _stay_fires(db: Any, store: Any, root: str, key: str) -> int:
-    from mantle.db import lattice_api
-    entity = lattice_api.get_artifact(db, root, strict=False)
+def _stay_fires(items: Items, store: Any, root: str, key: str) -> int:
+    entity, flow = items.get(root)
     ctx, as_string = _ctx(entity) if entity is not None else ({}, False)
-    flow = _flow_for(db, entity, _type(entity, ctx)) if entity is not None else None
     stays = next((s for s in _stays_of(flow, ctx.get(flow["field"])) if _rule_key(s) == key),
                  None) if flow else None
     with store.write() as cur:
@@ -1214,7 +1269,7 @@ def _stay_fires(db: Any, store: Any, root: str, key: str) -> int:
     entity.context = json.dumps(ctx) if as_string else ctx
     try:
         with by_rule():
-            lattice_api.update_artifact(db, entity)
+            items.put(entity)
     except TransitionRefused as e:
         logger.warning("workflow rule: %s stayed in %s and was not written: %s",
                        root, stays["state"], e.reason)
@@ -1230,11 +1285,11 @@ def _dues_of(flow: dict) -> List[dict]:
             if isinstance(r, dict) and r.get("on") == "due" and isinstance(r.get("due"), dict)]
 
 
-def arm_due(db: Any, root: str, flow: dict, ctx: Dict[str, Any]) -> None:
+def arm_due(db: Any, root: str, flow: dict, ctx: Dict[str, Any], *, rows: Any = None) -> None:
     """Arm each ``due`` rule of ``flow`` on ``root`` at the time its field holds in ``ctx``, or drop
-    it when the field is empty or not a time."""
+    it when the field is empty or not a time. ``rows`` is as for :func:`arm`."""
     import sqlite3
-    store = _stay_store(db)
+    store = _stay_store(db) if rows is None else rows
     if store is None or not root:
         return
     try:
@@ -1251,13 +1306,14 @@ def arm_due(db: Any, root: str, flow: dict, ctx: Dict[str, Any]) -> None:
         logger.warning("workflow: the due rules of %s could not be armed", root, exc_info=True)
 
 
-def sweep_due(db: Any, *, limit: int = STAYS_LIMIT) -> int:
-    """Move each artifact whose ``due`` time has passed to the rule's state and clear its field, as
-    the platform and through the move path. A rule the workflow no longer has, an artifact gone, or
-    a field no longer past drops or re-arms its row; a move the workflow refuses is logged and its
-    row dropped. Answers how many moved."""
+def sweep_due(db: Any, *, limit: int = STAYS_LIMIT, rows: Any = None,
+              items: Optional[Items] = None) -> int:
+    """Move each artifact whose ``due`` time has passed to the rule's state and clear its field,
+    through the move path, as ``items`` acts (the platform, on the store path). A rule the workflow
+    no longer has, an artifact gone, or a field no longer past drops or re-arms its row; a move the
+    workflow refuses is logged and its row dropped. Answers how many moved."""
     import sqlite3
-    store = _stay_store(db)
+    store = _stay_store(db) if rows is None else rows
     if store is None:
         return 0
     try:
@@ -1266,38 +1322,35 @@ def sweep_due(db: Any, *, limit: int = STAYS_LIMIT) -> int:
             (_now(), int(limit))).fetchall()
     except sqlite3.OperationalError:
         return 0
-    from mantle.services.system_identity import system_acting_context
+    items = items or Items(db)
     moved = 0
-    with system_acting_context(scope="workflow.rule"):
+    with items.acting():
         for root, key in due:
-            moved += _due_fires(db, store, str(root), str(key))
+            moved += _due_fires(items, store, str(root), str(key))
     return moved
 
 
-def _due_fires(db: Any, store: Any, root: str, key: str) -> int:
-    from mantle.db import lattice_api
-
+def _due_fires(items: Items, store: Any, root: str, key: str) -> int:
     def drop() -> None:
         with store.write() as cur:
             cur.execute("DELETE FROM workflow_due WHERE root_id = ? AND rule = ?", (root, key))
 
-    entity = lattice_api.get_artifact(db, root, strict=False)
+    entity, flow = items.get(root)
     ctx, as_string = _ctx(entity) if entity is not None else ({}, False)
-    flow = _flow_for(db, entity, _type(entity, ctx)) if entity is not None else None
     due = next((d for d in _dues_of(flow) if _rule_key(d) == key), None) if flow else None
     if due is None:
         drop()
         return 0
     at = _epoch(ctx.get(due["field"]))
     if at is None or at > _now():
-        arm_due(db, root, flow, ctx)
+        arm_due(None, root, flow, ctx, rows=store)
         return 0
     ctx[due["field"]] = None
     ctx[flow["field"]] = due["to"]
     entity.context = json.dumps(ctx) if as_string else ctx
     try:
         with by_rule():
-            lattice_api.update_artifact(db, entity)
+            items.put(entity)
     except TransitionRefused as e:
         logger.warning("workflow rule: %s fell due and was not moved to %s: %s",
                        root, due["to"], e.reason)
@@ -1306,7 +1359,7 @@ def _due_fires(db: Any, store: Any, root: str, key: str) -> int:
     return 1
 
 
-__all__ = ["TransitionRefused", "after_create", "after_move", "after_write", "arm", "arm_due",
+__all__ = ["Items", "TransitionRefused", "after_create", "after_move", "after_write", "arm", "arm_due",
            "arm_existing", "check_create", "check_update", "check_write", "queue_move", "queue_of", "queue_patch",
            "queue_status", "sweep_due",
            "sweep_stays", "validate_workflow", "wake", "workflow_of"]

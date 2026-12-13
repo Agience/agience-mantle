@@ -1,5 +1,5 @@
 """A server artifact's tool runs as a workflow step through the public "Use a server tool" operator
-(John, 2026-11-12, pilot check 5). Its server is an artifact input, so the step links it and the
+. Its server is an artifact input, so the step links it and the
 run's grant reaches it; Iris runs one tools/call with the server's own key."""
 from __future__ import annotations
 

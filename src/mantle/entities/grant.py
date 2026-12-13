@@ -59,6 +59,9 @@ class Grant(BaseEntity):
     STATE_REQUESTED = "requested"
     STATE_APPLIED = "applied"
     STATE_REFUSED = "refused"
+    #: A grant made on a node that does not sign grants (`mesh.authority.signs_elsewhere`): it
+    #: confers nothing until the origin's signed copy, `active`, replaces it.
+    STATE_PENDING = "pending"
 
     # Valid effects
     EFFECT_ALLOW = "allow"
@@ -206,6 +209,9 @@ class Grant(BaseEntity):
         requires_nonce: bool = False,
         # Lifecycle
         state: str = "active",
+        #: The pending grant, made on a node that does not sign grants, that this grant answers
+        #: (`mesh.home_lane.signed_requests`).
+        answers: Optional[str] = None,
         id: Optional[str] = None,
         name: Optional[str] = None,
         notes: Optional[str] = None,
@@ -257,6 +263,7 @@ class Grant(BaseEntity):
         self.requires_nonce = requires_nonce
         # Lifecycle
         self.state = state
+        self.answers = answers
         self.name = name
         self.notes = notes
         self.granted_at = granted_at or self.created_time
@@ -311,6 +318,7 @@ class Grant(BaseEntity):
             "requires_nonce": self.requires_nonce,
             # Lifecycle
             "state": self.state,
+            "answers": self.answers,
             "name": self.name,
             "notes": self.notes,
             "granted_at": self.granted_at,
@@ -359,6 +367,7 @@ class Grant(BaseEntity):
             requires_nonce=data.get("requires_nonce", False),
             # Lifecycle
             state=data.get("state", "active"),
+            answers=data.get("answers"),
             name=data.get("name"),
             notes=data.get("notes"),
             granted_at=data.get("granted_at"),

@@ -129,7 +129,7 @@ def core_only_of(entries, db) -> set:
     reads however many entries there are (`bridge.core_only_among`). An entry is the core's alone,
     as `core_decides` says, when any of its `reach_ids` is in the set. The digest of reach and the
     cutover's co-sign pass ask this of every grant and containment edge in the store, so one read
-    per entry, with the artifact opened, held prod's Mantle for tens of seconds (B-7401). No core,
+    per entry, with the artifact opened, held prod's Mantle for tens of seconds. No core,
     or unreadable: empty, so every entry goes to Origin, as `core_decides` answers."""
     ids = {i for e in entries for i in reach_ids(e)}
     if not ids:

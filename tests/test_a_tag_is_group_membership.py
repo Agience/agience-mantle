@@ -1,6 +1,6 @@
 r"""A tag, a collection, a group and an attribute are the same thing: an edge (§112).
 
-[John, 2026-08-22] — so there is no `tags` field to read. Membership IS the tag set, and
+ — so there is no `tags` field to read. Membership IS the tag set, and
 `collection_id` / `collections` are the field mirror of the `contains` edges that record it.
 
 This replaced `parse_tags_from_context`, which read a `tags` key out of the context blob: a second,

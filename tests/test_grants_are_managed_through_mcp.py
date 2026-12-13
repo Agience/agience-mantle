@@ -1,9 +1,9 @@
 """Mantle issues, revokes and lists grants through its own API, over MCP as over
-HTTP (B-4907). `issue_grant`, `revoke_grant` and `list_grants` dispatch into the `/grants`
+HTTP. `issue_grant`, `revoke_grant` and `list_grants` dispatch into the `/grants`
 handlers, so the admin check and the clamp are the API's. Each write updates the resolver's
 `grant_reach` rows in the same store write: the check that follows a revoke, with nothing in
 between, already refuses. With an authority named, each write goes to it to be co-signed under the
-ledger's mode (B-4991): a refusal writes nothing, and under threshold custody neither does an
+ledger's mode: a refusal writes nothing, and under threshold custody neither does an
 authority that cannot be asked.
 """
 from __future__ import annotations
@@ -184,7 +184,7 @@ def _grant_ids(store):
 @pytest.mark.parametrize("mode", ["record", "enforce"])
 def test_with_an_authority_named_a_grant_written_here_is_co_signed_and_keeps_its_receipt(
         store, ledger, mode):
-    """B-4991: Mantle writes the grant, in the person's session, and the authority co-signs it.
+    """Mantle writes the grant, in the person's session, and the authority co-signs it.
     `record` is the ledger's mode with Origin named; `enforce` is threshold custody's."""
     origin = ledger(_Origin(), mode)
     made = _tool(store, "issue_grant", {"resource_id": CONTAINER, "grantee_id": READER})

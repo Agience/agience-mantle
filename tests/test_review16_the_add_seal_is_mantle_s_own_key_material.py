@@ -1,5 +1,5 @@
-"""Review 16, John's decision (2026-11-03): "It's not a drop key. It's a grant with Add rights and
-nothing else." Writing without reading is an Add grant, decided at Origin like any action. The
+"""Review 16: an Add seal is not a drop key. It is a grant with Add rights and nothing else.
+Writing without reading is an Add grant, decided at Origin like any action. The
 public half a writer seals to is Mantle's own key material: derived from the collection key when a
 reader opens the collection, cached in this store, re-checked on every Read open (an ALARM and a
 repair on a mismatch). Origin never stores it, co-signs it, or serves it."""

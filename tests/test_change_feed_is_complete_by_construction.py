@@ -200,6 +200,9 @@ WRITE_SITES: dict[tuple[str, str], tuple[str, str]] = {
                   "this node's proper time."),
     ("mesh/sync.py", "_apply_artifacts"): (OFF_FEED, "mesh apply — see _put_op."),
     ("mesh/sync.py", "publish_manifest"): (OFF_FEED, "a mesh manifest, not an artifact change."),
+    ("mesh/sync.py", "settle_fork"): (
+        BOUNDARY, "the version that settles a fork is an artifact edit here. Emits "
+                  "artifact.updated."),
     ("mesh/export.py", "import_shard"): (
         OFF_FEED, "bulk shard import into a store handed in by the caller. An offline load, not a "
                   "live change; a feed event per row would be an unbounded burst nobody asked "

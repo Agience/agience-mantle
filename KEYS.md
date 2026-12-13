@@ -9,27 +9,45 @@ and how to replace it. [ENCRYPTION.md](ENCRYPTION.md) says which stored bytes ea
 `MANTLE_KEY_PROVIDER` chooses where the secret keys live:
 
 - `file` (the default): each secret is a file in `KEYS_DIR`, with the modes below.
-- `keychain`: each secret is a generic password in the macOS login Keychain, under the service
+- `keychain`: each secret is kept by the operating system's secret store, under the service
   `MANTLE_KEYCHAIN_SERVICE` (`agience-mantle` by default) and an account named for the file
   (`content.key`, `encryption.key`, `mantle.private.pem`, `inbound_nonce.secret`,
   `principal.secret`, `core.key`, and `content.key.1`, `content.key.2` and so on for earlier content
-  keys).
-  The Keychain encrypts them under the user's login, and no copy stays on disk. The public files
+  keys), each with its keyset: `content.key@<id>`, where `id` is a digest of the resolved
+  `KEYS_DIR`, so two keysets on one machine (a shard each) keep their own entries under one service.
+  Entries stored by the bare name belong to the first keyset that reads them, recorded in the
+  `bare-entries.keyset` entry; no other keyset reads them.
+  The store encrypts them under the user's login, and no copy stays on disk. The public files
   (`mantle.public.pem`, `instance.uuid`, `authority.manifest.json`) stay in `KEYS_DIR`.
 
-To move a keyset into the Keychain, stop the node and run:
+  | Platform | Store | Each secret is |
+  |---|---|---|
+  | macOS | the login Keychain, through `/usr/bin/security` | a generic password, the value base64 |
+  | Windows | the Credential Manager | a generic credential `<service>/<file>`, kept on this machine for this user, the value as its own bytes (at most 2560) |
+  | Linux | the Secret Service (GNOME Keyring, KWallet), through `secret-tool` (libsecret-tools) | an item with the attributes `service` and `account`, the value base64 |
+
+  `mantle-init-keys` writes a new keyset's secrets straight into the store when it runs with
+  `MANTLE_KEY_PROVIDER=keychain`, and its public files into `KEYS_DIR`. It refuses, even with
+  `--force`, while secret files are still in `KEYS_DIR`: move them first (below).
+
+  The node refuses to start when the store cannot keep a key. On Linux it stores a probe item and
+  reads it back, so a keyring that is locked or has no D-Bus session is refused, never read as a
+  store with no keys. A key the node mints at first start is stored once: of two processes minting
+  it at once, one stores it and the other reads that one.
+
+To move a keyset into this machine's keychain, stop the node and run:
 
     python -m mantle.scripts.keys_to_keychain --keys-dir "$KEYS_DIR"
 
 Each secret file is stored, read back, compared, and then removed from disk (`--keep` leaves the
 files). Then start the node with `MANTLE_KEY_PROVIDER=keychain`. It refuses to start where there is
-no Keychain, and it reads each key once at start, so the first start may ask to allow access.
+no keychain, and it reads each key once at start, so the first start may ask to allow access.
 
-To replace a key under the Keychain, write the new file into `KEYS_DIR` as the table below says,
+To replace a key under the keychain, write the new file into `KEYS_DIR` as the table below says,
 then move only that key: `python -m mantle.scripts.keys_to_keychain --name <file>`. For
 `content.key`, move the old key to `content.key.1` the same way (`--name content.key.1`) before the
 new `content.key`, and restart the node. A key minted by the node itself (`principal.secret`) is
-written to the Keychain directly.
+written to the keychain directly.
 
 ## File modes
 

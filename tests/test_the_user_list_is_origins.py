@@ -1,4 +1,4 @@
-"""The platform's user list is Origin's person records (John, 2026-11-02): no card in Mantle is
+"""The platform's user list is Origin's person records: no card in Mantle is
 its source, and a node with no Origin says so rather than listing nothing."""
 from __future__ import annotations
 

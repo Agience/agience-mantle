@@ -2,7 +2,7 @@
 
 This file replaces `test_cascade_destroys_without_asking_about_the_member.py`, which asserted the
 ABSENCE of any check and said in its own docstring that it pinned current behaviour rather than
-endorsing it. John; this asserts the new rule.
+endorsing it. This asserts the new rule.
 
 What was wrong. `DELETE /artifacts/{id}?cascade=true` authorized `delete` on the CONTAINER once,
 then destroyed any member whose root sat in no other container — asking nothing about any of them.

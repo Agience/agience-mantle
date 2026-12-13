@@ -1,6 +1,6 @@
 """An erased artifact leaves no byte of its content: not its body, not an earlier version's body.
 
-B-4757. Create an artifact, update it twice, `DELETE /artifacts/{id}`: the answer was `deleted:
+Create an artifact, update it twice, `DELETE /artifacts/{id}`: the answer was `deleted:
 true, destroyed: 0`, and the shard's `cas/` count went 132, 133, 134, 135 and stayed at 135. Every
 version's blob stayed on disk. The delete removed the live row and nothing else: the two archived
 versions an update keeps (`vertex._snapshot_prior`), the three blobs they named, and their index

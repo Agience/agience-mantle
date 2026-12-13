@@ -3,7 +3,7 @@ answered, and no more.
 
 Crystal's client reads and writes the core (`crystal/mantle.py`): a person's New workspace goes
 through Crystal's `/types/name`, and Crystal reads the core on the delegation Origin narrowed to it.
-Refused there, the app made no workspace (B-7056).
+Refused there, the app made no workspace.
 """
 from __future__ import annotations
 

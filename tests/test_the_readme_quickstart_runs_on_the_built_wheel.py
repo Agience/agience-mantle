@@ -202,12 +202,12 @@ class Session:
             printed, last = self.run(n, block), n
 
 
-def test_the_readme_marks_a_quickstart_that_installs_serves_and_recalls():
+def test_the_readme_marks_a_quickstart_that_installs_serves_and_searches():
     found = blocks(README.read_text(encoding="utf-8"))
     kinds = [b["kind"] for b in found]
     assert kinds and kinds[0] == "serves", kinds
     assert INSTALL in found[0]["body"], "the first block installs the package as the test expects"
-    assert kinds.count("output") >= 2 and any('"recall"' in b["body"] for b in found), kinds
+    assert kinds.count("output") >= 2 and any('"search"' in b["body"] for b in found), kinds
 
 
 def test_the_quickstart_runs_as_written():

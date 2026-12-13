@@ -1,6 +1,6 @@
 """A file uploaded into a core workspace is held by the core: its node is made pending, its bytes
 are sealed under the node's root and held by content address, and they read back only for a
-person who reads the node (B-6887: uploads and downloads went through the old store, so a file put
+person who reads the node (uploads and downloads went through the old store, so a file put
 in a core workspace made no core node and a core node's bytes could not be fetched)."""
 from __future__ import annotations
 

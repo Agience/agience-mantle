@@ -34,7 +34,7 @@ def test_every_field_crystal_sends_is_one_create_takes():
 
 @pytest.mark.asyncio
 async def test_create_files_the_artifact_in_each_tag_group_or_in_none(client):
-    """B-4855: `tags` names group artifacts; each must take the caller's add before anything is
+    """`tags` names group artifacts; each must take the caller's add before anything is
     written, and the new artifact gets one non-conducting membership edge from each."""
     from unittest.mock import AsyncMock, patch
 

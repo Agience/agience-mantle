@@ -1,6 +1,6 @@
 """A marker written into every field a person supplies is found nowhere the node stores or logs.
 
-The ruling (John, 2026-10-29): everything related to content is encrypted, and a grant is the ability
+The ruling: everything related to content is encrypted, and a grant is the ability
 to decrypt. Structure is the named exception (`doc_boundary.STRUCTURAL_CONTEXT_KEYS`). So a word the
 writer chose may reach the node's files, the event log and the service log only as ciphertext or as a
 keyed token. It is the canary's assertion run as a test: write the marker everywhere, then read every

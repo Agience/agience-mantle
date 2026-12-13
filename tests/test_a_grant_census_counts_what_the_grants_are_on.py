@@ -1,7 +1,7 @@
 """The grant census counts a node's grants by what they are on, read-only.
 
-Run on a copy of a node, it names where the grants come from: a workspace's members each carry
-their creator's grant, which the creator's admin grant on the workspace already covers, so the
+Run on a copy of a node, it names where the grants come from: a workspace's older members each
+carry their creator's grant, which the creator's admin grant on the workspace already covers, so the
 census counts those as redundant and names the workspace as their origin container. A grant on an
 artifact no longer in the store is an orphan.
 """
@@ -40,10 +40,17 @@ def _workspace(db):
 
 
 def _notes(db, place, n):
+    """``n`` notes in ``place``, each with the creator's own grant a node's older members carry:
+    a create in a workspace writes none (ownership comes from containment), so the census reads
+    the grants that came before it."""
     with acting_as(USER, principal_type="user"):
         for i in range(n):
-            ws.create_workspace_artifact(db, USER, place, context=json.dumps(
+            note = ws.create_workspace_artifact(db, USER, place, context=json.dumps(
                 {"content_type": "text/plain"}), content=f"note {i}", content_type="text/plain")
+            store.upsert_user_collection_grant(
+                db, user_id=USER, collection_id=note.root_id, granted_by=USER, can_create=True,
+                can_read=True, can_update=True, can_delete=True, can_evict=True, can_invoke=True,
+                can_add=True, can_share=True, can_admin=True)
 
 
 def _on(c, place):

@@ -1865,6 +1865,7 @@ async def list_visible(
     # whole cone, and nothing is provisioned for the person on a persona's behalf.
     from mantle.services.dependencies import job_reach_of
     job = job_reach_of(auth)
+    _ta = _tb = _t0
     if job is not None:
         read_authorized: Set[str] = set()
     else:
@@ -1877,19 +1878,18 @@ async def list_visible(
                         auth.user_id)
             truncated_cone = True
             read_authorized = set()
-        #: `and not truncated_cone` is load-bearing. The `except` above sets `read_authorized` to an
-        #: empty set so the scanning pager can answer, but "too many edges to materialise" and "this
-        #: principal has no grants at all" are opposite states producing the identical empty set, and
-        #: only `truncated_cone` separates them. Without this clause a principal with a dense cone
-        #: takes the first-login path on every request: a multi-write provisioning transaction on a
-        #: GET, then a re-resolve that truncates again — and it falls on exactly the accounts the
-        #: fallback exists to serve. `test_a_truncated_cone_is_not_a_new_user.py` pins one
-        #: provisioning call per GET to zero.
+        _ta = time.perf_counter()
+        #: Whether the account is made is read from its own record (`account_made`), never from
+        #: its cone: a person shared into before their first sign-in reads something, and a cone
+        #: too dense to materialise reads as nothing, and neither says whether the account exists.
         from mantle.services.dependencies import is_narrowed
-        first_login = bool(auth.user_id and not read_authorized and not truncated_cone)
+        from mantle.services.seed_provisioning import account_made
+        first_login = bool(auth.user_id) and not await offload_sync(account_made, store_db,
+                                                                     auth.user_id)
+        _tb = time.perf_counter()
         if first_login and is_narrowed(auth):
             # A persona's delegation does not provision its person: Origin refuses it the root
-            # changes provisioning makes. Their own first request does it, here or on the core (B-7070).
+            # changes provisioning makes. Their own first request does it, here or on the core.
             pass
         elif first_login:
             try:
@@ -2049,9 +2049,11 @@ async def list_visible(
     _t2 = time.perf_counter()
     hydrated = await offload_sync(_hydrate_batch, store_db, page, bodies=bodies)
     _t3 = time.perf_counter()
-    logger.info("visible %s: cone %d %s at gen %s in %.0f ms, typed %d in %.0f ms, page %d hydrated in %.0f ms",
+    logger.info("visible %s: cone %d %s at gen %s in %.0f ms (resolve %.0f, account %.0f, memory %.0f), "
+                "typed %d in %.0f ms, page %d hydrated in %.0f ms",
                 ",".join(types) or "*", len(read_authorized), cone_how,
-                "-" if cone_gen is None else cone_gen, (_t1 - _t0) * 1000, len(typed),
+                "-" if cone_gen is None else cone_gen, (_t1 - _t0) * 1000, (_ta - _t0) * 1000,
+                (_tb - _ta) * 1000, (_t1 - _tb) * 1000, len(typed),
                 (_t2 - _t1) * 1000, len(page), (_t3 - _t2) * 1000)
 
     # A safety net rather than the filter: the narrowing happened before paging, above. It is kept
@@ -6026,6 +6028,89 @@ async def read_version(
     return _artifact_body(_normalize_artifact_doc(await offload_sync(_opened, version)))
 
 
+class SettleForkRequest(BaseModel):
+    origin: str = Field(..., description="The fork's origin, from the forks list.")
+    seq: int = Field(..., description="The fork's seq, from the forks list.")
+    content: Optional[str] = Field(None, description="The settled body; the current one when absent.")
+    context: Optional[Dict[str, Any]] = Field(
+        None, description="The settled context; the current one when absent.")
+
+
+class ForkItem(BaseModel):
+    """One version of an artifact written apart from this shard's and not yet settled."""
+    origin: str
+    seq: int
+    parent: Optional[List[Any]] = Field(None, description="`[origin, seq]` it was written over.")
+    by: Optional[str] = Field(None, description="Who wrote it.")
+    at: Optional[str] = Field(None, description="When it was written.")
+    context: Optional[Dict[str, Any]] = None
+    content: Optional[str] = None
+
+
+class ForksResponse(BaseModel):
+    """An artifact's forks, as `GET /artifacts/{id}/forks` lists them."""
+    artifact_id: str
+    forks: List[ForkItem]
+
+
+def _fork_view(fork: Dict[str, Any]) -> Dict[str, Any]:
+    from mantle.services.mint_context import client_view
+    opened = _opened(fork)
+    return {"origin": fork.get("_origin"), "seq": fork.get("_seq"), "parent": fork.get("_parent"),
+            "by": fork.get("modified_by") or fork.get("created_by"),
+            "at": fork.get("modified_time"), "context": client_view(opened.get("context")),
+            "content": opened.get("content")}
+
+
+@router.get("/{artifact_id}/forks",
+    summary="List an artifact's forks",
+    description=(
+        "The versions of this artifact another shard wrote apart from this one, not yet settled: "
+        "each with its origin and seq, who wrote it and when, the version it was written over "
+        "(`parent`), and its context and content. Needs `read` on the artifact."
+    ),
+    responses=_errors(401, 404, 500, ok=ForksResponse),
+)
+async def list_forks(
+    artifact_id: Annotated[str, Path(description=_ARTIFACT_PARAM)],
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    await offload_sync(check_access, auth, artifact_id, "read", store_db)
+    from mantle.mesh import sync
+    forks = await offload_sync(sync.forks_of, store_db, artifact_id)
+    return {"artifact_id": artifact_id,
+            "forks": [await offload_sync(_fork_view, f) for f in forks]}
+
+
+@router.post("/{artifact_id}/forks/settle",
+    summary="Settle a fork",
+    description=(
+        "Writes the version that settles the fork `origin`/`seq`: the current version with "
+        "`content` and `context` as given, naming both versions as its parents, so every shard "
+        "applies it over either. Its content is sealed as any edit is. Needs `update`; 404 when "
+        "the artifact has no such fork."
+    ),
+    responses=_errors(401, 404, 500, ok=ArtifactResponse),
+)
+async def settle_fork_endpoint(
+    body: SettleForkRequest,
+    artifact_id: Annotated[str, Path(description=_ARTIFACT_PARAM)],
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    await offload_sync(check_access, auth, artifact_id, "update", store_db)
+    from mantle.mesh import sync
+    changes = {k: v for k, v in (("content", body.content), ("context", body.context))
+               if v is not None}
+    try:
+        settled = await offload_sync(sync.settle_fork, store_db, artifact_id, body.origin,
+                                     body.seq, changes)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="This artifact has no such fork")
+    return _artifact_body(_normalize_artifact_doc(await offload_sync(_opened, settled)))
+
+
 def _restore_would_widen(db: Database, version_id: str, artifact_id: str) -> bool:
     """Whether restoring would show the version's content to someone it is denied to: a deny on
     the version's own id, held by a principal who can read the artifact now."""
@@ -6161,7 +6246,12 @@ async def append_segment(
 ):
     """Append one segment to the stream `artifact_id`: a member holding `text`, its times and its
     own vector. The stream itself is not rewritten; the first append marks it
-    `context.stream.state: "open"`. A finalised stream refuses appends (409)."""
+    `context.stream.state: "open"`. A finalised stream refuses appends (409). A node only the core
+    holds keeps its segments on itself (`core.service.Session.append`)."""
+    from mantle.core import bridge
+    core = await offload_sync(bridge.core_session, auth, store_db, artifact_id)
+    if core is not None:
+        return await offload_sync(bridge.append, core, artifact_id, body.text)
     stream = await _stream_head(artifact_id, auth, store_db)
     ctx = _context_of(stream)
     state = (ctx.get("stream") or {}).get("state") if isinstance(ctx.get("stream"), dict) else None
@@ -6210,6 +6300,10 @@ async def finalise_stream(
     nothing and returns the same."""
     import hashlib
 
+    from mantle.core import bridge
+    core = await offload_sync(bridge.core_session, auth, store_db, artifact_id)
+    if core is not None:
+        return await offload_sync(bridge.finalise, core, artifact_id)
     stream = await _stream_doc(artifact_id, auth, store_db)
     ctx = _context_of(stream)
     if isinstance(ctx.get("stream"), dict) and ctx["stream"].get("state") == "final":

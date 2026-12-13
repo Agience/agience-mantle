@@ -427,7 +427,7 @@ def test_concurrent_resolves_after_a_write_carry_the_cone_once(store, reads, mon
     """Readers of one cone that arrive together after a reach write carry it once: the first
     holds it at the new generation and the rest read it held. Carried by every reader at once, a
     grant step rereads the principal's grants on each thread, and on a store with a grant per
-    artifact those readers held each other up for seconds (B-924)."""
+    artifact those readers held each other up for seconds."""
     import threading
     import time
 

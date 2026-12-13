@@ -6,7 +6,7 @@ each row it steps and takes it back before the next, so beside the store's busy 
 take waited out that thread's switch interval: the read took 2.6 to 5.9 s on prod, and minutes in a
 prod-shaped bench, against about a second alone. The read now comes back as one row, and the
 search's deadline interrupts it from a watchdog thread rather than through a progress handler,
-which takes the GIL the same way (B-7667).
+which takes the GIL the same way.
 """
 from __future__ import annotations
 

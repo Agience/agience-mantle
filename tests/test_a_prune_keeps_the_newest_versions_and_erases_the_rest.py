@@ -1,6 +1,6 @@
 """A prune keeps the newest earlier versions and erases the rest; the artifact stays.
 
-B-4773 (pilot A15): pruning old versions by a retention count without deleting the artifact. An
+Pruning old versions by a retention count without deleting the artifact. An
 artifact updated three times has three earlier versions, each with its own blob in the shard's CAS.
 `POST /artifacts/{id}/versions/prune {"keep": 1}` erases the two oldest: their rows and their blob
 files go, while the newest earlier version and the current one, with their blobs, stay.

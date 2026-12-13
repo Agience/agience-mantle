@@ -1,4 +1,4 @@
-"""Review 33, F1 (prepared, pending John's decision): recovery mode (offline, with the escrow
+"""Review 33, F1 (prepared, pending a decision): recovery mode (offline, with the escrow
 identity) combines this node's share with the escrow share and does not ask Origin at all, so it
 runs with Origin down and for a split charged root whose grant has ended, where Origin mints no
 delegation. Outside recovery, a refusal from Origin still never falls through to escrow."""

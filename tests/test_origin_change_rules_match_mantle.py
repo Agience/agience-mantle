@@ -63,7 +63,7 @@ def _mantle_may(db, s, node, *actions) -> bool:
 
 def _origin_decides(reach, actor, entry, **ctx) -> bool:
     b = origin_ledger.normalise(entry)
-    # A grant is made at Origin, in the person's Origin session (review 12, John 2026-11-03): its
+    # A grant is made at Origin, in the person's Origin session (review 12): its
     # rules are decided on that credential, which is where Mantle's grant rules now apply.
     if b["kind"] == "grant":
         ctx.setdefault("kind", getattr(origin_ledger, "ORIGIN_PAGE", "access"))
@@ -193,7 +193,7 @@ def test_adding_and_removing_an_edge_need_the_same_rights(world):
 
 def test_a_release_matches_the_oracle_s_authorization(world):
     """A collection key opens for exactly whom Mantle's `_authorize` opens that collection's
-    content; a master key opens for its own principal alone (John, 2026-10-31), which is narrower
+    content; a master key opens for its own principal alone, which is narrower
     than Mantle's principal-scoped check by design."""
     from mantle.search.mantle.oracle import (
         GrantDenied, KeyPurpose, KeyRequest, LightConeGrantVerifier, OracleService,

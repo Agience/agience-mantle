@@ -1,4 +1,4 @@
-"""A person's own first request on the core provisions their account (B-7070).
+"""A person's own first request on the core provisions their account.
 
 The web signs in through the core, so a person who never listed through `/artifacts` was first
 provisioned under a persona's delegation, which Origin refuses: no Inbox grants and no platform
@@ -16,23 +16,15 @@ from mantle.services.dependencies import AuthContext
 
 @pytest.fixture
 def world(monkeypatch):
-    made, reach = [], {}
+    made, accounts = [], set()
     monkeypatch.setattr(core_router, "_provisioned", set())
     monkeypatch.setattr(seed_provisioning, "provision_user",
-                        lambda db, user_id, **kw: made.append(user_id))
+                        lambda db, user_id, **kw: (made.append(user_id), accounts.add(user_id)))
+    monkeypatch.setattr(seed_provisioning, "account_made", lambda db, user_id: user_id in accounts)
 
-    class Resolver:
-        def __init__(self, db):
-            pass
-
-        def resolve(self, person, action):
-            return reach.get(person, set())
-
-    import mantle.search.mantle.lightcone as lightcone
     import mantle.db.backend as backend
-    monkeypatch.setattr(lightcone, "LightConeResolver", Resolver)
     monkeypatch.setattr(backend, "store_handle", lambda: object())
-    return made, reach
+    return made, accounts
 
 
 def _person(who, **over):
@@ -40,16 +32,15 @@ def _person(who, **over):
 
 
 def test_their_own_first_request_provisions_them_once(world):
-    made, reach = world
+    made, _ = world
     core_router.provisioned(_person("ann"))
-    reach["ann"] = {"inbox"}
     core_router.provisioned(_person("ann"))
     assert made == ["ann"]
 
 
 def test_a_person_already_provisioned_is_left_as_they_are(world):
-    made, reach = world
-    reach["bob"] = {"inbox"}
+    made, accounts = world
+    accounts.add("bob")
     core_router.provisioned(_person("bob"))
     assert made == []
 

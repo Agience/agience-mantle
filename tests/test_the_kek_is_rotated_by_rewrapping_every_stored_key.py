@@ -1,6 +1,6 @@
 """`mantle.system.rewrap_kek`: rotate the KEK (the node's `encryption.key`), review 10.
 
-John, 2026-11-02: every key from the root era rotates at cutover. The KEK wraps every stored key
+Every key from the root era rotates at cutover. The KEK wraps every stored key
 (whole master and collection keys, and this node's share of each split key) and seals the node's own
 fields (grants' names and notes, link names and their keyed tokens, secret platform settings). The
 pass re-wraps and re-seals each under the new KEK, verifies each by opening it again, and then

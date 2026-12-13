@@ -744,8 +744,10 @@ def create_collection(db: LatticeDatabase, entity: Any) -> Any:
     return entity
 
 
-def get_collection_by_id(db: LatticeDatabase, id: str) -> Optional[Any]:
-    return from_lattice_doc(db.artifacts.get_artifact(id), CollectionEntity)
+def get_collection_by_id(db: LatticeDatabase, id: str, *, strict: bool = True) -> Optional[Any]:
+    """The collection by id, or None. `strict=False` drops a body that will not open here instead of
+    raising, for a read that needs only the header (a delete)."""
+    return from_lattice_doc(db.artifacts.get_artifact(id), CollectionEntity, strict=strict)
 
 
 #: NOT `Optional`, same shape as `update_artifact` above: one
@@ -1834,7 +1836,8 @@ def erase_versions(db: LatticeDatabase, version_ids) -> Tuple[int, int]:
 
 
 def archive_artifact(db: LatticeDatabase, user_id: str, artifact_id: str) -> bool:
-    """Soft delete: mark archived, gated on a `can_delete` grant on the parent collection.
+    """Soft delete: mark archived, gated on the user reaching the parent collection for delete (a
+    grant on it or above it, `grant_service.user_has_any_action`).
 
     Announced as `artifact.deleted`, not `artifact.updated`: every container read filters
     archived versions out (`_current_in`, `list_collection_artifacts`), so from a subscriber's
@@ -1850,9 +1853,8 @@ def archive_artifact(db: LatticeDatabase, user_id: str, artifact_id: str) -> boo
     parent_id = raw.get("collection_id")
     if not parent_id:
         return False
-    grants = get_active_grants_for_principal_resource(
-        db, grantee_id=user_id, resource_id=parent_id)
-    if not any(getattr(g, "can_delete", False) for g in grants):
+    from mantle.services.grant_service import user_has_any_action
+    if not user_has_any_action(db, user_id, parent_id, "delete"):
         return False
     raw["state"] = "archived"
     _announce(db, _feed_doc(raw, modified_by=user_id), _boundary.DELETED,

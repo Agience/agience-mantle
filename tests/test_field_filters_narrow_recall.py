@@ -916,7 +916,7 @@ class TestStateIsARequestFieldNotAFilter:
 
 class TestAFilterIsNotARecall:
     def test_a_query_of_only_filters_lists_what_the_filter_names_newest_first(self, stack):
-        """B-4853 (pilot A15): a filter-only recall answered 400, so a client could not list its
+        """A filter-only recall answered 400, so a client could not list its
         PDFs, or its artifacts with a tag, without inventing a search term. It is a listing: the
         artifacts the caller can read that the filter names, ordered by recency, with no score."""
         _act(ALICE, "user")
@@ -1160,7 +1160,7 @@ def test_a_scope_naming_only_unreachable_ids_searches_NOTHING() -> None:
 
 
 class TestOwnerMeLeavesOutWhatTheCallerDidNotMake:
-    """B-4856 (pilot A15): a person's recall listed the platform's seeded artifacts beside their
+    """A person's recall listed the platform's seeded artifacts beside their
     own. `owner_id:me` keeps what the caller made, so it leaves out what the platform seeded and
     what others shared, with no special case for either; `!owner_id:me` keeps only those."""
 
@@ -1185,7 +1185,7 @@ class TestOwnerMeLeavesOutWhatTheCallerDidNotMake:
 class TestAHitIsNeverUntitled:
     @patch("mantle.search.mantle.wiring.build_sse_search_accessor")
     async def test_a_hit_with_no_title_the_caller_can_open_says_untitled(self, builder, client):
-        """B-4856: a seeded artifact's title is sealed under keys a person does not hold, and its
+        """A seeded artifact's title is sealed under keys a person does not hold, and its
         hit came back `title: null`."""
         from unittest.mock import MagicMock
 
@@ -1205,7 +1205,7 @@ class TestAHitIsNeverUntitled:
 
 
 def test_every_count_a_delete_answers_is_documented():
-    """B-4856: a client reads what each count in a DELETE response means from the schema."""
+    """A client reads what each count in a DELETE response means from the schema."""
     from mantle.routers.artifacts_router import (DeleteArtifactResponse, DeleteDestroyedCounts,
                                                  DeleteKeptCounts)
 
@@ -1215,7 +1215,7 @@ def test_every_count_a_delete_answers_is_documented():
 
 
 class TestATagIsAMembershipEdge:
-    """B-4855 (pilot A15): a tag set on create is a membership edge from a group artifact, not the
+    """A tag set on create is a membership edge from a group artifact, not the
     origin parent, so `tag:<group id>` reads the group's members, once per group per recall."""
 
     GROUP = "group-cover-art"

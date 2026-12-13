@@ -56,7 +56,7 @@ def _create(db, collection, content_type, title, user=USER, **extra):
                                             content=title, content_type=content_type)
 
 
-def _provider(db, collection, prefix="BUG", width=0, last=113, user=USER):
+def _provider(db, collection, prefix="ISSUE", width=0, last=113, user=USER):
     return _create(db, collection, PROVIDER, prefix, user=user, prefix=prefix, width=width,
                    last=last).root_id
 
@@ -73,7 +73,7 @@ def _ctx(db, artifact_id, user=USER):
     return json.loads(ctx) if isinstance(ctx, str) else dict(ctx)
 
 
-def _numbered(db, prefix="BUG", width=0, last=113):
+def _numbered(db, prefix="ISSUE", width=0, last=113):
     col = _container(db, "Backlog")
     provider = _provider(db, col, prefix=prefix, width=width, last=last)
     _edge(db, col, provider)
@@ -86,7 +86,7 @@ def test_a_create_takes_the_next_number_and_its_key(db):
     item = _create(db, col, ITEM, "the login page hangs")
     ctx = _ctx(db, item.id)
     assert ctx["number"] == 114
-    assert ctx["key"] == "BUG-114"
+    assert ctx["key"] == "ISSUE-114"
     assert _ctx(db, provider)["last"] == 114
 
 
@@ -194,7 +194,7 @@ def test_a_subcollection_without_its_own_provider_uses_its_parents(db):
             db, USER, col, context=json.dumps({"content_type": WORKSPACE_CONTENT_TYPE,
                                                "title": "sub"}),
             content="", content_type=WORKSPACE_CONTENT_TYPE).root_id
-    assert _ctx(db, _create(db, sub, ITEM, "inherits the edge").id)["key"] == "BUG-114"
+    assert _ctx(db, _create(db, sub, ITEM, "inherits the edge").id)["key"] == "ISSUE-114"
     assert _ctx(db, outer)["last"] == 114
 
 
@@ -239,11 +239,11 @@ def _update_ctx(db, artifact_id, **changes):
 def test_an_update_cannot_change_the_number_or_key(db):
     col, _ = _numbered(db)
     item = _create(db, col, ITEM, "fixed id")
-    for change in ({"number": 7}, {"key": "BUG-7"}):
+    for change in ({"number": 7}, {"key": "ISSUE-7"}):
         with pytest.raises(HTTPException) as refused:
             _update_ctx(db, item.id, **change)
         assert refused.value.status_code == 409
-    assert _ctx(db, item.id)["key"] == "BUG-114"
+    assert _ctx(db, item.id)["key"] == "ISSUE-114"
 
 
 def test_an_update_that_leaves_the_number_out_keeps_it(db):
@@ -251,7 +251,7 @@ def test_an_update_that_leaves_the_number_out_keeps_it(db):
     item = _create(db, col, ITEM, "fixed id")
     _update_ctx(db, item.id, number=None, key=None, title="renamed")
     ctx = _ctx(db, item.id)
-    assert (ctx["number"], ctx["key"], ctx["title"]) == (114, "BUG-114", "renamed")
+    assert (ctx["number"], ctx["key"], ctx["title"]) == (114, "ISSUE-114", "renamed")
 
 
 # 11
@@ -275,33 +275,33 @@ def _imported(db, titles):
     return col, provider, items
 
 
-PATTERN = r"^(?P<prefix>BUG|TASK|FR)-(?P<n>\d+)\b"
+PATTERN = r"^(?P<prefix>ISSUE|TASK|FR)-(?P<n>\d+)\b"
 
 
 def test_adopt_dry_run_writes_nothing(db):
-    col, provider, items = _imported(db, ["BUG-3: one", "BUG-12: two", "TASK-4: theirs"])
+    col, provider, items = _imported(db, ["ISSUE-3: one", "ISSUE-12: two", "TASK-4: theirs"])
     with acting_as(USER, principal_type="user"):
         report = on_create.adopt(db, provider, col, PATTERN)
     assert report["dry_run"] is True
-    assert sorted(c["key"] for c in report["changes"]) == ["BUG-12", "BUG-3"]
+    assert sorted(c["key"] for c in report["changes"]) == ["ISSUE-12", "ISSUE-3"]
     assert report["last"] == 12
     assert "number" not in _ctx(db, items[0].id)
     assert _ctx(db, provider)["last"] == 0
 
 
 def test_adopt_sets_fields_strips_titles_and_sets_last(db):
-    col, provider, items = _imported(db, ["BUG-3: one", "BUG-12: two", "TASK-4: theirs"])
+    col, provider, items = _imported(db, ["ISSUE-3: one", "ISSUE-12: two", "TASK-4: theirs"])
     with acting_as(USER, principal_type="user"):
         on_create.adopt(db, provider, col, PATTERN, dry_run=False)
     one = _ctx(db, items[0].id)
-    assert (one["number"], one["key"], one["title"]) == (3, "BUG-3", "one")
+    assert (one["number"], one["key"], one["title"]) == (3, "ISSUE-3", "one")
     assert "number" not in _ctx(db, items[2].id)
     assert _ctx(db, provider)["last"] == 12
-    assert _ctx(db, _create(db, col, ITEM, "after the import").id)["key"] == "BUG-13"
+    assert _ctx(db, _create(db, col, ITEM, "after the import").id)["key"] == "ISSUE-13"
 
 
 def test_adopt_refuses_a_duplicate_number_and_writes_nothing(db):
-    col, provider, items = _imported(db, ["BUG-3: one", "BUG-3: again"])
+    col, provider, items = _imported(db, ["ISSUE-3: one", "ISSUE-3: again"])
     with acting_as(USER, principal_type="user"), pytest.raises(HTTPException) as refused:
         on_create.adopt(db, provider, col, PATTERN, dry_run=False)
     assert refused.value.status_code == 409

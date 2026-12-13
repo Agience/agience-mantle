@@ -172,7 +172,8 @@ def _b64url(raw: bytes) -> str:
 
 
 def _load_private_key(keys_dir: Path) -> rsa.RSAPrivateKey:
-    pem = (keys_dir / "mantle.private.pem").read_bytes()
+    from mantle.key_provider import key_ref
+    pem = key_ref(keys_dir, "mantle.private.pem").read_bytes()
     return serialization.load_pem_private_key(pem, password=None)
 
 
@@ -314,7 +315,8 @@ def main(argv: list | None = None) -> int:
 
     keys_dir = Path(args.keys_dir).expanduser().resolve()
 
-    missing = [n for n in _REQUIRED if not (keys_dir / n).is_file()]
+    from mantle.key_provider import key_ref
+    missing = [n for n in _REQUIRED if not key_ref(keys_dir, n).is_file()]
     if missing:
         print("No usable keyset in %s (missing: %s)." % (keys_dir, ", ".join(missing)),
               file=sys.stderr)

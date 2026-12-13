@@ -1,7 +1,7 @@
 """A typed link says what the linked artifact is to the one it hangs from — the collection a workflow
 step reconciles, the authorizer an operator sends with — and confers nothing.
 
-2026-10-21 (John): "everything should be linked to other artifacts." A workflow's arguments named
+"everything should be linked to other artifacts." A workflow's arguments named
 artifacts as ids typed into strings; the store could link an artifact only as a plain member.
 """
 from __future__ import annotations

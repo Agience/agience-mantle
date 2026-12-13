@@ -1,20 +1,9 @@
-"""A light cone too large to materialise must not be read as "this principal has nothing".
+"""A light cone too large to materialise is not read as a new account.
 
-THE DEFECT. `list_visible` resolves the caller's read cone and, on `EdgesTruncated`, sets
-`read_authorized = set()` so the pager (`visible_page`) can answer instead. The very next branch is
-
-    if auth.user_id and not read_authorized:      # -> provision_user(...)
-
-which is the FIRST-LOGIN path. `truncated_cone` is set on the line above and is not consulted until
-three checks later, so a principal whose cone is merely too dense falls into new-user provisioning:
-a multi-write transaction, on a GET, on **every** request. It then re-resolves inside the same
-`try`, raises `EdgesTruncated` a second time, and logs *"First-login provisioning failed … "* about
-a user who has been provisioned for months.
-
-The two states are opposites. "Too many edges to materialise" and "no grants at all" produce the
-same empty set, and only `truncated_cone` distinguishes them. The router's own comment says the two
-principals in this state on node 71 "are the two that hold the corpus" — so the cost falls exactly
-on the accounts the fallback exists to serve.
+`list_visible` resolves the caller's read cone and, on `EdgesTruncated`, answers from the pager
+(`visible_page`) instead. Whether the caller's account is made is read from its own record
+(`seed_provisioning.account_made`), never from the cone, so a dense cone runs no provisioning on a
+GET, and a real first sign-in still provisions.
 """
 from __future__ import annotations
 
@@ -45,6 +34,7 @@ def truncating_cone(monkeypatch):
     monkeypatch.setattr(lc, "LightConeResolver", _Truncating)
     monkeypatch.setattr(lc, "visible_page", lambda *a, **kw: [])
     monkeypatch.setattr(sp, "provision_user", _provision)
+    monkeypatch.setattr(sp, "account_made", lambda db, user_id: True)   # made long ago
     return calls
 
 
@@ -89,16 +79,13 @@ def empty_cone(monkeypatch):
     monkeypatch.setattr(lc, "LightConeResolver", _Empty)
     monkeypatch.setattr(lc, "visible_page", lambda *a, **kw: [])
     monkeypatch.setattr(sp, "provision_user", _provision)
+    monkeypatch.setattr(sp, "account_made", lambda db, user_id: False)  # never signed in
     return calls
 
 
 @pytest.mark.asyncio
 async def test_a_genuinely_empty_cone_still_provisions(client, empty_cone):
-    """The guard must be narrow: it excludes truncation, not every empty result.
-
-    Without this, 'fix' the defect by deleting the branch and first login breaks in silence —
-    the same class of change this audit keeps finding.
-    """
+    """An account not yet made is provisioned on its first list."""
     r = await client.get("/artifacts/visible")
     assert r.status_code == 200, r.text
     assert empty_cone["provision"] == 1, (

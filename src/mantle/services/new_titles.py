@@ -4,7 +4,9 @@ A new empty artifact with no title is named after its type and numbered against 
 it ("Untitled Markdown", "Untitled Markdown 2", ...), and a new workspace against the person's
 other workspaces, so a list of new ones can be told apart. A save that blanks the title keeps a
 name: the first line of the content, else the title it had, marked to take the first line the
-content brings later. A client shows the title it reads.
+content brings later. A title named after the type is marked `titled_by: "type"`: it is a
+placeholder, and the first save that brings a content line and leaves that title as it is takes the
+line (`settle`, on every core save). A client shows the title it reads.
 """
 from __future__ import annotations
 
@@ -79,9 +81,17 @@ def needs_title(context_str: Optional[str], name: Optional[str], content: Option
     return not str(ctx.get("title") or ctx.get("filename") or "").strip()
 
 
+#: The context key a title named after its type carries, valued TITLED_BY_TYPE: the title is a
+#: placeholder, not one the writer gave.
+TITLED_BY = "titled_by"
+TITLED_BY_TYPE = "type"
+
+
 def with_title(context_str: Optional[str], title: str) -> str:
+    """The context with `title`, named after the type, so marked as a placeholder."""
     ctx = dict(context_dict(context_str) or {})
     ctx["title"] = title
+    ctx[TITLED_BY] = TITLED_BY_TYPE
     return json.dumps(ctx)
 
 
@@ -111,10 +121,17 @@ def title_on_save(context_str: Optional[str], content: Optional[str], stored: Di
     A blank title takes the content's first line (the content sent, else the stored one). With no
     line to take, it keeps the title it had and is marked to follow the content: a later save that
     brings a line and leaves that title as it is takes the line, so the order the title and the
-    content land in does not matter. A save that names another title clears the mark. Any other
-    context is returned as it came.
+    content land in does not matter. A save that names another title clears the mark. A title named
+    after the type is settled by `settle`. Any other context is returned as it came.
     """
     stored_ctx = context_dict(stored.get("context")) or {}
+    if stored_ctx.get(TITLED_BY) == TITLED_BY_TYPE:
+        sent = stored_ctx if context_str is None else context_dict(context_str)
+        if sent is not None and str(sent.get("title") or "").strip():
+            out = settle(stored_ctx, sent,
+                         content if content is not None else stored.get("content"),
+                         stored.get("content_type"))
+            return json.dumps(out) if context_str is not None or out != sent else context_str
     waiting = bool(stored_ctx.get(TITLE_FOLLOWS_CONTENT))
     ctx = context_dict(context_str)
     if context_str is None:
@@ -138,6 +155,35 @@ def title_on_save(context_str: Optional[str], content: Optional[str], stored: Di
         ctx["title"] = title or previous or "Untitled"
         ctx[TITLE_FOLLOWS_CONTENT] = True
     return json.dumps(ctx)
+
+
+_MARKS = (TITLED_BY, TITLE_FOLLOWS_CONTENT)
+
+
+def placeholder(ctx: Dict[str, Any]) -> bool:
+    """Is this context's title a placeholder: named after its type, or kept only until the content
+    brings a line?"""
+    return ctx.get(TITLED_BY) == TITLED_BY_TYPE or bool(ctx.get(TITLE_FOLLOWS_CONTENT))
+
+
+def settle(stored: Dict[str, Any], ctx: Dict[str, Any], content: Any,
+           content_type: Optional[str] = None) -> Dict[str, Any]:
+    """The context a save writes, its title settled, for a node whose stored title is a
+    placeholder (`placeholder`). A save that names another title keeps it and drops the mark; a
+    save that leaves the title and brings a content line takes the line as the title and drops the
+    mark; else the title stays a placeholder. Only text content names a title: a type whose content
+    is data (JSON, a file) keeps its placeholder until its writer names it. Any other node's
+    context is returned as it came."""
+    if not placeholder(stored) or (content_type and not content_type.startswith("text/")):
+        return ctx
+    plain = {k: v for k, v in ctx.items() if k not in _MARKS}
+    title = str(ctx.get("title") or "").strip()
+    if title and title != str(stored.get("title") or "").strip():
+        return plain
+    line = first_line(content)
+    if not line:
+        return {**ctx, **{k: stored[k] for k in _MARKS if k in stored}}
+    return {**plain, "title": line}
 
 
 def name_as_shown(doc: Any) -> Any:

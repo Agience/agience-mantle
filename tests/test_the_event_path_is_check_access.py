@@ -279,7 +279,7 @@ def test_a_deny_on_a_vanished_artifact_still_withholds_its_delete(store):
 
 
 def test_a_deny_on_a_vanished_artifact_s_parent_withholds_its_delete(store):
-    """B-5310: the artifact's row and edges are gone, and a deny sits on its parent, inside a
+    """The artifact's row and edges are gone, and a deny sits on its parent, inside a
     workspace the caller may read. The delete names that parent as its container, and the deny
     withholds it: diamond's deny side names the parent, and nothing above the deny."""
     lattice_api.create_artifact(store, Artifact(

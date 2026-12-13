@@ -60,6 +60,14 @@ def verify_key() -> Optional[Ed25519PublicKey]:
     return Ed25519PublicKey.from_public_bytes(bytes.fromhex(raw))
 
 
+def signs_elsewhere() -> bool:
+    """Whether this node takes its grants from a signer it is not: it verifies authority rows and
+    holds no key to sign one. A grant made here is pending until the signer's copy arrives; a node
+    with neither key is standalone, and its grants are active at once."""
+    return bool((os.getenv("MANTLE_MESH_AUTHORITY_PUB") or "").strip()) and not (
+        os.getenv("MANTLE_MESH_AUTHORITY_KEY") or "").strip()
+
+
 def sign_row(doc: Dict[str, Any], key: Optional[Ed25519PrivateKey]) -> Dict[str, Any]:
     """``doc`` as published: an authority row signed with ``key``, any other row unchanged.
 

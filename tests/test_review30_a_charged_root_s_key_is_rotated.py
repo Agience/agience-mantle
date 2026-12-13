@@ -1,4 +1,4 @@
-"""Review 30, F4 (John, 2026-11-08): a charged root's master key is rotated at step 21, not
+"""Review 30, F4: a charged root's master key is rotated at step 21, not
 confirmed.
 
 A root a part of which was removed is charged at Origin for good: its master key opens for its

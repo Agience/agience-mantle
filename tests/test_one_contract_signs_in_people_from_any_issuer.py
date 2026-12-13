@@ -170,7 +170,7 @@ async def test_an_agent_s_exchanged_token_acts_for_its_person_through_the_same_c
     """An agent acting for a person presents the token its provider's RFC 8693 exchange issued:
     the person in `sub`, the agent in `act`. The node verifies it as it verifies a sign-in, and
     mints nothing of its own (it signs no delegation): the caller is the person, the agent its
-    actor (B-4613). Its scopes name what it may do (B-7064): here, read."""
+    actor. Its scopes name what it may do: here, read."""
     hosted_pem, _, _ = issuers
     status = await _call(client, _token(hosted_pem, HOSTED, AUDIENCE, "hosted-1", sub="00u-ann",
                                         email="ann@example.test", email_verified=True,

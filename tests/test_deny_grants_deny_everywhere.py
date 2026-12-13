@@ -297,7 +297,7 @@ def test_a_deny_grant_is_not_a_ceiling_an_invite_can_be_minted_against(store) ->
 
 
 def test_share_and_admin_conduct_down_creation_edges_as_origin_rules(store) -> None:
-    """Share and admin read through the diamond resolver's seeds (B-4932) and conduct down creation
+    """Share and admin read through the diamond resolver's seeds and conduct down creation
     edges only (architecture §51), as Origin co-signs a grant change (`prism.trust.reach`
     `Reach.has_any_action`): a share grant on a container gives share on what was made in it, never
     on what was placed in it by a secondary edge, and a deny on the member takes it away."""

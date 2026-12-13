@@ -1,4 +1,4 @@
-"""Goldens for the aperture stop (B-1227).
+"""Goldens for the aperture stop.
 
 The context walk has no depth or node bound: it stops at the first hop that admits no new node.
 On each fixture the walk must equal an independent fixpoint closure over the fixture's own edge

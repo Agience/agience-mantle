@@ -50,7 +50,7 @@ def test_a_save_that_names_a_title_or_none_is_left_alone():
 
 
 def test_a_blanked_title_with_no_line_follows_the_content_saved_after_it():
-    """The title lands before the content (B-1651): the blank title keeps the shown one, marked,
+    """The title lands before the content: the blank title keeps the shown one, marked,
     and the content save that follows names it by its first line."""
     fresh = {"context": json.dumps({"title": "Untitled Markdown"}), "content": ""}
     kept = json.loads(new_titles.title_on_save(json.dumps({"title": ""}), None, fresh))

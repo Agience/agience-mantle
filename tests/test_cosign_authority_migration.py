@@ -146,7 +146,7 @@ def test_a_member_with_two_creation_edges_goes_with_one(db):
 
 
 def test_the_counts_are_the_stores_own_and_move_with_what_it_gains(db):
-    """B-4588: what promote compares between two readings, without planning the lattice."""
+    """What promote compares between two readings, without planning the lattice."""
     before = ca.store_counts(db)
     assert before == {"edges": 2, "roots": 1, "grants": 2}             # the link is not containment
     la.add_artifact_to_collection(db, "C", "card2", origin=True)
@@ -290,7 +290,7 @@ def test_a_long_run_says_where_it_is(caplog):
 
 
 def test_a_run_told_its_ids_plans_only_what_touches_them_without_a_full_scan(db, monkeypatch):
-    """B-4636: each seed pass replanned the whole 20 GB store (about 12 of its 30 window minutes)
+    """Each seed pass replanned the whole 20 GB store (about 12 of its 30 window minutes)
     before it posted. Told its ids, the plan reads only the edges with a listed end, the roots of
     listed principals and the grants naming a listed id."""
     full = ca.plan(db)

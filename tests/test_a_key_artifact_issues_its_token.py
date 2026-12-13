@@ -174,7 +174,7 @@ async def test_the_token_reaches_mcp_and_not_its_whole_reach_listings(keyed):
     auth = D.resolve_auth((await _key(keyed, runs, (runs,)))["issued"]["token_hash"], keyed)
     D.enforce_narrowed_bounds(auth, NS(method="POST", url=NS(path="/mcp")))
     D.enforce_narrowed_bounds(auth, NS(method="GET", url=NS(path="/credentials/self")))
-    for tool in ("list_artifacts", "recall"):
+    for tool in ("list_artifacts", "search"):
         with pytest.raises(HTTPException) as refused:
             await mcp_router._call_tool(tool, {}, auth=auth, store_db=keyed, request=None)
         assert refused.value.status_code == 403, tool

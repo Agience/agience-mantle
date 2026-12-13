@@ -95,6 +95,7 @@ from mantle.routers.type_definitions_router import router as type_definitions_ro
 from mantle.routers.operator_definitions_router import router as operator_definitions_router  # noqa: E402
 from mantle.routers.mcp_router import mcp_router  # noqa: E402
 from mantle.routers.credentials_router import router as credentials_router  # noqa: E402
+from mantle.routers.device_seal_router import router as device_seal_router  # noqa: E402
 from mantle.routers.home_enrol_router import router as home_enrol_router  # noqa: E402
 from mantle.routers.oci_router import router as oci_router  # noqa: E402
 from mantle.routers.git_router import router as git_router  # noqa: E402
@@ -1370,6 +1371,7 @@ app.include_router(type_definitions_router)
 app.include_router(operator_definitions_router)
 app.include_router(mcp_router)
 app.include_router(credentials_router)
+app.include_router(device_seal_router)
 app.include_router(home_enrol_router)
 # `/v2` — the OCI distribution surface, read-only and by digest. The registry IS the lattice: an
 # image is a collection, a blob is content, and the address is the same number. This is what closes

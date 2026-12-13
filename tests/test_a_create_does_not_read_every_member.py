@@ -1,4 +1,4 @@
-"""B-1751: placing a new member reads the collection's order from the index, not every edge back.
+"""Placing a new member reads the collection's order from the index, not every edge back.
 
 A create into a collection asked for the last `order_key`, the key before a named member, and
 whether the new root was already a member. Each read every outbound edge of the collection and

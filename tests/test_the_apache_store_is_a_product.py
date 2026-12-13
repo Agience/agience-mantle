@@ -65,7 +65,7 @@ from functools import lru_cache
 # The roots blocked for this scenario. `ember` holds the runner and the aperture; `beam` is the
 # aperture's former home. Both are the copyleft half; a `store`-profile install has neither.
 #
-# A THIRD ENTRY — the aperture library — WAS REMOVED 2026-08-25 [John]. The file no
+# A THIRD ENTRY — the aperture library — WAS REMOVED. The file no
 # longer demonstrates that a store runs with the aperture library absent - only that it runs
 # without the copyleft runner. Nothing now holds that edge at zero; it is a convention, not a gate.
 BLOCKED = ("ember", "beam")

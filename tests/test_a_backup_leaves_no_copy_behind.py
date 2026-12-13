@@ -27,7 +27,7 @@ def _copies(store):
 
 
 def test_a_snapshot_that_fails_after_the_copy_removes_it(store, monkeypatch):
-    def broken(_dirs):
+    def broken(*_args):
         raise OSError("disk full")
 
     monkeypatch.setattr(backup, "key_checks", broken)

@@ -796,6 +796,44 @@ async def backup_store(
 
 
 @router.get(
+    "/backup/core",
+    responses={**_errors(401, 403, 404), 200: {
+        "content": {"application/vnd.sqlite3": {"schema": {"type": "string", "format": "binary"}}},
+        "description": "A consistent copy of the core's store, as one SQLite file."}},
+    response_class=Response,
+    summary="Download a consistent copy of the core's store",
+    description=(
+        "Admin-only. A copy of the core's store (`mantle-core.db`: its nodes, versions, grants and "
+        "search index) taken with SQLite's `VACUUM INTO` while it runs, recording a check value "
+        "for `core.key` and `content.key` so a restore can tell its keys. Sealed fields stay sealed "
+        "and the keys are not in it. 404 on a node with no core. `python -m "
+        "mantle.scripts.restore --core FILE` puts it back beside the store's copy."
+    ),
+)
+async def backup_core(
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    from datetime import datetime as _dt
+    from pathlib import Path as _Path
+    from starlette.responses import StreamingResponse
+
+    from mantle.core.router import core_path
+    from mantle.services.backup import CORE_KEY_NAMES, snapshot, stream_once
+
+    await offload_sync(require_platform_admin, auth, store_db)
+    source = _Path(core_path())
+    if not source.is_file():
+        raise HTTPException(status_code=404, detail="this node has no core store")
+    out = await offload_sync(lambda: snapshot(source, key_names=CORE_KEY_NAMES))
+    size = out.stat().st_size
+    stamp = _dt.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return StreamingResponse(stream_once(out), media_type="application/vnd.sqlite3", headers={
+        "Content-Disposition": 'attachment; filename="mantle-core-%s.db"' % stamp,
+        "Content-Length": str(size)})
+
+
+@router.get(
     "/metrics",
     responses={**_errors(401, 403), 200: {
         "content": {"text/plain": {"schema": {"type": "string"}}},

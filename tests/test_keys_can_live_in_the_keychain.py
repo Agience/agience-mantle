@@ -108,7 +108,7 @@ def test_every_reader_takes_its_secret_from_the_keychain(keychain, tmp_path, mon
 
     from mantle.shard import region
     minted = region.principal_secret(keys, create=True)
-    assert chain.get(region.SECRET_FILENAME) == minted
+    assert chain.get(kp.entry_name(chain, keys, region.SECRET_FILENAME)) == minted
     assert region.principal_secret(keys) == minted
     assert not any(keys.iterdir()), "a minted secret goes to the Keychain, not to disk"
 
@@ -156,7 +156,7 @@ def test_a_keyset_moves_into_the_keychain_and_leaves_its_public_files(keychain, 
     moved = keys_to_keychain.move(keys, chain, say=lambda *_: None)
     assert moved == ["content.key", "encryption.key"]
     assert sorted(p.name for p in keys.iterdir()) == ["mantle.public.pem"]
-    assert chain.get("content.key") == b"c" * 44
+    assert chain.get(kp.entry_name(chain, keys, "content.key")) == b"c" * 44
 
 
 def test_a_key_that_does_not_read_back_whole_stays_on_disk(tmp_path):
@@ -170,3 +170,29 @@ def test_a_key_that_does_not_read_back_whole_stays_on_disk(tmp_path):
     with pytest.raises(kp.KeyProviderError, match="differs"):
         keys_to_keychain.move(keys, Lossy(run=FakeSecurity(), tool="security"), say=lambda *_: None)
     assert (keys / "content.key").read_bytes() == b"c" * 44
+
+
+def test_two_keysets_on_one_machine_keep_their_own_entries(keychain, tmp_path):
+    """One service, two keys directories (a shard each): each keyset writes and reads its own
+    entries, so the second neither overwrites the first's nor reads them as its own."""
+    chain, _ = keychain
+    one, two = tmp_path / "one", tmp_path / "two"
+    kp.write_key(one, "content.key", b"1" * 44)
+    assert not kp.key_ref(two, "content.key").exists(), "a fresh keyset reads as empty"
+    kp.write_key(two, "content.key", b"2" * 44, exclusive=True)
+    assert kp.key_ref(one, "content.key").read_bytes() == b"1" * 44
+    assert kp.key_ref(two, "content.key").read_bytes() == b"2" * 44
+    assert kp.entry_name(chain, one, "content.key") != kp.entry_name(chain, two, "content.key")
+
+
+def test_entries_stored_by_bare_name_stay_with_the_keyset_that_first_reads_them(keychain, tmp_path):
+    """A machine set up before keysets were told apart holds its keys by bare name: the keyset that
+    reads them first keeps them, and any other keyset on the machine sees none of them."""
+    chain, _ = keychain
+    chain.put("content.key", b"old" * 11)
+    one, two = tmp_path / "one", tmp_path / "two"
+    assert kp.key_ref(one, "content.key").read_bytes() == b"old" * 11
+    assert not kp.key_ref(two, "content.key").exists()
+    kp.write_key(two, "content.key", b"2" * 44)
+    assert kp.key_ref(one, "content.key").read_bytes() == b"old" * 11
+    assert chain.get(kp.LEGACY_OWNER) == kp.keyset_of(one).encode()

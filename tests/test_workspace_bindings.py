@@ -165,7 +165,7 @@ class TestResolveBindingArtifactIdKey:
         ws = _ws_with_bindings({"memory": {"artifact_id": "col-new"}})
         col = _col(cid="col-new")
         with (
-            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else col),
+            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid, **_kw: ws if cid == "ws-1" else col),
             patch("mantle.services.workspace_service._reaches_for",
                 side_effect=_reaches_from([MagicMock(can_read=True, can_update=True, can_create=True,
                                                    can_delete=True, can_add=True, effect="allow")])),
@@ -198,7 +198,7 @@ class TestResolveBindingMulti:
         db = MagicMock()
         ws = _ws_with_bindings({"target_collections": {"artifact_ids": ["c1", "c2"]}})
         with (
-            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else _col(cid=cid)),
+            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid, **_kw: ws if cid == "ws-1" else _col(cid=cid)),
             patch("mantle.services.workspace_service._reaches_for",
                 side_effect=_reaches_from([MagicMock(can_read=True, can_update=True, can_create=True,
                                                    can_delete=True, can_add=True, effect="allow")])),
@@ -212,7 +212,7 @@ class TestResolveBindingMulti:
         c1 = _col(owner="other-user", cid="c1")  # inaccessible
         c2 = _col(owner="user-1", cid="c2")       # accessible
 
-        def _get_col(_db, cid):
+        def _get_col(_db, cid, **_kw):
             if cid == "ws-1":
                 return ws
             if cid == "c1":
@@ -249,7 +249,7 @@ class TestResolveBindingMulti:
         ws = _ws_with_bindings({"target_collections": {"artifact_ids": ["ws-c1"]}})
         step_ctx = {"bindings": {"target_collections": {"artifact_ids": ["step-c1"]}}}
 
-        def _get_col(_db, cid):
+        def _get_col(_db, cid, **_kw):
             if cid == "ws-1":
                 return ws
             return _col(cid=cid)

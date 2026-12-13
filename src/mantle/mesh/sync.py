@@ -21,6 +21,7 @@ Direction-agnostic: the same primitive pulls peers→71 (71 prioritized) AND 71�
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import time
@@ -659,10 +660,10 @@ def _apply_artifacts(store, items: List[Dict[str, Any]], *, stats: Optional[Dict
         stats["reapplied"] = stats.get("reapplied", 0) + (len(batch) - len(nd))
     #
     #
-    declined = 0
+    declined, descended = 0, []
     if _vertices(store) is not None:
-        batch, declined = _split_unordered(store, batch)
-        if not batch:
+        batch, descended, declined = _split_unordered(store, batch)
+        if not batch and not descended:
             return declined + refused_writes
     # A peer that has not migrated sends the legacy `committed` and `draft`. Both are `live`
     # (`db/constants.state_of`), so the replica is stored as `live` — the value this node's own
@@ -671,8 +672,16 @@ def _apply_artifacts(store, items: List[Dict[str, Any]], *, stats: Optional[Dict
     # on a copy, so nothing upstream sees a changed dict. A context that holds client keys under
     # `caller` is stored with them at the top level, the same way (`_normalise_context`).
     batch = [_normalise_context(_normalise_legacy_state(d)) for d in batch]
-    written = store.artifacts.put_many(batch, batch=500, stamp_rev=False)
+    descended = [_normalise_context(_normalise_legacy_state(d)) for d in descended]
+    written = store.artifacts.put_many(batch, batch=500, stamp_rev=False) if batch else 0
     n = written if isinstance(written, int) else len(batch)
+    if descended:
+        # A version from another origin that descends from this node's (`db.lineage`): it was
+        # written after it, so it applies though `(_origin, _seq)` alone cannot order the two.
+        took = store.artifacts.put_many(descended, batch=500, stamp_rev=False,
+                                        on_unordered="take_remote")
+        n += took if isinstance(took, int) else len(descended)
+    batch = batch + descended
     n += refused_authority
     if n - refused_authority < len(batch):
         # A short write means the segment did NOT fully apply. Raise so the caller holds the cursor
@@ -680,6 +689,7 @@ def _apply_artifacts(store, items: List[Dict[str, Any]], *, stats: Optional[Dict
         raise RuntimeError("partial apply: wrote %d of %d" % (n, len(batch)))
     if _vertices(store) is not None:
         _enqueue_consumed(store, batch)
+        _settle_covered_forks(store, batch)
     _deliver_new(store, nd)
     # A declined row is handled, not lost. It was examined, a decision was recorded, and the peer
     # still holds its copy — exactly the status `put_many` gives an LWW-rejected doc. Counting it
@@ -844,7 +854,12 @@ def _load_declined(store) -> Dict[str, Any]:
 
 
 def _split_unordered(store, batch: List[Dict[str, Any]]):
-    """Partition incoming docs into (appliable, declined_count).
+    """Partition incoming docs into (appliable, descended, declined_count).
+
+    A doc from another origin than the local row's is ordered by its lineage (`db.lineage`): one
+    that descends from the local row is `descended`, applied over it; one the local row descends
+    from is older, and handled; one written apart from it is a fork, kept beside the artifact
+    (`forks_of`) and declined as the local row's replacement.
 
     Compares each doc's `(_origin, _seq)` against the local row before `put_many` sees it. `put_many`
     would reach the same verdict — it does its own LWW read — but it reports only an aggregate
@@ -852,8 +867,9 @@ def _split_unordered(store, batch: List[Dict[str, Any]]):
     unrecoverable from it. The extra keyed read per doc is what turns "the conflict counter went up
     again" into "vertex X has been unordered against origin Y for 400 rounds"."""
     from mantle.db import constants as K       # noqa: WPS433 — optional dep, lattice only
+    from mantle.db import lineage
     v = _vertices(store)
-    keep, newly = [], {}
+    keep, descended, newly, forked, older = [], [], {}, [], 0
     seen = _load_declined(store)
     for doc in batch:
         origin, sq = doc.get("_origin"), doc.get("_seq")
@@ -867,7 +883,20 @@ def _split_unordered(store, batch: List[Dict[str, Any]]):
         if K.compare_version(origin, sq, local[0], local[1]) != K.UNORDERED:
             keep.append(doc)
             continue
+        held = store.artifacts.get_artifact(str(doc.get("id"))) or {}
+        verdict = lineage.order(doc, {**held, "_origin": local[0], "_seq": local[1]})
+        if verdict == lineage.NEWER:
+            descended.append(doc)
+            continue
+        if verdict == lineage.OLDER:
+            older += 1                        # already part of the local version: handled
+            continue
+        if verdict == lineage.FORK:
+            forked.append(doc)
         newly[str(doc.get("id"))] = [origin, sq]
+    if forked:
+        _keep_forks(store, forked)
+        _settle_by_rule(store, forked)
     if newly:
         merged = dict(seen)
         merged.update(newly)
@@ -881,7 +910,131 @@ def _split_unordered(store, batch: List[Dict[str, Any]]):
         _put_op(store, {"id": _DECLINED_ID, "content_type": _DECLINED_CT, "state": "live",
                         "seen": merged, "n": len(merged), "truncated": overflow,
                         "note": "unordered concurrent authorship; no order was synthesized"})
-    return keep, len(newly)
+    return keep, descended, len(newly) + older
+
+
+# ── forks: versions of one artifact written apart ────────────────────────────────────────────────
+#
+# A version another origin wrote apart from this node's (`db.lineage.FORK`) is kept here, whole,
+# beside the artifact it forks, until a version that descends from it settles it. The record is
+# this node's own (an operational row, never replicated): each node keeps the versions it could not
+# adopt, and the peer holds its own as its live row. Bounded as the declined record is.
+_FORKS_ID = "mesh.forks"
+_FORKS_CAP = 10000
+
+
+def _load_forks(store) -> Dict[str, List[Dict[str, Any]]]:
+    d = store.artifacts.get_artifact(_FORKS_ID) or {}
+    forks = d.get("forks")
+    return forks if isinstance(forks, dict) else {}
+
+
+def _save_forks(store, forks: Dict[str, List[Dict[str, Any]]]) -> None:
+    forks = {k: v for k, v in forks.items() if v}
+    overflow = len(forks) > _FORKS_CAP
+    if overflow:
+        forks = {k: forks[k] for k in sorted(forks)[:_FORKS_CAP]}
+    _put_op(store, {"id": _FORKS_ID, "content_type": _S3SYNC_CT, "state": "live", "forks": forks,
+                    "n": len(forks), "truncated": overflow})
+
+
+def _keep_forks(store, docs: List[Dict[str, Any]]) -> None:
+    forks = _load_forks(store)
+    for doc in docs:
+        rid = str(doc.get("id"))
+        held = [f for f in forks.get(rid, [])
+                if (f.get("_origin"), f.get("_seq")) != (doc.get("_origin"), doc.get("_seq"))
+                and not (f.get("_origin") == doc.get("_origin")
+                         and isinstance(f.get("_seq"), int) and f["_seq"] < doc["_seq"])]
+        forks[rid] = held + [dict(doc)]
+    _save_forks(store, forks)
+
+
+def _settle_covered_forks(store, applied: List[Dict[str, Any]]) -> None:
+    """Drop each kept fork a version just applied descends from: that version settled it."""
+    from mantle.db import lineage
+    forks = _load_forks(store)
+    if not forks:
+        return
+    changed = False
+    for doc in applied:
+        rid = str(doc.get("id"))
+        if rid in forks:
+            left = [f for f in forks[rid] if not lineage.covers(doc, f.get("_origin"), f.get("_seq"))]
+            changed = changed or len(left) != len(forks[rid])
+            forks[rid] = left
+    if changed:
+        _save_forks(store, forks)
+
+
+def forks_of(store, artifact_id: str) -> List[Dict[str, Any]]:
+    """The versions of `artifact_id` written apart from this node's and not yet settled, each whole,
+    with the `_parent` it was written over."""
+    return list(_load_forks(store).get(str(artifact_id), []))
+
+
+def settle_fork(store, artifact_id: str, origin: str, seq: int,
+                changes: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Write the version that settles the fork `(origin, seq)` of `artifact_id`: the local version
+    with `changes` applied, naming the local version as its parent and the fork's as `_merged`.
+    It descends from both, so every peer applies it over either. `changes` are plain: on a row whose
+    content is sealed they are sealed as any edit is (`doc_boundary.encrypt_artifact_content`)."""
+    fork = next((f for f in forks_of(store, artifact_id)
+                 if (f.get("_origin"), f.get("_seq")) == (origin, seq)), None)
+    if fork is None:
+        raise KeyError("%s has no fork %s:%s" % (artifact_id, origin, seq))
+    from mantle.db import lineage
+    local = store.artifacts.get_artifact(str(artifact_id)) or {}
+    changes = dict(changes or {})
+    if isinstance(changes.get("context"), dict) and isinstance(local.get("context"), str):
+        changes["context"] = json.dumps(changes["context"])
+    doc = {**local, **changes, lineage.MERGED: [origin, seq],
+           lineage.SEEN: dict(fork.get(lineage.SEEN) or {})}
+    from mantle.db import doc_boundary
+    sealed = local.get("content_encrypted") or doc_boundary.SEALED in (
+        _ctx_of(local.get("context")) or {})
+    if changes and sealed:
+        if "content" in changes:
+            doc.pop("content_encrypted", None)
+        doc_boundary.encrypt_artifact_content(doc)
+    store.artifacts.put_artifact(doc)
+    settled = store.artifacts.get_artifact(str(artifact_id)) or {}
+    doc_boundary.emit_artifact_change(settled, doc_boundary.UPDATED)
+    _settle_covered_forks(store, [settled])
+    return settled
+
+
+def _ctx_of(ctx: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(ctx, str):
+        try:
+            ctx = json.loads(ctx)
+        except ValueError:
+            return None
+    return ctx if isinstance(ctx, dict) else None
+
+
+def _settle_by_rule(store, forked: List[Dict[str, Any]]) -> None:
+    """Settle each kept fork whose type declares a merge rule (`mesh.merge`), with no person.
+
+    Both nodes keep the fork, and two settling versions written apart would fork again, so one
+    settles it: the node whose origin sorts first of the two. The other applies that version when
+    it arrives, since it descends from both. A fork that cannot be merged here (its content cannot be
+    opened on this node) is kept for a person and logged."""
+    from mantle.mesh import merge
+    me = _origin_of(store)
+    for doc in forked:
+        rule = merge.rule_of(doc.get("content_type"))
+        if not rule or not me or str(me) > str(doc.get("_origin")):
+            continue
+        local = store.artifacts.get_artifact(str(doc.get("id")))
+        if not local:
+            continue
+        try:
+            settle_fork(store, str(doc["id"]), doc["_origin"], doc["_seq"],
+                        merge.merged(local, doc, rule))
+        except Exception as exc:  # noqa: BLE001 — a fork left for a person is not a failed round
+            log.warning("mesh: fork of %s by %s was not merged by its type's rule: %s",
+                        doc.get("id"), doc.get("_origin"), type(exc).__name__)
 
 
 def unordered_report(store) -> Dict[str, Any]:

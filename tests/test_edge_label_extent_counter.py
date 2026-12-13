@@ -290,6 +290,10 @@ def test_a_read_only_audit_writes_no_certificate(tmp_path):
 _COUNT_STAR_CEILING = {
     os.path.join("mantle", "shard", "sqlite_store.py"): 2,
     os.path.join("mantle", "mesh", "sync.py"): 1,
+    # The storage report counts a copy's rows on purpose: it runs offline, read-only, over the
+    # SQLite files of a node's data folder (the core's `nodes` and `versions`, a lattice's
+    # `vertex` and `event_log`, and `dbstat`), never on a serving path.
+    os.path.join("mantle", "system", "storage_report.py"): 9,
 }
 
 #: Call names whose FIRST argument is SQL. Scoped to the call argument, not to the file, for the

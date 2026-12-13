@@ -2,7 +2,7 @@
 
 The event loop serves every request on the process. The bulk lane's give-way (`services.thread_lanes`) reaches only
 work in worker threads, so per-row work on a page of up to 1000 rows that ran on the loop would hold every
-interactive request behind it, whatever the lanes did (B-987). An MCP `get_children` reads its page from the core,
+interactive request behind it, whatever the lanes did. An MCP `get_children` reads its page from the core,
 encodes it and renders the response: each of those runs in a worker thread.
 """
 from __future__ import annotations

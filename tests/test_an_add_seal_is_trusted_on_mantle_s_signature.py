@@ -1,5 +1,5 @@
-"""An Add seal is trusted on Mantle's own signature when no collection key is at hand (John,
-2026-11-12). Under custody a collection key stays cached 30 s after a reader's open, and a timer
+"""An Add seal is trusted on Mantle's own signature when no collection key is at hand.
+Under custody a collection key stays cached 30 s after a reader's open, and a timer
 fires minutes or hours later: it must still seal its run to the collection. A reader's open writes
 the seal with the MAC and a signature by Mantle's key; without the key, only the signature
 decides. A seal planted by a store write alone carries no valid signature and takes no write.

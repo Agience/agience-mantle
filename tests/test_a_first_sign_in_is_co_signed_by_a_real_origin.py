@@ -2,7 +2,7 @@
 changes through Mantle's own Origin client to Origin's own routes, and Origin decides them by its
 own rules on its own replica.
 
-John, 2026-11-01: "We don't need a shared people directory. Their own card belongs to themselves,
+"We don't need a shared people directory. Their own card belongs to themselves,
 and they can share it in a collection they can add to. But a signup could also produce a card that
 goes into a platform collection that is separate, belonging to the platform."
 
@@ -10,7 +10,7 @@ The person's card is their own root, created on their own credential with their 
 in one Origin-issued batch, and no one else holds anything on it. The platform's sign-up card is
 not written: no credential either side holds today lets it into a platform collection (the person
 holds no Add there, and the platform's background delegation adds no edge). The last tests here
-hold that, on Origin's own rules, until John decides how a platform collection receives it.
+hold that, on Origin's own rules, until it is decided how a platform collection receives it.
 """
 from __future__ import annotations
 
@@ -221,7 +221,7 @@ def test_the_whole_first_sign_in_is_co_signed_at_a_real_origin(custodian, node, 
     assert [(g, t) for g, t, _a, _s in _grants_on(card)] == [(alice, "user")]
 
 
-# -- the platform's user list: Origin's own records (John, 2026-11-02) ----------------------------
+# -- the platform's user list: Origin's own records ----------------------------
 
 @pytest.fixture
 def pinned_authorities(origin_client, monkeypatch):

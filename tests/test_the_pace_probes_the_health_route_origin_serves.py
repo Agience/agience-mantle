@@ -1,7 +1,7 @@
 """The pace times Origin's health check on the route Origin serves.
 
 It asked `/health`, which Origin answers 404, so every probe read as no answer and every paced job
-slowed to its floor: the promote's ledger co-sign ran at 6% of its rate for minutes (B-7457). The
+slowed to its floor: the promote's ledger co-sign ran at 6% of its rate for minutes. The
 route is read from Origin's own app here, so a renamed health route fails this test, not a
 deploy's timing.
 """

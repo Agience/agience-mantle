@@ -1,4 +1,4 @@
-"""Inside one request the oracle reads a requester's grants once (B-1053).
+"""Inside one request the oracle reads a requester's grants once.
 
 A page of encrypted artifacts asks the oracle for a key twice per artifact. With the memo TTL at
 0 every ask re-read every grant the user holds. `one_read()` holds them for the request; the next
@@ -85,7 +85,7 @@ def test_a_nested_scope_shares_the_outer_one():
 
 
 def test_a_listed_page_opens_its_bodies_in_one_scope(monkeypatch):
-    """B-4411: `_decrypt_page` opened each member outside any scope, so each body's key ask
+    """`_decrypt_page` opened each member outside any scope, so each body's key ask
     re-read the caller's grants, and a page by the Board account held the lane for minutes."""
     from mantle.routers import artifacts_router
     from mantle.search.mantle import oracle

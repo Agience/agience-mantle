@@ -122,7 +122,7 @@ def test_denied_source_prevents_the_link_and_the_read(parsed, source_entity):
 
 
 def test_link_edge_is_never_creation_lineage_and_conducts_only_with_share(parsed, source_entity):
-    """The edge is a link, never the source's creation edge. Since BUG-074 (John, 2026-11-14) a
+    """The edge is a link, never the source's creation edge. A
     grant flows along every `contains` edge by its mask, so a link that conducts is a share: it
     conducts only when the caller holds Share on the source, and then only what the caller holds,
     less Share and Admin (`dependencies.link_mask`). Otherwise it is blocked (`[]`). It is never

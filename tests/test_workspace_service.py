@@ -236,11 +236,12 @@ class TestWorkspaceCrud:
                 ws_svc.get_workspace(db, "user-1", "ws-1")
         assert ei.value.status_code == 404
 
-    def test_create_workspace_artifact_grants_owner_directly(self):
-        # A child artifact's creator gets a DIRECT owner grant (full CRUDEASIO) on the
-        # artifact — ownership is a grant on the artifact, not just edge propagation.
+    def test_a_creator_with_the_owner_s_rights_gets_no_grant(self):
+        # Ownership comes from containment (Pharos design/ownership-from-containment.md): the
+        # creator reaches the new artifact through its creation edge, so the create writes no grant.
         db = MagicMock()
         with (
+            patch("mantle.services.workspace_service._searched_home", return_value=True),
             patch("mantle.services.workspace_service.get_workspace"),
             patch("mantle.services.workspace_service.store.create_artifact"),
             patch("mantle.services.workspace_service.store.add_artifact_to_collection"),
@@ -253,14 +254,11 @@ class TestWorkspaceCrud:
                 db, "user-1", "ws-1", context="{}", content="", order_key="a0",
                 enqueue_index=False,
             )
-        grant.assert_called_once()
-        kw = grant.call_args.kwargs
-        assert kw["user_id"] == "user-1"
-        assert kw["collection_id"] == art.root_id
-        assert kw["can_admin"] is True and kw["can_read"] is True
+        grant.assert_not_called()
+        assert art.root_id
 
     def test_a_creator_without_the_owner_s_rights_gets_update_alone(self):
-        """BUG-118: whoever creates an artifact may change it; read still comes from the container."""
+        """Whoever creates an artifact may change it; read still comes from the container."""
         db = MagicMock()
         with (
             patch("mantle.services.workspace_service.get_workspace"),
@@ -886,7 +884,7 @@ class TestRemoveArtifactFromWorkspace:
     """Removing never destroys. Held elsewhere, the artifact loses its edge here (and, when homed
     here, its index entry here). Held nowhere else, it is archived in place and keeps its edge, so
     the container's archived listing still finds it; that needs `update` on the artifact, and is
-    refused without it rather than orphaning the artifact. 2026-10-14, John: Remove only unlinks.
+    refused without it rather than orphaning the artifact: Remove only unlinks.
     """
 
     @pytest.fixture(autouse=True)
@@ -1072,7 +1070,7 @@ class TestBindingResolution:
         ws = _ws_with_bindings({"memory": {"artifact_id": "col-1"}})
         col = _col()
         with (
-            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else col),
+            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid, **_kw: ws if cid == "ws-1" else col),
             patch("mantle.services.workspace_service._reaches_for",
                 side_effect=_reaches_via(self._grants_for_all())),
         ):
@@ -1098,7 +1096,7 @@ class TestBindingResolution:
         ws = _ws_with_bindings({"memory": {"artifact_id": "col-1"}})
         col = _col(owner="other-user")
         with (
-            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else col),
+            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid, **_kw: ws if cid == "ws-1" else col),
             patch("mantle.services.workspace_service._reaches_for",
                 side_effect=_reaches_via(self._grants_for_ws_only())),
         ):
@@ -1108,7 +1106,7 @@ class TestBindingResolution:
     def test_resolve_collection_not_found_returns_none(self):
         db = MagicMock()
         ws = _ws_with_bindings({"memory": {"artifact_id": "col-gone"}})
-        with patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else None):
+        with patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid, **_kw: ws if cid == "ws-1" else None):
             result = ws_svc.resolve_binding(db, "user-1", "ws-1", "memory")
         assert result is None
 
@@ -1118,7 +1116,7 @@ class TestBindingResolution:
         col_t = _col(cid="col-transform")
         transform_ctx = {"bindings": {"tools": {"artifact_id": "col-transform"}}}
         with (
-            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else col_t),
+            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid, **_kw: ws if cid == "ws-1" else col_t),
             patch("mantle.services.workspace_service._reaches_for",
                 side_effect=_reaches_via(self._grants_for_all())),
         ):
@@ -1132,7 +1130,7 @@ class TestBindingResolution:
         transform_ctx = {"bindings": {"tools": {"artifact_id": "col-transform"}}}
         step_ctx = {"bindings": {"tools": {"artifact_id": "col-step"}}}
         with (
-            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else col_s),
+            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid, **_kw: ws if cid == "ws-1" else col_s),
             patch("mantle.services.workspace_service._reaches_for",
                 side_effect=_reaches_via(self._grants_for_all())),
         ):
@@ -1146,7 +1144,7 @@ class TestBindingResolution:
         step_ctx = {"bindings": {}}
         transform_ctx = {"bindings": {}}
         with (
-            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else col),
+            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid, **_kw: ws if cid == "ws-1" else col),
             patch("mantle.services.workspace_service._reaches_for",
                 side_effect=_reaches_via(self._grants_for_all())),
         ):
@@ -1160,7 +1158,7 @@ class TestBindingResolution:
             "tools": {"artifact_id": "col-t"},
             "data": {"artifact_id": "col-d"},
         })
-        def _get_col(_db, cid):
+        def _get_col(_db, cid, **_kw):
             if cid == "ws-1":
                 return ws
             return _col(cid=cid)
@@ -1180,7 +1178,7 @@ class TestBindingResolution:
         })
         col_m = _col(cid="col-m")
         col_t = _col(owner="other-user", cid="col-t")
-        def _get_col(_db, cid):
+        def _get_col(_db, cid, **_kw):
             if cid == "ws-1":
                 return ws
             if cid == "col-m":
@@ -1209,7 +1207,7 @@ class TestBindingResolution:
         db = MagicMock()
         ws = _ws_with_bindings({"memory": {"artifact_id": "col-m"}})
         transform_ctx = {"bindings": {"tools": {"artifact_id": "col-t"}}}
-        def _get_col(_db, cid):
+        def _get_col(_db, cid, **_kw):
             if cid == "ws-1":
                 return ws
             return _col(cid=cid)
@@ -1238,7 +1236,7 @@ class TestBindingResolution:
                 )]
             return []
         with (
-            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid: ws if cid == "ws-1" else col),
+            patch("mantle.services.workspace_service.store.get_collection_by_id", side_effect=lambda _db, cid, **_kw: ws if cid == "ws-1" else col),
             patch("mantle.services.workspace_service._reaches_for",
                 side_effect=_reaches_via(_grants)),
         ):

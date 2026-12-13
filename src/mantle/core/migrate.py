@@ -21,17 +21,29 @@ the current store changed after the core's copy of it, and keeps one the core ch
 newer write wins. Edges,
 links and grants are written again on every run, and a link already held is kept. `dry_run` walks and counts and writes nothing.
 
+A file moves too. A node whose bytes the current store holds under its own envelope
+(`content_key`, `content_cas_ref`) is read once through the current store's byte path, as the
+person, and held by the core (`Session.put_bytes`): sealed under the node's root and named by its
+`content_ref`, so it opens with no current-store grant. A file the core already holds is not read
+again. One that does not open is listed under `unopened_files` and left where it is; one the person
+may not update is its owner's to move, on the owner's run, and is counted under `files_left`.
+
 The report's counts are the check: every node walked is in the core, every edge and named link
-is in the core, and nothing walked failed to open.
+is in the core, nothing walked failed to open, and every file the person moves opens on the
+core.
 
     python -m mantle.core.migrate --as PERSON [--dry-run]
+    python -m mantle.core.migrate --all [--dry-run]
 
-runs it on this node's store (`MANTLE_LATTICE_PATH`) into its core (`MANTLE_CORE_PATH`) as PERSON.
+runs it on this node's store (`MANTLE_LATTICE_PATH`) into its core (`MANTLE_CORE_PATH`) as PERSON,
+or as each person who holds a grant of their own (`migrate_all`), one after another. It prints one
+JSON report per person, then one line totalling them, and exits 1 when any person's run is not ok.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 import time
 from dataclasses import dataclass, field
@@ -41,6 +53,8 @@ from mantle.attenuation import ACTIONS, Mask
 from mantle.core.reach import Reach
 from mantle.core.service import Core
 from mantle.core.store import GrantRow, Node, now
+
+logger = logging.getLogger(__name__)
 
 _ALLOW = Mask.of(()).code       # the allow bit alone
 
@@ -58,12 +72,19 @@ class Report:
     core_links: int = 0
     skipped: int = 0
     refreshed: int = 0
+    files: int = 0
+    files_moved: int = 0
+    files_left: int = 0
+    unopened_files: List[str] = field(default_factory=list)
     dry_run: bool = False
     seconds: float = 0.0
+    #: Why this person's run stopped, when it did; the run goes on to the next person.
+    error: str = ""
 
     @property
     def ok(self) -> bool:
-        return (not self.dry_run and not self.unopened and self.core_nodes == self.nodes
+        return (not self.dry_run and not self.error and not self.unopened and not self.unopened_files
+                and self.core_nodes == self.nodes
                 and self.core_edges == self.edges and self.core_links == self.links)
 
     def as_dict(self) -> Dict[str, Any]:
@@ -71,7 +92,10 @@ class Report:
                 "grants_kept": self.grants_kept, "unopened": len(self.unopened),
                 "core_nodes": self.core_nodes, "core_edges": self.core_edges,
                 "links": self.links, "core_links": self.core_links,
-                "skipped": self.skipped, "refreshed": self.refreshed, "dry_run": self.dry_run,
+                "skipped": self.skipped, "refreshed": self.refreshed,
+                "files": self.files, "files_moved": self.files_moved,
+                "files_left": self.files_left, "unopened_files": len(self.unopened_files),
+                "dry_run": self.dry_run, "error": self.error,
                 "seconds": round(self.seconds, 1), "ok": self.ok}
 
 
@@ -161,6 +185,7 @@ def migrate(db, core: Core, principal: str, *, dry_run: bool = False) -> Report:
     edges = sorted(set(edges))
     links = _links(db, set(docs))
     rep.nodes, rep.edges, rep.links = len(docs), len(edges), len(links)
+    rep.files = sum(1 for d in docs.values() if _file_of(d))
     store = core.store
     held_at = {n.id: n.updated_at for n in store.nodes(list(docs))}
     stale = {rid for rid, at in held_at.items()
@@ -188,8 +213,9 @@ def migrate(db, core: Core, principal: str, *, dry_run: bool = False) -> Report:
             ctx = _context(d)
             ctype = d.get("content_type") or ctx.get("content_type") or "application/octet-stream"
             t = now()
-            blob = s.seal.seal(origin[rid], rid, {"context": ctx, "content": d.get("content"),
-                                                   "created_by": d.get("created_by") or ""})
+            record = {"context": ctx, "content": d.get("content"),
+                      "created_by": d.get("created_by") or ""}
+            blob = s.seal.seal(origin[rid], rid, s.seal.sign(rid, record, by=principal, parent=None))
             created = d.get("created_time") or d.get("created_at") or t
             modified = _ts(d.get("modified_time") or d.get("modified_at"), t)
             sealed.append((Node(rid, origin[rid], str(ctype), _ts(created, t), modified, blob,
@@ -199,6 +225,7 @@ def migrate(db, core: Core, principal: str, *, dry_run: bool = False) -> Report:
     _in_one(store, lambda: [store.put_edge(a, b, origin=o, propagate=p) for a, b, o, p in edges])
     _in_one(store, lambda: [store.put_link(a, name, b) for a, name, b in links])
     rep.grants_kept = _in_one(store, lambda: _collapse(core, principal, held))
+    _move_files(core.session(principal), docs, rep)
     rep.core_nodes = len(store.nodes(list(docs)))
     present = {(e.src, e.dst) for dst in {d for _, d, _, _ in edges} for e in store.parents(dst)}
     rep.core_edges = sum(1 for src, dst, _, _ in edges if (src, dst) in present)
@@ -207,6 +234,81 @@ def migrate(db, core: Core, principal: str, *, dry_run: bool = False) -> Report:
     rep.core_links = sum(1 for link in links if link in held)
     rep.seconds = time.perf_counter() - t0
     return rep
+
+
+def _file_of(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """The current store's address of `doc`'s file: its `content_key` and `content_cas_ref`, or
+    nothing for a doc that holds no file there. A file is one the byte path recorded, by its local
+    address or its hash; a `content_key` alone names where a file would go, and a doc whose body
+    is held inline carries one with nothing there."""
+    ctx = _context(doc)
+    if not (ctx.get("content_cas_ref") or ctx.get("content_sha256")):
+        return {}
+    return {k: ctx[k] for k in ("content_key", "content_cas_ref") if ctx.get(k)}
+
+
+def _move_files(s, docs: Dict[str, Dict[str, Any]], rep: Report) -> None:
+    """Read each walked file the core does not yet hold through the current store's byte path and
+    hold it on the core, as `s`'s person (module docstring)."""
+    import logging
+    from mantle.core.service import NotFound
+    from mantle.db.doc_boundary import content_key_scope
+    from mantle.services.content_service import get_bytes_decrypted
+    log = logging.getLogger(__name__)
+    store = s.core.store
+    for rid, doc in docs.items():
+        where = _file_of(doc)
+        node = store.node(rid) if where else None
+        if node is None or node.content_ref:
+            continue
+        if not s.reach.can(rid, "update"):
+            rep.files_left += 1
+            continue
+        try:
+            data = get_bytes_decrypted(where.get("content_key"), doc.get("created_by"),
+                                       cas_ref=where.get("content_cas_ref"),
+                                       collection_id=content_key_scope(doc))
+            s.put_bytes(rid, data)
+            rep.files_moved += 1
+        except NotFound:
+            rep.files_left += 1
+        except Exception:
+            log.warning("migrate: the file of %s did not open; it is left where it is", rid,
+                        exc_info=True)
+            rep.unopened_files.append(rid)
+
+
+def migrate_all(db, core: Core, *, dry_run: bool = False) -> Dict[str, Report]:
+    """`migrate` for each person who holds an active grant of their own, each as that person. A
+    person whose run stops is reported not ok with why, and the run goes on to the next."""
+    from mantle.services.acting_principal import acting_as
+    from mantle.system.collapse_grants import people
+    out: Dict[str, Report] = {}
+    for person in people(db):
+        try:
+            with acting_as(person, principal_type="user"):
+                out[person] = migrate(db, core, person, dry_run=dry_run)
+        except Exception as exc:  # noqa: BLE001 — one person's stop is their report, not everyone's
+            logger.warning("core migrate: %s stopped", person, exc_info=True)
+            out[person] = Report(dry_run=dry_run, error=f"{type(exc).__name__}: {exc}")
+    return out
+
+
+def summary(reports: Dict[str, Report]) -> Dict[str, Any]:
+    """One line for a run over many people: how many, the files moved and left unopened, and
+    whether every person's run is ok."""
+    reps = list(reports.values())
+    return {"people": len(reps), "files": sum(r.files for r in reps),
+            "files_moved": sum(r.files_moved for r in reps),
+            "unopened": sum(len(r.unopened) for r in reps),
+            "unopened_files": sum(len(r.unopened_files) for r in reps),
+            "not_ok": sorted(p for p, r in reports.items() if not _fine(r)),
+            "ok": all(_fine(r) for r in reps)}
+
+
+def _fine(r: Report) -> bool:
+    """A person's run that is ok, or a dry run that did not stop."""
+    return r.ok or (r.dry_run and not r.error)
 
 
 def _in_one(store, fn):
@@ -285,19 +387,27 @@ def _start():
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m mantle.core.migrate",
                                  description="Copy what a person reaches into the core.")
-    ap.add_argument("--as", dest="person", required=True, help="the person's user id")
+    who = ap.add_mutually_exclusive_group(required=True)
+    who.add_argument("--as", dest="person", help="the person's user id")
+    who.add_argument("--all", action="store_true", help="every person holding a grant")
     ap.add_argument("--dry-run", action="store_true", help="walk and count; write nothing")
     args = ap.parse_args(argv)
     from mantle.core.router import get_core
     from mantle.services.acting_principal import acting_as
     db = _start()
-    with acting_as(args.person, principal_type="user"):
-        rep = migrate(db, get_core(), args.person, dry_run=args.dry_run)
-    print(json.dumps(rep.as_dict()))
-    return 0 if (rep.ok or rep.dry_run) else 1
+    if args.all:
+        reports = migrate_all(db, get_core(), dry_run=args.dry_run)
+    else:
+        with acting_as(args.person, principal_type="user"):
+            reports = {args.person: migrate(db, get_core(), args.person, dry_run=args.dry_run)}
+    for person, rep in reports.items():
+        print(json.dumps({"person": person, **rep.as_dict()}))
+    total = summary(reports)
+    print(json.dumps({"total": total}))
+    return 0 if total["ok"] else 1
 
 
-__all__ = ["BATCH", "Report", "main", "migrate"]
+__all__ = ["BATCH", "Report", "main", "migrate", "migrate_all", "summary"]
 
 
 if __name__ == "__main__":

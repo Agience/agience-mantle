@@ -1,5 +1,5 @@
 """The allow/deny rules a grant check keeps, read through `grant_service.user_has_any_action`, which
-answers from the diamond resolver (B-4932):
+answers from the diamond resolver:
 
     if any(flag and grant_is_deny(g) for g in grants):
         allowed = False

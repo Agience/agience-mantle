@@ -1,8 +1,8 @@
 """A create reads the writer's grants on the container's light cone, never every grant the writer holds.
 
-Each create gives its writer an owner grant on what it made, so a writer who has made a thousand artifacts holds a
-thousand grants. The create's own reach check (may the writer read the container, and does it hold the owner's
-rights there) must cost the same at the thousandth create as at the fifth (B-768).
+A writer may hold many grants (shares, and the owner grants made before ownership came from containment). The
+create's own reach check (may the writer read the container, and does it hold the owner's rights there) must cost
+the same however many they hold.
 """
 from __future__ import annotations
 

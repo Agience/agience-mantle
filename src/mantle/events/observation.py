@@ -187,7 +187,8 @@ def ensure_observations_container(store_db, principal_id: str) -> Optional[str]:
 
 
 def descriptors(hits: Sequence[Any]) -> List[Dict[str, Any]]:
-    """Result descriptors for the payload: identity and score, never a body.
+    """Result descriptors for the payload: id, score, content type and collection, never a body
+    nor a sealed field such as a title (Pharos §24: everything content-related is sealed).
 
     Takes hits in either shape the tools produce — a mapping (`recall`) or an entity with
     attributes — because this is called from the one funnel every tool passes through and that
@@ -201,7 +202,7 @@ def descriptors(hits: Sequence[Any]) -> List[Dict[str, Any]]:
             def get(k, _h=h):  # noqa: E306
                 return getattr(_h, k, None)
         d = {"id": get("id")}
-        for field in ("score", "title", "content_type", "collection_id"):
+        for field in ("score", "content_type", "collection_id"):
             v = get(field)
             if v is not None:
                 d[field] = v

@@ -724,7 +724,7 @@ class LightConeResolver:
         each artifact the person makes adds one) and the ids a reach step since names (an edge or a
         grant on one); a relabel, a removal of many edges at once or a gap in the log reads them
         all. On a node where one person writes nearly everything, remaking the whole answer each
-        time their grants changed held a search for seconds (B-7401). Read afresh for a principal
+        time their grants changed held a search for seconds. Read afresh for a principal
         whose grants are not held."""
         wanted = frozenset(str(i) for i in ids)
         if not self._holds_grants(principal_type):
@@ -1066,8 +1066,8 @@ def _collections_of(store_db, artifact_ids) -> Dict[str, str]:
     """Each id's `collection_id` ("" when its document names none), for MANY ids; an id the store
     does not hold is absent. Custody needs only this field of each granted artifact, and a person
     holds a grant on every artifact they made, so the field is read in SQL, 400 ids a statement,
-    and no document is parsed in Python: parsing 74,000 of them held a search on prod for 6.5 s
-    (B-7401). An id answered only by its root (`_resolve_roots`), or a store with no SQL, is read
+    and no document is parsed in Python: parsing 74,000 of them held a search on prod for 6.5 s.
+    An id answered only by its root (`_resolve_roots`), or a store with no SQL, is read
     whole by `_raw_artifacts`, as before."""
     wanted = [str(a) for a in artifact_ids]
     out: Dict[str, str] = {}
@@ -1278,7 +1278,7 @@ def _collection_ids(store_db, content_type: str) -> List[str]:
     """The ids of the store's live collections, in id order: the rows `list_artifacts` would give
     for the type (archived left out), their ids read in SQL with no document parsed. Every custody
     answer lists them, and parsing every collection's document cost each first search and each
-    warmed holder a fixed tenth of a second on a store of thousands of collections (B-6984). A
+    warmed holder a fixed tenth of a second on a store of thousands of collections. A
     store with no SQL handle lists them whole."""
     try:
         conn = store_db.artifacts.db.read()
@@ -1368,7 +1368,7 @@ def _custody_contexts(store_db, lightcone, principal_id: str, action: str,
             return {}
 
     # Each granted artifact's collection, held per artifact (`held_by_id`): a new grant reads its
-    # own artifact alone, and an edge or grant on one reads that one again (B-7401).
+    # own artifact alone, and an edge or grant on one reads that one again.
     held = getattr(lightcone, "held_by_id", None)
     found = (held(principal_id, principal_type, ("collection of",), direct_ids, _read)
              if held is not None else _read(sorted(direct_ids)))
@@ -1382,7 +1382,7 @@ def _custody_contexts(store_db, lightcone, principal_id: str, action: str,
     except Exception:  # noqa: BLE001 — no principal resolved confers no custody
         cells = {}
     part("cells")
-    # Custody's own parts, so a slow custody on a node names the part (B-7401).
+    # Custody's own parts, so a slow custody on a node names the part.
     logger.info("custody: %d collections, %d direct grants; %s", len(collections), len(direct_ids),
                 " ".join("%s=%.2fs" % kv for kv in parts.items()))
     return sorted((cell, c) for c, cell in cells.items() if cell)

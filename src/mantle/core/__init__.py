@@ -18,7 +18,6 @@ DEFERRED = {
     "the mesh and peer sync": "§24 (linking to peers), §44-§48",
     "the events socket": "§38, §40",
     "the operation dispatcher": "§24 (lives in the gateway)",
-    "the vector read seam": "§24 (search degrades to lexical)",
     "MCP tool-call observations": "the tools the core answers record no observation",
     "grants that expire, and grants to an invite, a group or a grant key":
         "not copied to the core (`mantle.core.grants`): a time-limited share stays off it",

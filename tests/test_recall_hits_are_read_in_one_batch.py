@@ -1,4 +1,4 @@
-"""Recall hits are read in one batch by the one batch reader, not hit by hit (B-5627).
+"""Recall hits are read in one batch by the one batch reader, not hit by hit.
 
 Recall hydration (`router_accessor._hydrate`) reads its page through `db.batch_read.read_many`: one
 lineage read and one keyed read for the whole page, and one non-strict decrypt per hit, all inside one

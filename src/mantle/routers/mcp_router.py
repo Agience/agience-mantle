@@ -5,11 +5,11 @@
 
 The surface is round: a client that can only read what something else put there has no use for
 a store, so the tools cover the whole loop: `create_artifact`, `update_artifact` and
-`delete_artifact` write, `recall` finds. Neither is a second implementation — each dispatches
+`delete_artifact` write, `search` finds. Neither is a second implementation — each dispatches
 into the same REST handler `POST`/`PATCH`/`DELETE /artifacts` use, so the self-grant, the
 indexing, the field filters, the coverage ordering and every 400 are the API's own. A
 collection is an artifact like any other (`content_type` `application/vnd.agience.collection+json`),
-so these five tools are also the whole CRUD+recall surface for collections — there is no
+so these five tools are also the whole CRUD and search surface for collections — there is no
 second set of collection-shaped tools to keep in step with these.
 
 Grants are managed here too: `issue_grant`, `revoke_grant` and `list_grants` dispatch into the
@@ -108,7 +108,7 @@ TOOLS: List[Dict[str, Any]] = [
         "title": "List artifacts",
         "description": (
             "List artifacts the caller may act on, in id order unless `sort` names a field — NOT newest first, and not by "
-            "relevance to anything. This tool matches on nothing; use `recall` to find something. "
+            "relevance to anything. This tool matches on nothing; use `search` to find something. "
             "Returns only what the caller's grants reach, so an artifact absent from this list "
             "may exist and simply not be visible."
         ),
@@ -188,11 +188,11 @@ TOOLS: List[Dict[str, Any]] = [
         "description": (
             "Store something in the lattice — a conversation, a note, a document — and get the "
             "stored artifact back, including the `id` to read it by. The creator receives an "
-            "owner grant on it, so what you write here you can read and recall afterwards.\n"
+            "owner grant on it, so what you write here you can read and search for afterwards.\n"
             "Omit `container_id` for a top-level artifact; supply it to file the artifact inside "
             "that collection instead — the caller needs create permission on it. Either way the "
-            "artifact is live and immediately recallable, and later edits through "
-            "`update_artifact` stay recallable: they rewrite the live version in place.\n"
+            "artifact is live and immediately searchable, and later edits through "
+            "`update_artifact` stay searchable: they rewrite the live version in place.\n"
             "PASS `identity` WHEN THIS THING MAY BE STORED AGAIN — a file you will re-capture, a "
             "session you will extend, a note you will revise. It makes the write idempotent, so "
             "the second call updates the first artifact rather than leaving two copies with "
@@ -205,8 +205,8 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": (
                         "The body to store. A whole conversation transcript is an ordinary "
-                        "value here — it is encrypted at rest and its words are what the "
-                        "`query_text` terms of `recall` match against."
+                        "value here, encrypted at rest. `search` matches the title, "
+                        "description and tags, not the body."
                     ),
                 },
                 "name": {"type": "string", "description": "Short human-readable label."},
@@ -215,32 +215,31 @@ TOOLS: List[Dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": (
                         "Ids of group artifacts to file it in as well, one membership each: a tag "
-                        "is a membership, and `recall` finds it with `tag:<group id>`. Every group "
+                        "is a membership. Every group "
                         "must take the caller's add, or nothing is created."
                     ),
                 },
                 "description": {
                     "type": "string",
-                    "description": "One-line summary. Recallable through the `description:` filter.",
+                    "description": "One-line summary. `search` matches its words.",
                 },
                 "content_type": {
                     "type": "string",
                     "description": (
                         "MIME label for the content, e.g. `text/markdown`. An opaque label — "
-                        "Mantle resolves it to no schema — and the value the `content_type:` "
-                        "(alias `type:`) recall filter selects on.\n"
+                        "Mantle resolves it to no schema, and each `search` result carries it.\n"
                         "SUPPLY IT FOR ANYTHING THAT IS NOT A CONTAINER: omitted, this defaults to "
                         "`application/vnd.agience.collection+json`, so a stored conversation or "
                         "note comes back labelled as a COLLECTION — a thing other artifacts are "
-                        "filed inside — and every `type:` filter that would have found it misses."
+                        "filed inside."
                     ),
                 },
                 "context": {
                     "type": "string",
                     "description": (
                         "Metadata beside the content, as a JSON OBJECT ENCODED IN A STRING — a "
-                        "string, not an object. Its `title` and `tags` entries are what the "
-                        "`title:` and `tags:` recall filters read."
+                        "string, not an object. Its `title` and `tags` entries are what "
+                        "`search` matches, with the description."
                     ),
                 },
                 "identity": {
@@ -253,13 +252,13 @@ TOOLS: List[Dict[str, Any]] = [
                         "you never have to remember an id to update it later.\n"
                         "SUPPLY IT WHENEVER THE SAME THING WILL BE STORED MORE THAN ONCE. Without "
                         "it every write mints a new artifact, and a store holding several copies "
-                        "of one document answers `recall` with whichever copy scored best — which "
+                        "of one document answers `search` with whichever copy scored best — which "
                         "may be any of them, including a stale one.\n"
                         "Scoped to you: the same name from a different principal is a different "
                         "artifact.\n"
                         "VALID WITH `container_id`, AND WORTH COMBINING. Filing your artifacts in "
                         "one collection makes them share an origin root, which is the unit the "
-                        "encrypted index is keyed on — so recall reads one owner instead of one "
+                        "encrypted index is keyed on, so a search reads one owner instead of one "
                         "per artifact. Top-level artifacts are each their own root, which is "
                         "correct for a collection itself and expensive for a hundred notes."
                     ),
@@ -317,7 +316,36 @@ TOOLS: List[Dict[str, Any]] = [
                         "naming both."
                     ),
                 },
+                "model_id": {
+                    "type": "string",
+                    "description": "The model that made `vector`, kept with it and named on each "
+                                   "`search` result it ranks. Omitted, the space names it.",
+                },
             },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "append_to_artifact",
+        "title": "Append to an artifact",
+        "description": (
+            "Add text to the end of an artifact that grows as it is written, such as a "
+            "transcript or a log. Each append is found by `search` once it returns, "
+            "and is not a new version: History keeps one version when the artifact is "
+            "finalised. `finalise: true` joins what was appended into the artifact's content "
+            "and stops further appends; an append to a finalised artifact is refused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "artifact_id": {"type": "string"},
+                "text": {"type": "string", "description": "The text to add after the last append."},
+                "finalise": {
+                    "type": "boolean",
+                    "description": "Join the appends into the content and stop further appends.",
+                },
+            },
+            "required": ["artifact_id"],
             "additionalProperties": False,
         },
     },
@@ -330,7 +358,7 @@ TOOLS: List[Dict[str, Any]] = [
             "the content the vector describes has changed: the semantic arm reindexes with "
             "the rest of the write, and omitting it leaves the old vector describing new "
             "content.\n"
-            "An edit rewrites the live version in place, so `recall` finds the new content "
+            "An edit rewrites the live version in place, so `search` finds the new content "
             "with no further step."
         ),
         "inputSchema": {
@@ -340,7 +368,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "name": {"type": "string", "description": "Short human-readable label."},
                 "description": {
                     "type": "string",
-                    "description": "One-line summary. Recallable through the `description:` filter.",
+                    "description": "One-line summary. `search` matches its words.",
                 },
                 "content": {
                     "type": "string",
@@ -355,8 +383,6 @@ TOOLS: List[Dict[str, Any]] = [
                     "description": (
                         "New lifecycle state: `\"archived\"` to retire an artifact, `\"live\"` "
                         "to restore one. `\"committed\"` is a deprecated alias of `\"live\"`. "
-                        "Not the `state` argument `recall` takes — this one is written, that one "
-                        "is read."
                     ),
                 },
                 "context": {
@@ -373,6 +399,8 @@ TOOLS: List[Dict[str, Any]] = [
                     "description": "Replacement embedding. Requires `space_id` alongside it.",
                 },
                 "space_id": {"type": "string"},
+                "model_id": {"type": "string",
+                             "description": "The model that made `vector`."},
                 "if_match": {
                     "type": "string",
                     "description": (
@@ -487,6 +515,42 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "list_forks",
+        "title": "List an artifact's forks",
+        "description": (
+            "The versions of an artifact another shard wrote apart from this one and not yet "
+            "settled: each with `origin` and `seq`, who wrote it and when, the version it was "
+            "written over (`parent`), and its context and content. Needs read on the artifact."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"artifact_id": {"type": "string"}},
+            "required": ["artifact_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "settle_fork",
+        "title": "Settle an artifact's fork",
+        "description": (
+            "Write the version that settles the fork `origin`/`seq` of an artifact: the current "
+            "version with `content` and `context` as given (each kept when absent), naming both "
+            "versions as its parents, so every shard applies it. Needs update on the artifact."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "artifact_id": {"type": "string"},
+                "origin": {"type": "string"},
+                "seq": {"type": "integer"},
+                "content": {"type": "string"},
+                "context": {"type": "object"},
+            },
+            "required": ["artifact_id", "origin", "seq"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "list_links",
         "title": "List an artifact's typed links",
         "description": (
@@ -528,136 +592,30 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
-        "name": "recall",
-        "title": "Recall artifacts",
+        "name": "search",
+        "title": "Search",
         "description": (
-            "Find artifacts by what they say, ordered and hydrated — the way to get something "
-            "back once it is stored. Not `list_artifacts`, which pages the visible set in id "
-            "order and matches on nothing.\n"
-            "THE TEXT ARGUMENT IS `query_text`. There is no `query` argument, and a call that "
-            "sends one has stated no query at all.\n"
-            "Each hit carries `id`, `root_id`, `version_id`, `collection_id`, `title`, "
-            "`description`, `content` (the densest spans of the artifact, not a prefix — "
-            "length is not fixed and depends on how much of the document actually carries "
-            "signal), `highlights` (those same dense spans individually, under the key "
-            "`content`), `tags` and a `score`; the "
-            "response also carries `total`, `applied_filters` (what actually narrowed it) and "
-            "`ordering`. READ `ordering` TO KNOW WHAT `score` MEANS: `coverage` — the usual "
-            "answer — makes it the integer count of distinct query stems that hit carries, "
-            "which is a count and not a relevance measure, comparable between the hits of one "
-            "response and across no two; `semantic` makes it a cosine; `reach` makes it how "
-            "far that hit reaches toward what the query is ABOUT, in spreads above what a "
-            "hit of its size would reach by nothing (bigger is better; negative is a reading, "
-            "not an absence) — and `reach` is the one ordering that CUTS, so `total` counts "
-            "what survived the cut rather than every match; `recency` makes it null. "
-            "Only artifacts the caller's grants reach are searched, so an empty result means "
-            "'nothing you may see matched', never 'nothing exists'."
+            "Find the artifacts you can read, your own and those shared with you, that match a "
+            "plain query, best first, each with its text, type, collection, author, last change "
+            "and, when a query `vector` ranked it, its embedding's model."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query_text": {
-                    "type": "string",
-                    "description": (
-                        "What to look for. The terms NARROW: an artifact must carry them to come "
-                        "back. `+term` requires one, `!term` excludes one, `=\"a phrase\"` takes "
-                        "it whole.\n"
-                        "`field:value` narrows before retrieval, and ONLY FOR THESE TEN FIELDS: "
-                        "`id`, `root_id`, `collection_id`, `content_type` (alias `type`), "
-                        "`owner_id`, `title`, `description`, `tags` (alias `tag`), `created_at`, "
-                        "`updated_at`. ANY OTHER WORD BEFORE A COLON IS AN ORDINARY SEARCH TERM "
-                        "— `titel:foo`, `https://example.com` and `16:9` all search for that "
-                        "text — so a misspelt field name narrows nothing and comes back empty "
-                        "rather than as an error. Check that list first when a `field:value` "
-                        "query finds nothing.\n"
-                        "Operators: `field:value` (case-insensitive, and `a,b` is any-of), "
-                        "`field:=\"Exact Value\"` (case-sensitive, taken whole), "
-                        "`!field:value`, and `field:>value` / `field:<value` on `created_at` and "
-                        "`updated_at` only. Filters conjoin. A known field carrying an operator "
-                        "it cannot take is refused by name, as is `state:` (send the `state` "
-                        "argument) and `content:` (encrypted at rest — search for the words "
-                        "instead). A query of nothing but filters lists what they name, newest "
-                        "first, with no score. `owner_id:me` keeps what the caller made, leaving "
-                        "out what the platform seeded and others shared."
-                    ),
-                },
-                "with_links": {
-                    "type": "boolean", "default": False,
-                    "description": (
-                        "Give each hit `links`: the typed links its artifact holds, each "
-                        "`{relationship, id}` (such as `attended_by`, `from`, `tracks`). An end "
-                        "you may not read is left out."
-                    ),
-                },
-                "candidates": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": (
-                        "Return the RAW narrowed candidate set instead of an ordered, cut page. "
-                        "Same authorization, same light cone, same narrowing — what is skipped is "
-                        "the server's ordering and its cut.\n"
-                        "USE THIS WHEN YOU HAVE A BETTER FRAME THAN THE SERVER DOES. A caller "
-                        "holding the query's embedding can rank the candidates itself and decide "
-                        "how many to keep by reading their own features; the server, ranking "
-                        "inside one request, must decide that from scores alone. Measured on "
-                        "71/dev: the server's cut returned ONE hit for a query whose answer sat "
-                        "at rank #2 of the same candidate set.\n"
-                        "The default stays false because a caller with no ranker of its own is "
-                        "better served by an answer than by a pile."
-                    ),
-                },
-                "state": {
-                    "type": "string", "enum": ["live", "archived", "committed", "draft"],
-                    "default": "live",
-                    "description": (
-                        "Which index segment to search. Each artifact state is its own "
-                        "separately keyed tree, so this selects the corpus rather than filtering "
-                        "one. Creates and edits write `live`; `archived` holds retired and "
-                        "superseded versions. `committed` and `draft` are deprecated aliases of "
-                        "`live`."
-                    ),
-                },
-                "sort": {
-                    "type": "string", "enum": ["relevance", "recency", "fused"],
-                    "default": "relevance",
-                    "description": (
-                        "What order to ask for. `recency` is most-recently-updated first. "
-                        "`fused` ranks by both the query's terms and its `vector` (reciprocal "
-                        "rank fusion) and needs both; a hit near the vector can come back without "
-                        "the terms, and each hit says its `rank_lexical` and `rank_vector`. "
-                        "`relevance` asks for the best this recall can produce and cannot "
-                        "promise one — `ordering` on the response reports what happened."
-                    ),
-                },
-                "size": {"type": "integer", "default": 20, "minimum": 1,
-                         "description": "Page size."},
-                "from": {"type": "integer", "default": 0, "minimum": 0,
-                         "description": "How many matching artifacts to skip."},
-                "vector": {
-                    "type": "array", "items": {"type": "number"},
-                    "description": (
-                        "The query's vector — the reader's half of the semantic arm, and the "
-                        "exact counterpart of `vector` on `create_artifact`: a writer supplies "
-                        "the vector of what it stores, a reader supplies the vector of what it "
-                        "is looking for. Mantle embeds neither.\n"
-                        "It ACCOMPANIES `query_text` rather than replacing it — the lexical arm "
-                        "reads the text, the semantic arm reads this, and each contributes what "
-                        "it found. Sent alone it is a kNN recall.\n"
-                        "Requires `space_id`. Answered with `ordering: \"semantic\"` and a "
-                        "cosine per hit, or a 400 naming both spaces when this node ranks in a "
-                        "different one."
-                    ),
-                },
-                "space_id": {
-                    "type": "string",
-                    "description": (
-                        "Names the embedding space `vector` lives in. Required alongside it, "
-                        "because two vectors are comparable only within a named space and "
-                        "Mantle cannot infer one from the numbers. Must equal the seeded "
-                        "AnchorSet's `model_id`."
-                    ),
-                },
+                "query": {"type": "string", "minLength": 1,
+                          "description": "What to look for, in plain words."},
+                "size": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50,
+                         "description": "The most results to answer."},
+                "vector": {"type": "array", "items": {"type": "number"},
+                           "description": "The query embedded by your own model, in `space_id` "
+                                          "(Mantle never embeds). The artifacts nearest it join "
+                                          "those the words find, and it orders every one with an "
+                                          "embedding in that space; the rest follow."},
+                "space_id": {"type": "string",
+                             "description": "The space `vector` is in: only embeddings of the "
+                                            "same space are compared."},
             },
+            "required": ["query"],
             "additionalProperties": False,
         },
     },
@@ -751,7 +709,7 @@ _TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
 _GRANT_TOOLS = frozenset({"list_grants", "issue_grant", "revoke_grant", "whoami"})
 
 #: The tools that answer from the person's whole reach rather than by id.
-_WHOLE_REACH_TOOLS = frozenset({"list_artifacts", "recall"})
+_WHOLE_REACH_TOOLS = frozenset({"list_artifacts", "search"})
 
 
 async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
@@ -768,7 +726,7 @@ async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
     rendering the response) runs in `_answer` and `_respond`, off the event loop.
     """
     if name in _WHOLE_REACH_TOOLS and job_reach_of(auth) is not None:
-        # Listing and recall answer from the person's whole reach, not from a credential's
+        # Listing and search answer from the person's whole reach, not from a credential's
         # (`dependencies.JOB_REACH_ROUTES`); a held credential addresses what it reaches by id.
         raise HTTPException(status_code=403, detail=f"{name} answers from the person's whole "
                             "reach; this credential reaches only the items it was granted")
@@ -805,6 +763,13 @@ async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
             response=response, auth=auth, store_db=store_db, runtime=args.get("runtime"),
         )
         return _with_version(body, response)
+    if name == "list_forks":
+        return await artifacts.list_forks(artifact_id=args["artifact_id"], auth=auth,
+                                          store_db=store_db)
+    if name == "settle_fork":
+        return await artifacts.settle_fork_endpoint(
+            body=artifacts.SettleForkRequest(**{k: v for k, v in args.items() if k != "artifact_id"}),
+            artifact_id=args["artifact_id"], auth=auth, store_db=store_db)
     if name == "whoami":
         from mantle.routers.credentials_router import whoami_of
         return whoami_of(auth)
@@ -874,7 +839,7 @@ async def _dispatch(msg: Dict[str, Any], *, auth: AuthContext, store_db: Databas
                 "Agience Mantle is an encrypted artifact lattice. Every result is filtered by the "
                 "caller's grants, so an empty list means 'nothing you may see', not 'nothing exists'. "
                 "Write with `create_artifact`, change it with `update_artifact`, remove it with "
-                "`delete_artifact`, and find it again with `recall` — `list_artifacts` pages "
+                "`delete_artifact`, and find it again with `search`; `list_artifacts` pages "
                 "what is visible and matches on nothing. A collection is an artifact like any "
                 "other, so the same five tools cover it too."
             ),
@@ -983,9 +948,9 @@ def _answer(name: str, args: Dict[str, Any], data: Any, *, auth: AuthContext,
     }
 
 
-#: The argument each tool carries its question in. Only `recall` has one — the others are
+#: The argument each tool carries its question in. Only `search` has one — the others are
 #: addressed by id — and an absent entry means "this tool asked no question", not "look harder".
-_QUERY_ARG = {"recall": "query_text"}
+_QUERY_ARG = {"search": "query"}
 
 
 def _schema_violation(name: str, args: Dict[str, Any]) -> Optional[str]:
@@ -993,9 +958,9 @@ def _schema_violation(name: str, args: Dict[str, Any]) -> Optional[str]:
 
     `additionalProperties: false` is enforced here rather than merely declared. Every tool schema
     declares it, and unread it lets a misspelled argument be dropped so the tool runs without it.
-    The resulting failure is never about the typo: `recall` with `query` instead of
-    `query_text` reached the handler with no query at all and came back "query_text or vector is
-    required" — a true statement about a request the caller thought they had made.
+    The resulting failure is never about the typo: `search` with `q` instead of `query` would
+    reach the handler with no query at all, and its answer would be about a request the caller
+    never meant to make.
 
     An agent is the only reader of these messages and the only thing that can act on one. Naming
     the key it got wrong, beside the keys that exist, is the difference between one corrected
@@ -1012,9 +977,8 @@ def _schema_violation(name: str, args: Dict[str, Any]) -> Optional[str]:
     """
     schema = (_TOOLS_BY_NAME.get(name) or {}).get("inputSchema") or {}
     declared = schema.get("properties") or {}
-    missing = [k for k in (schema.get("required") or []) if k not in args]
-    if missing:
-        return "missing required argument(s) %s for %s" % (", ".join(sorted(missing)), name)
+    # An unknown argument first: a misnamed one also leaves a required one missing, and only this
+    # message names both the wrong key and the keys that exist.
     if schema.get("additionalProperties") is False:
         unknown = sorted(k for k in args if k not in declared)
         if unknown:
@@ -1022,6 +986,9 @@ def _schema_violation(name: str, args: Dict[str, Any]) -> Optional[str]:
                 "unknown argument(s) %s for %s; it accepts %s"
                 % (", ".join(unknown), name, ", ".join(sorted(declared)) or "no arguments")
             )
+    missing = [k for k in (schema.get("required") or []) if k not in args]
+    if missing:
+        return "missing required argument(s) %s for %s" % (", ".join(sorted(missing)), name)
     for key in sorted(args):
         prop = declared.get(key)
         if isinstance(prop, dict):
@@ -1080,13 +1047,13 @@ def _bound_violation(prop: Dict[str, Any], value: Any) -> Optional[str]:
 def _results_of(data: Any) -> Any:
     """The artifacts a tool answered with, out of that tool's own response shape.
 
-    Four shapes, because the tools genuinely have four: a recall envelope (`hits`), a list
+    Four shapes, because the tools genuinely have four: a search envelope (`results`), a list
     envelope (`result`), a bare list, and a single artifact. Anything else contributes no
     descriptors rather than guessing — an observation that names the wrong artifacts is worse than
     one that names none.
     """
     if isinstance(data, dict):
-        for key in ("hits", "result", "artifacts"):
+        for key in ("results", "result"):
             inner = data.get(key)
             if isinstance(inner, list):
                 return inner

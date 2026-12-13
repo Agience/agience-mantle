@@ -18,7 +18,7 @@ from .loader import (
     get_instance_namespace,
     seed_from_artifacts,
 )
-from .user_provisioning import provision_user
+from .user_provisioning import account_made, provision_user
 
 __all__ = [
     "SeedReport",
@@ -26,5 +26,6 @@ __all__ = [
     "derive_uuid",
     "get_instance_namespace",
     "seed_from_artifacts",
+    "account_made",
     "provision_user",
 ]

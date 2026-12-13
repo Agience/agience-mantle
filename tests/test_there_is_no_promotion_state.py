@@ -315,8 +315,8 @@ async def test_an_mcp_create_on_the_core_writes_live_and_is_found_by_default_rec
             "container_id": inbox, "content": "harbour schedule", "content_type": "text/plain",
             "context": {"title": "zephyrinemcp harbour schedule"}})
         assert made["state"] == "live"
-        found = await call("recall", {"query_text": "zephyrinemcp"})
-        assert [h["root_id"] for h in found["hits"]] == [made["id"]]
+        found = await call("search", {"query": "zephyrinemcp"})
+        assert [r["id"] for r in found["results"]] == [made["id"]]
     finally:
         core.store.close()
 

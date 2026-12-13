@@ -293,6 +293,11 @@ def create_invite(
         db, user_id=user_id, resource_id=resource_id, role=role, target_email=target_email,
         max_claims=max_claims, name=name, notes=notes, expires_at=expires_at, grant_id=grant_id,
         target_digest=target_digest, flags=flags)
+    # On a node that does not sign grants the invite is a request, pending until the origin answers
+    # it with an invite of its own under the same token hash (`mesh.home_lane.signed_requests`).
+    from mantle.mesh.authority import signs_elsewhere
+    if signs_elsewhere():
+        grant.state = GrantEntity.STATE_PENDING
     created = create_grant(db, grant)
 
     _emit_invite_event(
@@ -502,6 +507,9 @@ def claim_invite(db: Database, user_id: str, raw_token: str,
         raise InviteExhausted("Invite has reached its claim limit")
 
     now = _now_iso()
+    # On a node that does not sign grants the claim is a request, pending until the origin answers
+    # it (`mesh.home_lane.signed_requests`), as a share made there is.
+    from mantle.mesh.authority import signs_elsewhere
     new_grant = GrantEntity(
         id=str(uuid.uuid4()),
         resource_id=invite.resource_id,
@@ -518,7 +526,7 @@ def claim_invite(db: Database, user_id: str, raw_token: str,
         can_share=invite.can_share,
         can_admin=invite.can_admin,
         requires_identity=True,
-        state=GrantEntity.STATE_ACTIVE,
+        state=GrantEntity.STATE_PENDING if signs_elsewhere() else GrantEntity.STATE_ACTIVE,
         # The address the inviter typed names the member they see in the access list.
         name=invite.name or invite.target_entity,
         notes=f"Claimed from invite {invite.id}",

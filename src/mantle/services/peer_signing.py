@@ -67,7 +67,7 @@ def get_instance_namespace() -> uuid.UUID:
     Stored at `config.keys_dir()/instance.uuid` and minted there only when no such file exists.
     A file that exists and does not read (an OS error such as "Too many open files", or text that
     is not a UUID) raises `InstanceNamespaceUnreadable` and is left as it is: a new namespace
-    would move every derived id, the system principal's among them (B-7080). The seed loader uses this function too, so the system principal it seeds is the
+    would move every derived id, the system principal's among them. The seed loader uses this function too, so the system principal it seeds is the
     one `get_system_principal_id` names.
     """
     path = config.keys_dir() / "instance.uuid"

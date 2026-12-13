@@ -1,10 +1,10 @@
-"""A page of artifacts answers when one body cannot be opened by this reader (BUG-051, BUG-059).
+"""A page of artifacts answers when one body cannot be opened by this reader.
 
 `GET /artifacts/visible` failed whole (500) for a persona's delegation, which opens no person's
 content key, because one listed artifact's stored body could not be decrypted for it. A list drops
 that body from its row, as the boundary documents for every list; a single read still refuses.
 
-BUG-059 (2026-11-10): the page decrypted without refusing, and then `_normalize_artifact_doc`
+The page decrypted without refusing, and then `_normalize_artifact_doc`
 decrypted the same row again, strictly. A dropped body leaves the row with its content address and
 no content, which is exactly what the decrypt retries, so the page failed after all. On staging,
 which holds none of production's bodies, every typed `/artifacts/visible` answered 500. The first

@@ -1,4 +1,4 @@
-"""Two shards compare by address prefix and descend only where digests differ (B-874)."""
+"""Two shards compare by address prefix and descend only where digests differ."""
 from __future__ import annotations
 
 from mantle.mesh.address_tree import AddressTree, changed_entries, diff, of_manifest

@@ -2,7 +2,7 @@
 type — so changing it keeps the version it replaced, as a body change does; and each version names
 the version it was made from (`parent_id`), so a lineage is a DAG.
 
-2026-10-22 (John): "title is part of content. Artifact (root object type) has a title. Inherited."
+"title is part of content. Artifact (root object type) has a title. Inherited."
 A version was kept only when the body's `content_ref` changed, so a title edit overwrote the title
 before it with no trace. No row records `superseded_by`: a version names its parent, which allows a
 lineage more than one successor.
@@ -58,7 +58,7 @@ def test_a_title_edit_keeps_the_title_it_replaced_and_names_it_as_parent(db):
 
 
 def test_a_description_or_a_tag_is_content_and_makes_a_version(db):
-    """Sealing is the default (John, 2026-10-29), and what is sealed is content: a new description
+    """Sealing is the default, and what is sealed is content: a new description
     or tag set makes a version as a new title does."""
     space, note = _note(db)
     with acting_as(USER, principal_type="user"):

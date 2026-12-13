@@ -2,7 +2,7 @@
 
 The server runs each request on a worker thread, and its worker threads come and go. A connection
 kept for every thread that ever read leaked two file handles a minute until the process had none
-left; then the core's key did not read, and every core read failed (B-7078).
+left; then the core's key did not read, and every core read failed.
 """
 from __future__ import annotations
 

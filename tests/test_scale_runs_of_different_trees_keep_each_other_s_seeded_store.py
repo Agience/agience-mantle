@@ -1,5 +1,5 @@
 """Scale runs of different trees share the seeded-store cache, each under its own digest; a run
-prunes only stores nobody has used for a day, so a concurrent run's store is never taken (B-5147).
+prunes only stores nobody has used for a day, so a concurrent run's store is never taken.
 
 2026-12-04: two dev_check runs of different Mantle trees on the CI node each selected tests/scale; each
 run's keep() unlinked every other store, so the other's timing step failed on a missing file."""

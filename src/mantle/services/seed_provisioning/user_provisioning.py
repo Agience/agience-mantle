@@ -164,7 +164,7 @@ def provision_user(
     everything: run bare, the Inbox write was refused key material.
 
     One account is provisioned once at a time. A new account's first page load sends
-    several requests at once, and each finds no reach; run side by side, the second creates
+    several requests at once, and each finds no account made (`account_made`); run side by side, the second creates
     nothing of its own, Origin refuses its creation grants, and its answer goes out empty before
     "New accounts receive" has landed. A second request waits for the first, then finds
     everything made. The grant memo is dropped afterwards, so what Origin granted opens at once."""
@@ -558,14 +558,50 @@ def inbox_of(store_db: Database, user_id: str) -> Optional[str]:
     Their own, not merely one they can reach: a workspace someone shared with them is never
     their Inbox, however old. The workspace listing marks this one and provisioning fills it,
     so both read it here.
+
+    Read from what the user made (`made_by`), oldest first, the first still in their reach:
+    never by reading every workspace they reach, which for an owner of thousands is seconds of
+    work that holds every other request on the node (B-7883).
     """
     from mantle.services import workspace_service
+    from mantle.entities.artifact import WORKSPACE_CONTENT_TYPE
 
+    made = getattr(getattr(store_db, "artifacts", None), "made_by", None)
+    if made is not None:
+        from mantle.db import access
+        rows = made(content_type=WORKSPACE_CONTENT_TYPE, created_by=str(user_id))
+        for wid, _ in sorted(rows, key=lambda r: (r[1], r[0])):
+            if access.may(store_db, wid, str(user_id), "read"):
+                return wid
+        return None
     own = [w for w in workspace_service.list_workspaces(store_db, user_id)
            if str(getattr(w, "created_by", "") or "") == str(user_id)]
     if not own:
         return None
     return min(own, key=lambda w: getattr(w, "created_time", "") or "").id
+
+
+#: The accounts this process has found made (`account_made`): once made, an account stays made.
+_made: set = set()
+
+
+def account_made(store_db: Database, user_id: str) -> bool:
+    """Whether the account's first sign-in has made it: it holds its own Inbox, read from the
+    account's own record (its derived Inbox, else the oldest workspace it made), never from what
+    it can read, so a person shared into before they first sign in is still made on their first
+    request. Remembered for the process once true. A read that fails answers made, unremembered,
+    so nothing is provisioned on an error."""
+    if not user_id or str(user_id) in _made:
+        return bool(user_id)
+    try:
+        if db_get_collection_by_id(store_db, inbox_workspace_id(user_id), strict=False) is None \
+                and not inbox_of(store_db, user_id):
+            return False
+    except Exception:  # noqa: BLE001 — unknown is not new
+        logger.warning("account_made (%s): its Inbox could not be read", user_id, exc_info=True)
+        return True
+    _made.add(str(user_id))
+    return True
 
 
 def _ensure_inbox_workspace(store_db: Database, user_id: str) -> Optional[str]:

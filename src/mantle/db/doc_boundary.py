@@ -614,8 +614,15 @@ def _decrypt_body(raw: dict, *, strict: bool = True) -> None:
             require_encrypted=True,
         ).decode("utf-8")
         raw["content_encrypted"] = False
-    except NOT_A_SEAL_FAILURE:
-        raise
+    except NOT_A_SEAL_FAILURE as exc:
+        # A key this reader may not hold goes to a strict caller as it is; on a list, the row
+        # drops its content like any other it cannot open. A busy store is retried, never dropped.
+        if strict or not isinstance(exc, KeyCustodyDenied):
+            raise
+        logger.warning("artifact content not opened for this reader (id=%s): %s",
+                       raw.get("_key") or raw.get("id"), exc)
+        raw["content"] = None
+        raw["content_encrypted"] = True
     except Exception as exc:
         logger.error("failed to decrypt artifact content (id=%s)",
                      raw.get("_key") or raw.get("id"), exc_info=True)

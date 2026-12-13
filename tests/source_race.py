@@ -39,7 +39,7 @@ _ROOTS = ("agience-mantle/src", "agience-mantle/tests",
 #: When the suite started. Anything newer than this was written while the run was in flight.
 _SUITE_START: float = time.time()
 
-#: Rescues, so the number John asked for exists: `[(nodeid, files_moved)]`.
+#: Rescues, so the number asked for exists: `[(nodeid, files_moved)]`.
 RESCUES: List[Tuple[str, int]] = []
 
 #: Failures that were re-verified and failed again — the ones the race does NOT explain.
@@ -72,7 +72,7 @@ def mark_suite_start() -> None:
 
 #: The name start of the probe files the suite's own race tests write into tests/ while it runs. They are the
 #: suite at work, not an edit, so the watch leaves them out: one written on another worker made the quiet-tree check
-#: fail (B-6852).
+#: fail.
 PROBE = "_probe_"
 
 

@@ -3,7 +3,7 @@
 The web makes a workspace on the core, and the invite that shares it writes a grant on that node.
 Origin's replica never sees a core node, so every such grant was refused ('the resource is unknown
 to Origin's replica', 'the parent artifact is unknown to Origin's replica') and Build 4's invite
-never went out (B-7100). The core decides reach on its own nodes (§51, §52): such a change is not
+never went out. The core decides reach on its own nodes (§51, §52): such a change is not
 sent to Origin, and the comparison with Origin's replica leaves it out.
 """
 from __future__ import annotations
@@ -94,7 +94,7 @@ def _stored_grant(gid, resource, **kw):
 def test_the_digest_of_reach_reads_the_core_in_a_few_reads_not_one_per_entry(desk, tmp_path,
                                                                             monkeypatch):
     # Prod's reach check ran core_decides on every grant and edge, each a core read and, for a node
-    # the core holds, the artifact read and opened from the store: tens of seconds a pass (B-7401).
+    # the core holds, the artifact read and opened from the store: tens of seconds a pass.
     from mantle.core import router as core_router
     from mantle.db import lattice_api as la
     db = _store(tmp_path)

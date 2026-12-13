@@ -34,7 +34,7 @@ def _free_port() -> int:
 
 
 class _Shard:
-    def __init__(self, root: Path, origin: str | None):
+    def __init__(self, root: Path, origin: str | None, extra: dict | None = None):
         self.root = root
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("ORIGIN", "AUTHORITY", "MANTLE_", "AGIENCE_", "CONTENT_",
@@ -48,6 +48,7 @@ class _Shard:
                    PYTHONUNBUFFERED="1")
         if origin:
             env["ORIGIN_URI"] = origin
+        env.update(extra or {})
         self.env = env
         py = sys.executable
         subprocess.run([py, "-m", "mantle.scripts.dev_init_keys", "--keys-dir", str(root / "keys")],
@@ -119,8 +120,8 @@ def _work(shard: _Shard) -> None:
     made = shard.tool("create_artifact", {"name": "Kickoff: the lexical arm ships first",
                                           "content_type": "text/markdown",
                                           "content": "We agreed on the order."})
-    found = shard.tool("recall", {"query_text": "lexical arm"})
-    assert made["id"] in {h["id"] for h in found["hits"]}
+    found = shard.tool("search", {"query": "lexical arm"})
+    assert made["id"] in {r["id"] for r in found["results"]}
 
 
 def test_a_shard_that_names_no_origin_calls_none_and_logs_no_traceback(shard_dir):

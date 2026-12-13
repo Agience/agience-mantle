@@ -1,5 +1,5 @@
 """Background work names its job, and Origin mints a delegation only under a job grant for it
-(John, 2026-11-02).
+.
 
 Mantle asks Origin for a background delegation for one principal and one named job: the scope the
 acting block declared (`system_acting_context(scope=...)`, `acting_as(..., scope=...)`), sent in

@@ -1,14 +1,14 @@
 # ruff: noqa: F811 — the real-Origin fixtures are imported and named as test parameters
 """Ember's acts for a person, end to end under threshold custody, against a real Origin (review 10).
 
-John, 2026-11-02: under custody Ember does everything except open keys. Origin accepts Ember's
+Under custody Ember does everything except open keys. Origin accepts Ember's
 narrowed delegation (`aud` and `act.sub` `ember`, Ember's scopes, five minutes) as the acting
 credential for Ember's scoped acts only, and never to release a content key.
 
 * remember: the person's memory collection is made at their sign-in, on their own token
   (`user_provisioning._ensure_ember_memory`), which gives it its key and its drop key. Ember then
   writes a memory into it as a Create sealed to that drop key, written without Read.
-* share: none. Ember makes no grant (John, 2026-11-02, review 11); sharing happens only in the
+* share: none. Ember makes no grant; sharing happens only in the
   person's own session.
 * the read check: a verdict (`check_access`, Origin's walk), never content.
 

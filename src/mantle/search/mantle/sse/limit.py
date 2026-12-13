@@ -10,7 +10,7 @@ stands and raises `SearchTimedOut`. A thread with no deadline is never stopped.
 A bounded read is stopped from outside: one watchdog thread interrupts its connection at the
 deadline (`sqlite3.Connection.interrupt`). The statement itself runs no Python while it steps. A
 progress handler would, and each call takes the GIL, which beside another busy Python thread waits
-out that thread's switch interval on every call (B-7667).
+out that thread's switch interval on every call.
 
 `SearchTimedOut` is a `BaseException`. The search path reads a failed store read as "nothing found"
 in many places, so a search that fails a lookup still answers; a timeout read that way would answer

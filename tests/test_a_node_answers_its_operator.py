@@ -51,7 +51,7 @@ def test_the_schema_names_the_release_it_describes(client):
     version = client.get("/version").json()["version"]
     assert schema["info"]["version"]
     assert schema["info"]["version"] in (version, "0.0.0+unknown")
-    assert "/system/backup" in schema["paths"]
+    assert "/system/backup" in schema["paths"] and "/system/backup/core" in schema["paths"]
 
 
 def _store(tmp_path, rows=3):

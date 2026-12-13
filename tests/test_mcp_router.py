@@ -43,8 +43,10 @@ async def test_tools_list_advertises_schemas(client):
     tools = r.json()["result"]["tools"]
     names = {t["name"] for t in tools}
     assert names == {"list_artifacts", "get_artifact", "get_children", "create_artifact",
-                     "update_artifact", "claim_next", "renew_lease", "release_claim", "settle_claim",
-                     "delete_artifact", "list_links", "remove_links", "recall",
+                     "update_artifact", "append_to_artifact", "claim_next", "renew_lease",
+                     "release_claim", "settle_claim",
+                     "delete_artifact", "list_forks", "settle_fork", "list_links", "remove_links",
+                     "search",
                      "whoami", "list_grants", "issue_grant", "revoke_grant"}
     for t in tools:
         assert t["inputSchema"]["type"] == "object"

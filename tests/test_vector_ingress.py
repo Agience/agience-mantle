@@ -249,7 +249,7 @@ def test_a_write_without_a_vector_still_skips(wired):
 
 
 def test_a_supplied_vector_reaches_the_cells_with_no_body(wired):
-    """B-4761: an artifact that holds its content by reference has no body, and its vector is still
+    """An artifact that holds its content by reference has no body, and its vector is still
     the artifact's: it is indexed, with what the artifact states about itself as the record's text."""
     outcome = pipeline_unified._mantle_index_artifact(
         _artifact(), "ws-1", {"title": "Quarterly planning call", "description": "the Q1 plan"},

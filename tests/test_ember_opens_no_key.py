@@ -1,4 +1,4 @@
-"""Ember opens no person's key (John, 2026-11-02, review 10).
+"""Ember opens no person's key.
 
 Under custody Ember does everything except open keys. On an Ember delegation, Mantle asks for no
 content key, master or collection, whatever the person's grants: the person holds Read on their

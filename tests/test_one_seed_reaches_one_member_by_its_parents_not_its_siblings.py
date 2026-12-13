@@ -1,7 +1,7 @@
 """One seed and one candidate under it, as a Key held to its Board asks of each ticket it reads
 (`dependencies.within_job_reach`): the walk reads the candidate's parents, not the seed's members.
 On a frontier tie the up walk goes first, since a node has few parents and a container may have
-tens of thousands of members (B-6875: a Key's every read under a 20,000-member collection took
+tens of thousands of members (a Key's every read under a 20,000-member collection took
 326 ms reading them all; up first, 2.7 ms)."""
 from __future__ import annotations
 

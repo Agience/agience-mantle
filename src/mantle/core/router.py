@@ -22,8 +22,9 @@ from mantle.api.errors import ERROR_DESCRIPTIONS
 from mantle.attenuation import ACTIONS
 from mantle.core.seal import SealError, make_secret, read_secret
 from mantle.core import grants as core_grants
-from mantle.core.service import Core, NoBytes, NotFound, Session, Stale
+from mantle.core.service import Core, NoBytes, NotFound, Session, Stale, StreamFinal
 from mantle.core.store import Store
+from mantle.search.field_filters import QueryFilterError
 from mantle.db import vertex
 from mantle.db.reach_journal import GRANT_CT
 from mantle.services.dependencies import (AuthContext, get_auth, offload_sync,
@@ -139,7 +140,7 @@ def session_of(auth: AuthContext, core: Core) -> Session:
         base = lambda action: reach_seeds(action, reach, actions, by)  # noqa: E731
     if scoped is None:
         return core.session(auth.user_id, base)
-    # An agent's provider token: the actions its scopes name, and no other (B-7064).
+    # An agent's provider token: the actions its scopes name, and no other.
     return core.session(auth.user_id, lambda action: (
         (base(action) if base else None) if action in scoped else frozenset()))
 
@@ -165,22 +166,16 @@ def provisioned(auth: AuthContext) -> None:
     through `/artifacts` does (`provision_user`): their Inbox, the seeded grants and the
     platform's operators. The web signs in through the core, so without this a person never
     listed through `/artifacts` was first provisioned under a persona's delegation, which Origin
-    refuses (B-7070). Once per person per process; a failure is tried again on their next
+    refuses. Once per person per process; a failure is tried again on their next
     request."""
     person = str(auth.user_id or "")
     if person in _provisioned or not _signed_in_as_themselves(auth):
         return
     from mantle.db import backend
-    from mantle.db.edge import EdgesTruncated
-    from mantle.search.mantle.lightcone import LightConeResolver
-    from mantle.services.seed_provisioning import provision_user
+    from mantle.services.seed_provisioning import account_made, provision_user
     try:
         db = backend.store_handle()
-        try:
-            reads = LightConeResolver(db).resolve(person, "read")
-        except EdgesTruncated:
-            reads = True
-        if not reads:
+        if not account_made(db, person):
             provision_user(db, user_id=person, email=getattr(auth, "email", None),
                            name=getattr(auth, "name", None),
                            tenant=getattr(auth, "authority", None))
@@ -245,6 +240,10 @@ class NodeUpdate(BaseModel):
     content: Any = None
 
 
+class SegmentIn(BaseModel):
+    text: str = Field(..., description="The segment's text, added after the stream's last.")
+
+
 @router.get("/nodes/{node_id}", responses=_ERRORS)
 def read_node(node_id: str, s: Session = Depends(_session),
               auth: AuthContext = Depends(get_auth)) -> Dict[str, Any]:
@@ -282,10 +281,12 @@ def visible(content_type: List[str] = Query(..., min_length=1),
             action: str = Query("read", json_schema_extra={"enum": list(ACTIONS)},
                                 description="The action the person may do to each node listed: "
                                 + ", ".join(ACTIONS) + "."),
+            named: Optional[str] = Query(None, description="Only the nodes whose title holds "
+                                         "this text, case aside."),
             s: Session = Depends(_session)) -> Dict[str, List[Dict[str, Any]]]:
     if action not in ACTIONS:
         raise HTTPException(422, f"action is one of {', '.join(ACTIONS)}")
-    return {"items": s.visible(content_type, action=action)}
+    return {"items": s.visible(content_type, action=action, named=named)}
 
 
 @router.post("/batch", responses=_ERRORS)
@@ -296,7 +297,31 @@ def batch(body: BatchIn, s: Session = Depends(_session)) -> Dict[str, List[Dict[
 @router.get("/search", responses=_ERRORS)
 def search(q: str = Query(..., min_length=1), limit: int = Query(20, ge=1, le=100),
            s: Session = Depends(_session)) -> Dict[str, List[Dict[str, Any]]]:
-    return {"items": s.search(q, limit=limit)}
+    try:
+        return {"items": s.search(q, limit=limit)}
+    except QueryFilterError as e:
+        raise HTTPException(400, str(e)) from None
+
+
+class SearchIn(BaseModel):
+    q: str = Field("", description="The query, in the search language.")
+    limit: int = Field(20, ge=1, le=100)
+    vector: Optional[List[float]] = Field(None, description="The query's embedding in "
+                                          "`space_id`, which joins the vector arm to the words'.")
+    space_id: Optional[str] = None
+
+
+@router.post("/search", responses=_ERRORS)
+def search_by(body: SearchIn, s: Session = Depends(_session)) -> Dict[str, List[Dict[str, Any]]]:
+    """`GET /search` with a query vector: the union of the two arms (`Session.search`)."""
+    from mantle.api.vectors import VectorIngressError
+    try:
+        return {"items": s.search(body.q, limit=body.limit, vector=body.vector,
+                                  space_id=body.space_id)}
+    except QueryFilterError as e:
+        raise HTTPException(400, str(e)) from None
+    except VectorIngressError as e:
+        raise HTTPException(422, str(e)) from None
 
 
 def _issuing(auth: AuthContext, fn, *args, **kwargs) -> Dict[str, Any]:
@@ -335,9 +360,35 @@ def update_node(node_id: str, body: NodeUpdate, s: Session = Depends(_session),
         raise HTTPException(412, {"current": exc.current}) from None
 
 
+@router.post("/nodes/{node_id}/segments", status_code=201,
+             responses={**_ERRORS, 409: {"description": "The stream is finalised."}})
+def append_segment(node_id: str, body: SegmentIn, s: Session = Depends(_session),
+                   auth: AuthContext = Depends(get_auth)) -> Dict[str, Any]:
+    """Add one segment to the end of a node (Update): sealed, searchable at once, and kept apart
+    from the node, so an append writes no version. A read joins the segments in order."""
+    if is_relay_host(auth):
+        relay_core_allowed(auth, node=_found(s.read, node_id),
+                           update={"context": None, "content": body.text})
+    try:
+        return _found(s.append, node_id, body.text)
+    except StreamFinal:
+        raise HTTPException(409, "the stream is finalised; it takes no appends") from None
+
+
+@router.post("/nodes/{node_id}/finalise", responses=_ERRORS)
+def finalise_stream(node_id: str, s: Session = Depends(_session),
+                    auth: AuthContext = Depends(get_auth)) -> Dict[str, Any]:
+    """Join a stream's segments into its content, as one version, and stop its appends:
+    ``stream`` answers ``{state: "final", segments, sha256}``. A finalised stream answers as it
+    is."""
+    if is_relay_host(auth):
+        relay_core_allowed(auth, node=_found(s.read, node_id), update={"context": None, "content": None})
+    return _found(s.finalise, node_id)
+
+
 @router.get("/nodes/{node_id}/versions", responses=_ERRORS)
 def versions(node_id: str, s: Session = Depends(_session)) -> Dict[str, List[Dict[str, Any]]]:
-    """The node's earlier versions, newest first: what History lists (B-6915)."""
+    """The node's earlier versions, newest first: what History lists."""
     return {"items": _found(s.versions, node_id)}
 
 
@@ -354,7 +405,7 @@ def restore_version(node_id: str, version: str, s: Session = Depends(_session),
     return _issuing(auth, s.restore, node_id, version)
 
 
-# -- a node's file: uploaded into a container, read back under the node's reach (B-6887) ---------
+# -- a node's file: uploaded into a container, read back under the node's reach ---------
 
 class UploadIn(BaseModel):
     filename: str = Field(..., min_length=1)
@@ -528,8 +579,10 @@ def trash(s: Session = Depends(_session)) -> Dict[str, List[Dict[str, Any]]]:
 
 
 @router.delete("/nodes/{node_id}", responses=_ERRORS)
-def delete_node(node_id: str, s: Session = Depends(_session)) -> Dict[str, List[str]]:
-    """Erase the node and every member reached only through it; needs Delete."""
+def delete_node(node_id: str, s: Session = Depends(_session)) -> Dict[str, Any]:
+    """Erase the node and every member reached only through it, every version and every file
+    blob no other row names; needs Delete. Answers the ids `deleted`, the `blobs` removed and the
+    `shared_blobs` kept because another row names them."""
     return _found(s.delete, node_id)
 
 

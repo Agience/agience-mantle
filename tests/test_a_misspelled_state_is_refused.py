@@ -95,12 +95,10 @@ def _other_homes():
     from mantle.routers.mcp_router import _TOOLS_BY_NAME
     from mantle.search.ingest.pipeline_unified import _SEGMENTS
     from mantle.search.mantle.wiring import VALID_SEGMENTS
-    recall = _TOOLS_BY_NAME["recall"]["inputSchema"]["properties"]["state"]
     update = _TOOLS_BY_NAME["update_artifact"]["inputSchema"]["properties"]["state"]
     return {
         "search.mantle.wiring.VALID_SEGMENTS": (VALID_SEGMENTS, ()),
         "search.ingest.pipeline_unified._SEGMENTS": (_SEGMENTS, ()),
-        "mcp_router.TOOLS[recall].state.enum": (recall["enum"], RECALL_ALIASES),
         "mcp_router.TOOLS[update_artifact].state.enum": (update["enum"], tuple(PATCH_ALIASES)),
     }
 
@@ -136,15 +134,10 @@ def test_the_tripwire_covers_every_home_that_exists():
         "Add it to _other_homes() above, or derive it from Artifact.VALID_STATES." % sorted(found - known))
 
 
-def test_the_mcp_default_is_the_absent_state_not_a_typed_literal():
-    """The one place the vocabulary carries a DEFAULT as well as a set. `recall` defaults to
-    `live`, and that has a single home in `db/constants.STATE_WHEN_ABSENT` — if the two ever
+def test_the_recall_default_is_the_absent_state_not_a_typed_literal():
+    """The one place the vocabulary carries a DEFAULT as well as a set. A recall defaults to
+    `live`, and that has a single home in `db/constants.STATE_WHEN_ABSENT`: if the two ever
     disagree, a caller who omits `state` searches a different tree than a stored doc with no
     `state` was filed into."""
-    from mantle.routers.mcp_router import _TOOLS_BY_NAME
     from mantle.routers.artifacts_router import ArtifactRecallRequest
-    default = _TOOLS_BY_NAME["recall"]["inputSchema"]["properties"]["state"].get("default")
-    assert default == Artifact.STATE_WHEN_ABSENT == "live", (
-        "recall defaults to %r but a doc with no state is in %r"
-        % (default, Artifact.STATE_WHEN_ABSENT))
-    assert ArtifactRecallRequest.model_fields["state"].default == default
+    assert ArtifactRecallRequest.model_fields["state"].default == Artifact.STATE_WHEN_ABSENT == "live"

@@ -1,6 +1,6 @@
 """A grant made at Origin is applied within one feed interval while the reach comparison with
 Origin runs: the comparison digests every grant and edge, and an accepted invite must not wait on
-it (BUG-119: the invitee's list read before the grant was applied)."""
+it (the invitee's list read before the grant was applied)."""
 from __future__ import annotations
 
 import threading

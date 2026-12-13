@@ -163,12 +163,13 @@ def _still_named(db: Any, ref: str, *, column_only: bool) -> bool:
         return True
 
 
-def _drop_blob(ref: str) -> bool:
-    """Remove the blob from every content tier this node has. True when a copy was removed."""
+def _drop_blob(ref: str, tier: Any = None) -> bool:
+    """Remove the blob from every content tier of `tier` (this node's local tier when None): its
+    local copy and its mirror's. True when a copy was removed."""
     from mantle.services import content_service
 
     removed = False
-    tier = content_service.local_content_tier()
+    tier = tier if tier is not None else content_service.local_content_tier()
     cache = getattr(tier, "cache", None) if tier is not None else None
     if cache is not None:
         try:

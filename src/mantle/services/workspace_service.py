@@ -338,15 +338,18 @@ def get_workspace(
     user_id: str,
     workspace_id: str,
     required: str = "read",
+    *,
+    strict: bool = True,
 ) -> CollectionEntity:
     """Load a workspace, authorizing the caller for *required* (a CRUDEASIO verb).
 
     Answered by the diamond resolver's one rule: a grant on the workspace or above it on an edge
     that carries the verb, and no deny reaching it.
 
-    Always a 404 (never 403) on refusal — not leaking existence is deliberate.
+    Always a 404 (never 403) on refusal — not leaking existence is deliberate. ``strict=False``
+    reads the header without its body when the body will not open here: a delete needs no content.
     """
-    entity = store.get_collection_by_id(db, workspace_id)
+    entity = store.get_collection_by_id(db, workspace_id, strict=strict)
     if not entity:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Workspace not found")
     if not _reaches_for(db, user_id, workspace_id, required):
@@ -664,7 +667,8 @@ def delete_workspace(
     Each emit follows the write it announces, so nothing is announced that did not happen, and
     `_emit_event` swallows its own failures — a feed that cannot be written to must not leave a
     workspace half-deleted."""
-    workspace = get_workspace(db, user_id, workspace_id, required="delete")
+    # Its header only: deleting reads no content, so a body that will not open never stops it.
+    workspace = get_workspace(db, user_id, workspace_id, required="delete", strict=False)
 
     rows = store.list_collection_artifacts(db, workspace_id, include_archived=True)
     counts = _delete_or_detach_members(db, workspace_id, user_id, rows, cascade=cascade,
@@ -1018,6 +1022,8 @@ def get_workspace_artifact(
     user_id: str,
     workspace_id: str,
     artifact_id: str,
+    *,
+    strict: bool = True,
 ) -> ArtifactEntity:
     """One artifact VERSION by id, confirmed to be homed in this workspace.
 
@@ -1027,10 +1033,11 @@ def get_workspace_artifact(
 
     Requires ``read``. Raises ``HTTPException(404)`` for a missing workspace, a caller without
     read, a missing artifact, or one homed in a different container — all the same answer, so a
-    refusal does not disclose which.
+    refusal does not disclose which. ``strict=False`` reads both without a body that will not open
+    here (a delete needs no content).
     """
-    get_workspace(db, user_id, workspace_id, required="read")
-    artifact = store.get_artifact(db, artifact_id)
+    get_workspace(db, user_id, workspace_id, required="read", strict=strict)
+    artifact = store.get_artifact(db, artifact_id, strict=strict)
     if not artifact or artifact.collection_id != workspace_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Artifact not found")
     return artifact
@@ -1400,6 +1407,15 @@ def _holds_owners_rights(db: Database, user_id: str, container_id: str,
     return all(reach[a] for a in ACTIONS)
 
 
+def _searched_home(db: Database, container_id: str) -> bool:
+    """Is ``container_id`` a workspace or a collection: a home recall searches for whoever reaches
+    it (`lightcone._custody_contexts`), so a member made in it needs no grant of its own?"""
+    from mantle.entities.artifact import COLLECTION_CONTENT_TYPE, WORKSPACE_CONTENT_TYPE
+
+    doc = store.get_artifact(db, container_id)
+    return getattr(doc, "content_type", None) in (COLLECTION_CONTENT_TYPE, WORKSPACE_CONTENT_TYPE)
+
+
 def _key_before(db: Database, container_id: str, before_id: Optional[str]) -> str:
     """The order key that puts a new member just before ``before_id`` (version or root id), or at
     the end."""
@@ -1560,23 +1576,32 @@ def create_workspace_artifact(
     # each target collection so the artifact is associated immediately.
     _link_to_target_collections(db, user_id, workspace_id, artifact)
 
-    # Direct owner grant: the creator owns the artifact explicitly (full CRUDEASIO),
-    # not by virtue of edge propagation from its container. Access is a grant on the
-    # artifact, so it survives the artifact being evicted from the collection — a
-    # collection is just an artifact with child edges. (The container edge still
-    # propagates the collection's grants to OTHER members for sharing; see `origin`.)
+    # Ownership comes from containment (Pharos design/ownership-from-containment.md): a creator who
+    # holds the owner's rights on the container reaches the new artifact through its creation edge,
+    # so their create writes no grant, and their grant count does not grow with what they make. The
+    # creation edge outlives any removal (`remove_artifact_from_container` refuses to take it while
+    # another container holds the artifact, and archives in place when none does), so that reach is
+    # never lost. Any other creator (an Inbox's create-only sender, a `contributor`) gets one
+    # update-only grant, a share written on purpose: whoever creates an artifact may change it, and
+    # what they can read still comes from the container, so a create-only sender opens nothing.
+    # A create with no container is a root, and its one grant is its creator's.
     #
-    # The full owner grant goes to a creator who already holds the owner's rights on the container
-    # Any other creator (an inbox's create-only sender, a `contributor`) gets
-    # update and nothing more: whoever creates an artifact may change it. What they can
-    # read still comes from the container, so a create-only sender opens nothing.
+    # Only a workspace or a collection is such a container (`_searched_home`): recall searches the
+    # homes of what a person reaches by those two (the collections listed, and each root held), so
+    # a create inside any other artifact that holds members (a stream's segments) keeps its grant,
+    # which is what puts its home in the creator's recall.
     owner = _holds_owners_rights(db, user_id, workspace_id, _reach_now)
-    rights = (dict(can_create=True, can_read=True, can_update=True, can_delete=True,
-                   can_evict=True, can_invoke=True, can_add=True, can_share=True, can_admin=True)
-              if owner else dict(can_read=False, can_update=True))
+    if workspace_id and owner and _searched_home(db, workspace_id):
+        rights = None
+    elif owner:
+        rights = dict(can_create=True, can_read=True, can_update=True, can_delete=True,
+                      can_evict=True, can_invoke=True, can_add=True, can_share=True, can_admin=True)
+    else:
+        rights = dict(can_read=False, can_update=True)
     try:
-        store.upsert_user_collection_grant(
-            db, user_id=user_id, collection_id=artifact.root_id, granted_by=user_id, **rights)
+        if rights is not None:
+            store.upsert_user_collection_grant(
+                db, user_id=user_id, collection_id=artifact.root_id, granted_by=user_id, **rights)
     except Exception:
         # `warning`, not `debug`: this failure produces a durably unreachable artifact. Most
         # `logger.debug(... failed)` in this codebase are best-effort notifications — an event that
@@ -2223,7 +2248,8 @@ def delete_artifact(
             status.HTTP_400_BAD_REQUEST,
             "delete_artifact requires the containing collection id",
         )
-    artifact = get_workspace_artifact(db, user_id, workspace_id, artifact_id)
+    # Its header only: deleting reads no content, so a body that will not open never stops it.
+    artifact = get_workspace_artifact(db, user_id, workspace_id, artifact_id, strict=False)
     _require(db, user_id, auth, artifact.id, "delete")
 
     children = store.list_collection_artifacts(db, artifact_id, include_archived=True)

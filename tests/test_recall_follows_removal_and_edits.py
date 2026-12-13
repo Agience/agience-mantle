@@ -137,7 +137,7 @@ def test_a_removed_note_is_not_recalled_from_its_workspace(db):
     assert note not in _recall(db, "periwinkle", scope=[inbox])
     assert note not in _recall(db, "periwinkle")
     # Nothing else holds it, so removing archived it in place rather than destroying it: it stays
-    # in the workspace's archived listing, restorable (2026-10-14, John: Remove only unlinks).
+    # in the workspace's archived listing, restorable (Remove only unlinks).
     assert store.get_artifact(db, note).state == "archived"
     archived = {row.get("root_id") or row.get("id")
                 for row in store.list_collection_artifacts(db, inbox, include_archived=True)}

@@ -463,7 +463,7 @@ def _require_artifact_grant(auth: AuthContext, body, store_db: Database) -> None
         raise HTTPException(status_code=400, detail="an artifact holds no grant on itself")
 
     def reaches(resource_id: str, action: str) -> bool:
-        # A node only the core holds is reached as the core answers (B-7096).
+        # A node only the core holds is reached as the core answers.
         from mantle.core import bridge
         core = bridge.core_session(auth, store_db, resource_id)
         if core is not None:
@@ -1016,6 +1016,12 @@ async def create_grant_endpoint(
         grantee_id = group_claims.group_id(tenant, grantee_id.strip())
 
     now = _now_iso()
+    # On a node that does not sign grants, a share is a request: pending here until the origin
+    # signs it (`mesh.home_lane.signed_requests`), so nobody here acts on reach it has not granted.
+    from mantle.mesh.authority import signs_elsewhere
+    state = body.state
+    if state == GrantEntity.STATE_ACTIVE and signs_elsewhere():
+        state = GrantEntity.STATE_PENDING
     grant = GrantEntity(
         id=body.grant_id or str(uuid.uuid4()),
         resource_id=body.resource_id,
@@ -1036,7 +1042,7 @@ async def create_grant_endpoint(
         target_entity=body.target_entity,
         target_entity_type=body.target_entity_type,
         max_claims=body.max_claims,
-        state=body.state,
+        state=state,
         name=body.name,
         notes=body.notes,
         granted_at=now,

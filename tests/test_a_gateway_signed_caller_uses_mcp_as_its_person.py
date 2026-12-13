@@ -133,11 +133,11 @@ async def _post(token, body):
 async def test_a_tool_runs_as_the_person_the_gateway_signed_for_and_is_recorded_with_the_gateway(
         gateway, seen):
     token = _token(gateway, GATEWAY, "gw-key-1", act={"sub": AGENT}, scope=SCOPES)
-    r = await _post(token, _call("recall", {"query_text": "retry policy"}))
+    r = await _post(token, _call("search", {"query": "retry policy"}))
     assert r.status_code == 200, r.text
     assert "result" in r.json(), r.json()
     alice = _person("alice")
-    assert seen["calls"] == [("recall", alice, alice, AGENT)], "the person, never the gateway"
+    assert seen["calls"] == [("search", alice, alice, AGENT)], "the person, never the gateway"
     assert seen["observed"] == [], "the core's tools record no observation"
     r = await _post(token, _call("list_grants", {"resource_id": "a-1"}, req_id=2))
     assert "result" in r.json(), r.json()
@@ -166,13 +166,13 @@ async def test_search_and_link_tools_are_offered(gateway, seen):
     r = await _post(_token(gateway, GATEWAY, "gw-key-1"),
                     {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     names = {t["name"] for t in r.json()["result"]["tools"]}
-    assert {"recall", "list_links", "remove_links", "create_artifact"} <= names
+    assert {"search", "list_links", "remove_links", "create_artifact"} <= names
 
 
 @pytest.mark.asyncio
 async def test_a_token_from_an_issuer_mantle_does_not_trust_reaches_nothing(gateway, seen):
     rogue, _ = _keypair("rogue-1")
     r = await _post(_token(rogue, "https://rogue.test", "rogue-1", act={"sub": AGENT}),
-                    _call("recall", {"query_text": "x"}))
+                    _call("search", {"query": "x"}))
     assert r.status_code == 401
     assert seen["calls"] == [] and seen["observed"] == []

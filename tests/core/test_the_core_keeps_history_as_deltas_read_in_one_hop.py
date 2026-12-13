@@ -1,0 +1,158 @@
+"""The core keeps a node's replaced records small: each as a delta against the node's newest whole
+version, kept whole again when a delta would not pay, so a version reads in one hop (its base and
+its delta), byte for byte as it was written, author included. A delta is sealed to its own place.
+A node keeps its newest versions and the whole ones they need; a pruned version's file is erased
+once nothing names it, and an erase of the node drops every row."""
+from __future__ import annotations
+
+import base64
+import os
+import random
+
+import pytest
+
+from mantle.core import history
+from mantle.core.seal import Seal, SealError
+from mantle.core.service import Core
+from mantle.core.store import Store
+from mantle.db.content_cache import FileContentCache
+from mantle.db.content_tier import TieredContentStore
+
+BODY = "\n".join(f"Line {i}: the plan for the quarter, item {i}." for i in range(400))
+
+
+@pytest.fixture
+def world(tmp_path):
+    secret = os.urandom(32)
+    cas = tmp_path / "cas"
+    tier = TieredContentStore(FileContentCache(str(cas), key=os.urandom(32)))
+    core = Core(Store(str(tmp_path / "core.db")), lambda: secret, blobs=lambda: tier)
+    yield core, core.session("ann"), cas
+    core.store.close()
+
+
+def _edit(body: str, n: int) -> str:
+    lines = body.split("\n")
+    lines[(n * 37) % len(lines)] = f"Line edited at step {n}."
+    return "\n".join(lines)
+
+
+def _rows(core, nid):
+    return core.store.connect().execute(
+        "SELECT version, base, length(sealed) FROM versions WHERE node_id = ?", (nid,)).fetchall()
+
+
+def test_small_edits_keep_deltas_that_read_back_as_written(world):
+    core, ann, _ = world
+    nid = ann.create(content_type="text/markdown", context={"title": "Plan"}, content=BODY)["id"]
+    body, written = BODY, []
+    for n in range(20):
+        written.append(ann.read(nid))
+        body = _edit(body, n)
+        ann.update(nid, content=body, context={"title": f"Plan {n}"})
+    rows = _rows(core, nid)
+    assert len(rows) == 20
+    whole = [r for r in rows if r[1] is None]
+    deltas = [r for r in rows if r[1] is not None]
+    assert len(whole) == 1 and len(deltas) == 19
+    assert sum(r[2] for r in deltas) * 20 < whole[0][2] * 19      # each delta under a twentieth
+    for was in written:
+        got = ann.version(nid, was["version"])
+        assert (got["content"], got["context"], got["created_by"]) == (
+            was["content"], was["context"], "ann")
+    assert [v["title"] for v in ann.versions(nid)][-1] == "Plan"
+
+
+def test_a_version_reads_in_one_hop_however_many_came_before(world, monkeypatch):
+    core, ann, _ = world
+    nid = ann.create(content_type="text/markdown", context={"title": "Plan"}, content=BODY)["id"]
+    body = BODY
+    for n in range(30):
+        body = _edit(body, n)
+        ann.update(nid, content=body)
+    newest = ann.versions(nid)[0]["version"]
+    opened = []
+    real = Seal._open
+    monkeypatch.setattr(Seal, "_open", lambda self, *a: opened.append(1) or real(self, *a))
+    ann.version(nid, newest)
+    assert len(opened) <= 2
+
+
+def test_a_change_that_shares_little_is_kept_whole(world):
+    core, ann, _ = world
+    nid = ann.create(content_type="text/plain", context={"title": "Noise"}, content="x")["id"]
+    for _ in range(3):                     # noise neither shares nor compresses
+        ann.update(nid, content=base64.b64encode(os.urandom(3000)).decode())
+    assert all(base is None for _, base, _ in _rows(core, nid))
+
+
+def test_a_delta_opens_only_in_its_own_place(world):
+    core, ann, _ = world
+    nid = ann.create(content_type="text/markdown", context={"title": "Plan"}, content=BODY)["id"]
+    ann.update(nid, content=_edit(BODY, 1))
+    ann.update(nid, content=_edit(BODY, 2))
+    (v, base, _), = [r for r in _rows(core, nid) if r[1] is not None]
+    node = core.store.node(nid)
+    sealed = core.store.version_row(nid, v)[1]
+    with pytest.raises(SealError):
+        ann.seal.open_version(node.root_id, nid, base, sealed)
+
+
+def test_delta_and_apply_round_trip(world):
+    rng = random.Random(3)
+    for _ in range(200):
+        base = bytes(rng.randrange(256) for _ in range(rng.randrange(0, 300)))
+        rec = bytearray(base)
+        for _ in range(rng.randrange(0, 4)):
+            at = rng.randrange(0, len(rec) + 1)
+            rec[at:at + rng.randrange(0, 20)] = bytes(rng.randrange(256) for _ in range(rng.randrange(0, 20)))
+        assert history.apply(base, history.delta(base, bytes(rec))) == bytes(rec)
+
+
+def test_a_node_keeps_its_newest_versions_and_the_whole_ones_they_need(world, monkeypatch):
+    core, ann, _ = world
+    monkeypatch.setattr(history, "KEEP", 5)
+    nid = ann.create(content_type="text/markdown", context={"title": "Plan"}, content=BODY)["id"]
+    body = BODY
+    for n in range(12):
+        body = _edit(body, n)
+        ann.update(nid, content=body)
+    rows = _rows(core, nid)
+    listed = ann.versions(nid)
+    assert 5 <= len(rows) <= 6
+    assert {base for _, base, _ in rows if base} <= {v for v, _, _ in rows}
+    for v in listed:
+        assert ann.version(nid, v["version"])["content"]
+
+
+def test_a_pruned_version_s_file_is_erased_and_an_erase_drops_every_row(world, monkeypatch):
+    core, ann, cas = world
+    monkeypatch.setattr(history, "KEEP", 2)
+    root = ann.create(content_type="application/vnd.agience.collection+json",
+                      context={"title": "Desk"})["id"]
+    up = ann.upload(root, filename="a.txt")["id"]
+
+    def blobs():
+        return sum(len(f) for _, _, f in os.walk(cas)) if cas.exists() else 0
+    for n in range(5):
+        ann.put_bytes(up, f"version {n} of the file".encode())
+    assert blobs() <= 3                    # the current file and the two kept versions' files
+    ann.delete(up)
+    assert _rows(core, up) == [] and blobs() == 0
+
+
+def test_a_pruned_history_still_verifies_and_a_row_taken_by_hand_does_not(world, monkeypatch):
+    from mantle.core.seal import Tampered
+    core, ann, _ = world
+    monkeypatch.setattr(history, "KEEP", 4)
+    nid = ann.create(content_type="text/markdown", context={"title": "Plan"}, content=BODY)["id"]
+    body = BODY
+    for n in range(10):
+        body = _edit(body, n)
+        ann.update(nid, content=body)
+    assert len(ann.chain(nid)) == 5                    # the current version and the four kept
+    newest = ann.versions(nid)[0]["version"]
+    core.store.connect().execute("DELETE FROM versions WHERE node_id = ? AND version = ?",
+                                 (nid, newest))
+    with pytest.raises(Tampered):
+        ann.chain(nid)

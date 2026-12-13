@@ -1,4 +1,4 @@
-"""The vector arm asks the proximity probe what is near the query (B-1087).
+"""The vector arm asks the proximity probe what is near the query.
 
 A seeded world: one cell of three hundred chunks, one of them exactly opposite the query. The
 engine's scores are the cosine the matrix product gives, in the same order, whether the probe is

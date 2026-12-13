@@ -3,7 +3,7 @@ store, before the persona host reconnects.
 
 Both are published to Mantle by the host and stored system-owned. A restart that lost them would
 leave every type under the default offer and the persona tools undescribed until the host published
-again (B-7080, B-7095). Here a store is opened, both are published into it, and a fresh process's
+again. Here a store is opened, both are published into it, and a fresh process's
 view of it (a new handle, the in-memory types cleared) reads them back with no publish.
 """
 from __future__ import annotations

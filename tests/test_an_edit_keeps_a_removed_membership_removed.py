@@ -1,4 +1,4 @@
-"""An edit never puts an artifact back in a container it was removed from (BUG-034), and an
+"""An edit never puts an artifact back in a container it was removed from, and an
 artifact is never removed from the container it was made in while it is held elsewhere.
 
 2026-11-10: an artifact removed from a container and then edited came back there on the next load.

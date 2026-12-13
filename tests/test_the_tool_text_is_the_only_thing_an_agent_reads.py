@@ -47,7 +47,7 @@ def test_list_artifacts_says_it_matches_on_nothing():
     """The server's own `initialize` instructions already say `list_artifacts` "matches on nothing";
     the tool description is where an agent choosing between tools actually looks."""
     description = BY_NAME["list_artifacts"]["description"].lower()
-    assert "recall" in description, "it should point at the tool that does match"
+    assert "search" in description, "it should point at the tool that does match"
 
 
 @pytest.mark.parametrize("name", sorted(BY_NAME))
@@ -63,13 +63,12 @@ def test_an_unknown_argument_is_refused_and_named():
     """`additionalProperties: false` now decides something.
 
     Silently dropping the key meant the tool ran without it, and the error that eventually came back
-    described the request that ARRIVED rather than the mistake — "query_text or vector is required"
-    to a caller who thought they had sent a query.
+    described the request that ARRIVED rather than the mistake.
     """
-    violation = _schema_violation("recall", {"query": "budget"})
+    violation = _schema_violation("search", {"query_text": "budget"})
     assert violation is not None
-    assert "query" in violation, "the key that was wrong must be named"
-    assert "query_text" in violation, "and the keys that exist, so one retry is enough"
+    assert "query_text" in violation, "the key that was wrong must be named"
+    assert "query, size" in violation, "and the keys that exist, so one retry is enough"
 
 
 def test_a_missing_required_argument_is_refused_and_named():
@@ -82,7 +81,7 @@ def test_a_correct_call_is_not_refused():
     assert _schema_violation("get_artifact", {"artifact_id": "art-1"}) is None
     assert _schema_violation("list_artifacts", {}) is None
     assert _schema_violation("list_artifacts", {"limit": 10, "offset": 5}) is None
-    assert _schema_violation("recall", {"query_text": "budget"}) is None
+    assert _schema_violation("search", {"query": "budget"}) is None
 
 
 def test_every_tool_declares_the_arguments_its_schema_requires():
@@ -252,6 +251,6 @@ def test_the_create_tool_still_recommends_the_field_it_now_keeps():
     described = (BY_NAME["create_artifact"]["inputSchema"]["properties"]
                  .get("description", {}).get("description", "")).lower()
     assert described, "the `description` argument is undocumented"
-    assert "recall" in described or "find" in described or "retriev" in described, (
+    assert "search" in described or "find" in described or "retriev" in described, (
         f"the schema no longer says why `description` is worth supplying: {described!r}"
     )

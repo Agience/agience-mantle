@@ -49,8 +49,7 @@ def test_get_instance_namespace_writes_and_returns_uuid(tmp_path, monkeypatch):
 
 
 def test_get_instance_namespace_keeps_an_unreadable_file(tmp_path, monkeypatch):
-    """Every platform id derives from it, so one that does not read is refused, never replaced
-    (B-7080)."""
+    """Every platform id derives from it, so one that does not read is refused, never replaced."""
     from mantle.services.peer_signing import InstanceNamespaceUnreadable
     monkeypatch.setenv("KEYS_DIR", str(tmp_path))
     (tmp_path / "instance.uuid").write_text("not-a-uuid", encoding="utf-8")

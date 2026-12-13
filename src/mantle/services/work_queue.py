@@ -402,7 +402,8 @@ def sweep(db: Any, *, content_type: Optional[str] = None,
 
 
 async def run_sweep_loop(interval_s: Optional[float] = None) -> None:
-    """Run :func:`sweep` now and then every renew interval, until cancelled."""
+    """Run :func:`sweep` now and then every renew interval, and the core's workflow rules
+    (`Core.fire_rules`) beside it, until cancelled."""
     import asyncio
     from mantle.services.dependencies import get_store_db
 
@@ -415,6 +416,12 @@ async def run_sweep_loop(interval_s: Optional[float] = None) -> None:
                 logger.info("returned %d lapsed claim(s) to their queues", len(lapsed))
         finally:
             gen.close()
+        from mantle.core.router import open_core
+        core = open_core()
+        if core is not None:
+            written = core.fire_rules()
+            if any(written.values()):
+                logger.info("workflow rules on the core: %s", written)
 
     while True:
         try:

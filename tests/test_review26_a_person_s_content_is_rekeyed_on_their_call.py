@@ -1,4 +1,4 @@
-"""Review 26, open item (a) (John, 2026-11-07): a person's content is re-keyed on their own call.
+"""Review 26, open item (a): a person's content is re-keyed on their own call.
 
 Content written before collections had keys is under its principal's master key, which Origin
 releases to that principal alone, so only their own credential (or their own `platform.rekey` job

@@ -63,7 +63,7 @@ def transient(exc: BaseException) -> bool:
 
 
 #: The route Origin answers its health check on (`origin/main.py`). A route it does not serve
-#: answers 404, which reads as no answer, and every paced job slows to its floor (B-7457).
+#: answers 404, which reads as no answer, and every paced job slows to its floor.
 ORIGIN_HEALTH = "/healthz"
 
 

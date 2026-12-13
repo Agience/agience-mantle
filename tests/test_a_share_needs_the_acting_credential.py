@@ -234,7 +234,7 @@ async def test_the_auth_dependency_carries_the_bearer_into_the_acting_principal(
 def test_a_refusal_from_origin_never_falls_through_to_escrow_recovery(tmp_path):
     """A refusal is an answer, about who may open the key: a node without the escrow identity
     refuses on it. Offline recovery holds the identity and asks Origin nothing (review 33, F1,
-    John's decision 2026-11-08): it combines this node's share with the escrow share whether
+   ): it combines this node's share with the escrow share whether
     Origin refuses or is down. The identity never sits on a running node."""
     from mantle.clients.origin_key_share_client import AuthorityRefused, CustodianUnavailable
 

@@ -243,7 +243,7 @@ async def test_the_routes_answer_the_item_with_its_version_and_204_when_empty(db
     assert empty.status_code == 204
 
 
-# ── settle: the holder finishes its claim (B-4480) ───────────────────────────────────────────────
+# ── settle: the holder finishes its claim ───────────────────────────────────────────────
 
 def test_done_finishes_the_item_with_its_result_and_announces_it(db):
     aid = wq.claim(db, _auth("alice"), QUEUE)["artifact"]["id"]

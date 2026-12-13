@@ -16,7 +16,7 @@ holds them together:
    The walks (chain, cone, root, granted roots, grant management) must answer identically, and so
    must key release (`authorized`, and who the cone shows each node to): both sides hold one deny
    rule, a deny reaching down every creation edge and every edge that conducts its action and
-   beating every allow (B-4928, B-4971), so the custodians never disagree in either direction.
+   beating every allow, so the custodians never disagree in either direction.
 
 `test_the_parity_check_sees_a_divergence` breaks the port on purpose and requires this file to
 notice, so a comparison that silently compares nothing cannot pass.
@@ -46,7 +46,7 @@ EDGES = [
     ("C1", "C2", True, ["update"]),              # attenuates read
     ("C1", "C3", True, ["read", "update"]),
     ("C3", "card", True, None),
-    ("W1", "L", False, None),                    # a link with no mask: conducts (BUG-074)
+    ("W1", "L", False, None),                    # a link with no mask: conducts
     ("C1", "X", True, "r"),                      # the compact substrate form: carries nothing
     ("C1", "E", True, []),                       # explicitly nothing
     ("W2", "D1", True, ["read"]),

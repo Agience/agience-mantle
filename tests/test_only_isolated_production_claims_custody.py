@@ -1,4 +1,4 @@
-"""John, 2026-11-02: threshold custody is refused on the home or development plane, and wherever
+"""Threshold custody is refused on the home or development plane, and wherever
 isolation is absent. Only isolated production claims custody.
 
 The signal is two things together, because either alone is a claim anyone can write:
@@ -113,7 +113,7 @@ def test_custody_needs_the_store_folder_its_own_at_0700(isolated, monkeypatch, t
         cp.require_isolated_production(str(isolated))
 
 
-# -- The home node's test custody (John, 2026-11-11) ---------------------------------------------
+# -- The home node's test custody ---------------------------------------------
 
 def _home(monkeypatch, tmp_path):
     from mantle.services import custody_plane as cp

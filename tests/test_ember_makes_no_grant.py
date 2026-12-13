@@ -1,4 +1,4 @@
-"""Ember makes no grant (John, 2026-11-02, review 11).
+"""Ember makes no grant.
 
 Sharing happens only in the person's own session. An Ember delegation, with whatever scope it
 carries, makes no grant: not on one artifact, not on a collection, not to a person, not to the

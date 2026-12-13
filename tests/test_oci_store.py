@@ -164,7 +164,7 @@ def test_the_manifest_is_written_last(tmp_path: Path, monkeypatch):
 
 
 def test_the_repository_is_the_collection_the_blobs_land_in(tmp_path: Path, monkeypatch):
-    """The ruling, asserted [John, 2026-08-24]. `oci/__init__.py` has always said "repository ==
+    """The ruling, asserted. `oci/__init__.py` has always said "repository ==
     a collection"; until now nothing supplied it, and on a real node — whose store SCOPES writes —
     the ingest could not run at all.
 

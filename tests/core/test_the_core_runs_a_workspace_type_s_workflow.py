@@ -1,5 +1,5 @@
 """A type a workspace declares, as a type node made in it, guards the state of the nodes of that
-type made in it or below it on the core, as on /artifacts (B-6993: the core's writes found only
+type made in it or below it on the core, as on /artifacts (the core's writes found only
 platform types, so a workspace's own workflow was skipped)."""
 from __future__ import annotations
 

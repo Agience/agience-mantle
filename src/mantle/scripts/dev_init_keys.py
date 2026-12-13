@@ -117,8 +117,27 @@ _SHARED_NAMES = (
 )
 
 
-def _fingerprint(path: Path) -> str:
-    """A truncated SHA-256 of a key file — enough to detect replacement, useless for recovery."""
+def _stranded_secrets(keys_dir: Path) -> list:
+    """The secret files on disk in `keys_dir` while the key provider keeps secrets elsewhere."""
+    from mantle import key_provider
+    from mantle.key_files import is_secret
+    try:
+        if key_provider.provider_name() == "file" or not keys_dir.is_dir():
+            return []
+    except key_provider.KeyProviderError:
+        return []                           # named by the provider check that follows
+    return sorted(p.name for p in keys_dir.iterdir() if p.is_file() and is_secret(p.name))
+
+
+def _ref(keys_dir: Path, name: str):
+    """Key `name` where the key provider keeps it: its file, or its keychain entry for a secret
+    under `MANTLE_KEY_PROVIDER=keychain` (`mantle.key_provider.key_ref`)."""
+    from mantle.key_provider import key_ref
+    return key_ref(keys_dir, name)
+
+
+def _fingerprint(path) -> str:
+    """A truncated SHA-256 of a key — enough to detect replacement, useless for recovery."""
     return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
@@ -161,7 +180,7 @@ def _owner_conflict(keys_dir: Path) -> Optional[tuple]:
     if marker_path.exists():
         return None                     # unparseable, but ours by the fact it is here at all
 
-    if any((keys_dir / name).exists() for name in _SHARED_NAMES):
+    if any(_ref(keys_dir, name).exists() for name in _SHARED_NAMES):
         return ("%s already holds key files written by something that left no %s marker. Those "
                 "names are shared across Agience components, so this directory may belong to "
                 "another install." % (keys_dir, _OWNER_FILE),
@@ -174,9 +193,9 @@ def _owner_record(keys_dir: Path) -> dict:
     return {
         "component": _COMPONENT,
         "shared_fingerprints": {
-            name: _fingerprint(keys_dir / name)
+            name: _fingerprint(_ref(keys_dir, name))
             for name in _SHARED_NAMES
-            if (keys_dir / name).exists()
+            if _ref(keys_dir, name).exists()
         },
     }
 
@@ -193,7 +212,7 @@ def verify_keyset(keys_dir: Path) -> list:
     if not keys_dir.is_dir():
         return ["%s does not exist" % keys_dir]
 
-    missing = [name for name in _KEYSET if not (keys_dir / name).exists()]
+    missing = [name for name in _KEYSET if not _ref(keys_dir, name).exists()]
     if missing:
         problems.append("missing: %s" % ", ".join(missing))
 
@@ -207,7 +226,7 @@ def verify_keyset(keys_dir: Path) -> list:
         problems.append("owned by %r, not %r" % (owner, _COMPONENT))
 
     for name, expected in (marker.get("shared_fingerprints") or {}).items():
-        path = keys_dir / name
+        path = _ref(keys_dir, name)
         if not path.exists():
             problems.append("%s is gone since it was written" % name)
         elif _fingerprint(path) != expected:
@@ -384,10 +403,24 @@ def main(argv: list | None = None) -> int:
         )
         return 1
 
+    # Secret files left in the directory while the secrets are kept in a store: a keyset written to
+    # the store now would leave the old plaintext secrets beside it, and --force does not apply.
+    # keys_to_keychain moves them, removing each file once the store reads it back.
+    stranded = _stranded_secrets(keys_dir)
+    if stranded:
+        print("Secret files are in %s, but MANTLE_KEY_PROVIDER keeps secrets in a store:" % keys_dir,
+              file=sys.stderr)
+        for name in stranded:
+            print("    %s" % name, file=sys.stderr)
+        print("\nRefusing to write a keyset beside them. Move them into the store with\n"
+              "    python -m mantle.scripts.keys_to_keychain --keys-dir %s\n"
+              "or remove them, then run this again." % keys_dir, file=sys.stderr)
+        return 1
+
     # Refuse before generating anything. A keyset is only useful as a set — rotating the signing
     # key while leaving the manifest's JWK behind produces a node that signs tokens it then
     # refuses to verify, and that failure surfaces far from here.
-    existing = [name for name in _KEYSET if (keys_dir / name).exists()]
+    existing = [name for name in _KEYSET if _ref(keys_dir, name).exists()]
     if existing and not args.force:
         print("A keyset is already present in %s:" % keys_dir, file=sys.stderr)
         for name in existing:
@@ -408,7 +441,7 @@ def main(argv: list | None = None) -> int:
     if args.dry_run:
         print("Would write %d file(s) into %s:" % (len(_KEYSET), keys_dir))
         for name in _KEYSET:
-            marker = "  (replacing)" if (keys_dir / name).exists() else ""
+            marker = "  (replacing)" if _ref(keys_dir, name).exists() else ""
             print("    %s%s" % (name, marker))
         return 0
 
@@ -426,6 +459,13 @@ def main(argv: list | None = None) -> int:
               " under two keys.", file=sys.stderr)
         return 1
 
+    from mantle import key_provider
+    try:
+        key_provider.check_usable()
+    except key_provider.KeyProviderError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
     from mantle.key_files import private_dir
     private_dir(keys_dir)
     files = build_keyset(issuer=args.issuer, node_uri=node_uri)
@@ -433,7 +473,10 @@ def main(argv: list | None = None) -> int:
     # The set is generated before the first write, so a failure part-way through generation cannot
     # leave a half-keyset on disk.
     for name, (text, private) in files.items():
-        _write(keys_dir / name, text, private=private)
+        if private:
+            key_provider.write_key(keys_dir, name, text.encode("utf-8"))
+        else:
+            _write(keys_dir / name, text, private=False)
 
     # Written last, so it can fingerprint what actually landed rather than what was intended, and
     # so a run that dies mid-write leaves no marker claiming a keyset that is not there.
@@ -442,6 +485,9 @@ def main(argv: list | None = None) -> int:
            private=False)
 
     print("Wrote a development keyset to %s:" % keys_dir)
+    kept = key_provider.check_usable()
+    if kept:
+        print("(its secrets are %s; the public files are in the directory)" % kept)
     for name in files:
         print("    %s" % name)
     # The next TWO commands, not one. A booted node with no credential answers 401 to everything and

@@ -932,8 +932,8 @@ def test_origin_root_never_falls_back_to_created_by():
     and if it could become the key root, correcting an identity would orphan every
     blob written under the old value."""
     L = _fresh()
-    L.artifacts.put_artifact(_doc(4, created_by="john@ikailo.com"), stamp_rev=True)
-    assert _root_of(L, "a0004") != "john@ikailo.com"
+    L.artifacts.put_artifact(_doc(4, created_by="someone@example.org"), stamp_rev=True)
+    assert _root_of(L, "a0004") != "someone@example.org"
     assert _root_of(L, "a0004") == "a0004"
 
 

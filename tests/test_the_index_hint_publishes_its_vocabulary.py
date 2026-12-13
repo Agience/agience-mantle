@@ -7,7 +7,7 @@ fall-through documented rather than silent; what was NOT knowable from the spec 
 itself. Publishing it removes the typo where it originates, in the client.
 
 The runtime acceptance was deliberately left alone. The fall-through is a stated decision that
-predates this pass; reversing it is a contract change and is John's call, not a tidy-up. This test
+predates this pass; reversing it is a contract change and is a product decision, not a tidy-up. This test
 pins the published vocabulary, not the leniency — so a later decision to refuse unknown values does
 not have to fight it.
 

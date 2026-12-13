@@ -409,7 +409,7 @@ def test_an_invite_claim_carries_its_token_as_proof(db, person):
 
 # -- record: an unreachable Origin does not stop a write; a refusal always does ---------------------
 
-# 2026-11-15, BUG-079: production ran record mode, and since 11-09 had written grants, roots and
+# Production once ran record mode and wrote grants, roots and
 # edges Origin refused (403, 409), with no entry in the ledger. A refusal is now never written.
 def test_recorded_a_grant_origin_refuses_is_not_written(db, person):
     _install(FakeOrigin(refuse=lambda e: True), "record")
@@ -737,7 +737,7 @@ def test_a_person_who_manages_the_resource_lists_and_accepts_a_held_change(db, t
     assert origin.entries[-1]["kind"] == "edge.add" and origin.credentials[-1] == "alice-token"
 
 
-# -- co-signed outside the write lock (John, 2026-11-01) --------------------------------------------
+# -- co-signed outside the write lock --------------------------------------------
 
 class OriginWithAWriterMeanwhile(FakeOrigin):
     """While Origin is asked, another writer on this node writes (`meanwhile`, in a thread). It
@@ -1230,7 +1230,7 @@ def test_an_operator_revocation_at_origin_is_applied_to_this_store(db, person, m
 
 def test_a_first_sign_in_writes_the_persons_own_card_on_their_own_credential(tmp_path,
                                                                            monkeypatch):
-    """John, 2026-11-01: the person's card belongs to themselves. Its root and its creation grant
+    """The person's card belongs to themselves. Its root and its creation grant
     go to Origin on the person's own credential, in one Origin-issued batch; it is placed in no
     collection, and no one else is granted anything on it."""
     from .test_there_is_no_promotion_state import real_node

@@ -3,8 +3,8 @@ writes it as `add-seal:<collection>`: the public half and a MAC over the collect
 under a key derived from the collection key. An Add-only write seals only to a seal it verifies
 against the collection key this node holds (in its key cache after a reader's open, or in a store
 that keeps keys locally). A row it cannot verify, one planted with a single store write included,
-counts as no seal, and the write is refused until a reader opens the collection (John,
-2026-11-03). An id the operator retires loses its seal.
+counts as no seal, and the write is refused until a reader opens the collection.
+An id the operator retires loses its seal.
 
 What the MAC does not cover: a Mantle that holds a reader's token during a compromise can open the
 collection key and mint a bound seal of its own; the next reader's open repairs it.
@@ -90,7 +90,7 @@ def test_an_id_the_operator_retires_loses_its_seal(node):
 
 
 def test_the_sender_is_told_to_try_again_later(node):
-    """John, 2026-11-03: refused until a reader opens it, with a clear "try again later"."""
+    """Refused until a reader opens it, with a clear "try again later"."""
     from fastapi.testclient import TestClient
 
     from mantle import main

@@ -1,4 +1,4 @@
-"""A server error reaches the web app as itself, not as a CORS failure (BUG-056).
+"""A server error reaches the web app as itself, not as a CORS failure.
 
 Starlette answers an unhandled exception from its outermost error middleware, outside Mantle's
 CORS middleware, so the catch-all handler's response carried no `Access-Control-Allow-Origin`.

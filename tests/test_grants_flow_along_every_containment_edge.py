@@ -1,4 +1,4 @@
-"""BUG-074 (John, 2026-11-14): a grant flows along every `contains` edge, not only the creation
+"""A grant flows along every `contains` edge, not only the creation
 edge.
 
 One generic rule, read off the edge's stored mask and never off its kind: no mask propagates, a

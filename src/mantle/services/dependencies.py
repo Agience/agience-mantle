@@ -988,7 +988,7 @@ JOB_SERVER_ROUTES = {"lumen": (_PATCH_ID, _EVENTS), "crystal": (_PATCH_ID, _CORE
 #: The core's routes for the same work (`core/router.py`), each held to the reach by the session's
 #: seeds (`reach_seeds`): a node read and written, its children and links read, a node made and
 #: filed or linked inside one. Crystal's client reads and writes the core, so without them every
-#: run answered 403 (B-7462). Not the core's search or Trash.
+#: run answered 403. Not the core's search or Trash.
 JOB_REACH_ROUTES = (_GET_ID, _PATCH_ID, _GET_CHILDREN, _GET_CONTENT, _CREATE, _USE, _OP, _QUEUE,
                     _OPERATORS, _MY_ACCESS, _EVENTS, ("POST", re.compile(r"^/artifacts/batch/?$")),
                     ("GET", re.compile(r"^/type-definitions/[^/]+/?$")),
@@ -1597,7 +1597,7 @@ def is_platform_admin(
             authority_id = get_id(AUTHORITY_COLLECTION_SLUG)
         # The resolver answers: an admin grant seeded on the authority collection itself (one on
         # a collection above it is not platform admin), and the collection still in the caller's
-        # admin cone, so a deny that reaches it wins (B-5310).
+        # admin cone, so a deny that reaches it wins.
         from mantle.search.mantle.lightcone import LightConeResolver
         resolver = LightConeResolver(store_db)
         allow, _deny = resolver.seeds(str(user_id), "user", "admin")

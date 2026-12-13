@@ -1,7 +1,7 @@
 """A shared secret is released only sealed to a proven persona, for a card that names it, to someone
 granted `invoke` — never readable by them, and never in clear outside that persona.
 
-2026-10-19 (John): a key and an authorizer's secret are one thing; a platform resource is an
+A key and an authorizer's secret are one thing; a platform resource is an
 artifact with a grant or a public grant; information is crypto-secured, visible but not readable,
 and a secret is in clear only at the point of use, with proper authentication and delegation.
 
@@ -212,7 +212,7 @@ def test_a_content_key_is_demanded_as_read_except_where_use_widens_it(monkeypatc
 
 
 async def test_an_invoke_caller_gets_the_result_and_never_the_key(db, monkeypatch):
-    """John, 2026-11-01: a shared credential is used server-side under Invoke. It was sealed to
+    """A shared credential is used server-side under Invoke. It was sealed to
     the persona when written; the use route hands the persona that sealed copy without opening
     the credential, and Mantle's oracle releases nothing to the caller (architecture §51)."""
     from mantle.search.mantle import wiring
@@ -248,7 +248,7 @@ async def test_an_invoke_caller_gets_the_result_and_never_the_key(db, monkeypatc
     assert raw.get("persona_sealed", {}).get("lumen")          # sealed to the persona, at write
 
 
-# ── John, 2026-11-02: use is Invoke, and two ordinary grants ──────────────────────────────────
+# ── Use is Invoke, and two ordinary grants ──────────────────────────────────
 # The caller holds Invoke on the credential (it releases no key); the persona's own principal
 # holds Read on its credential, granted by the collection's Admin when it is shared with the
 # persona. Mantle checks both by grant alone: it acts as no persona, mints no delegation for one,

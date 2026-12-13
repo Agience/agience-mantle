@@ -1,4 +1,4 @@
-"""No entry outside the caller's light cone is ever scored (B-1085).
+"""No entry outside the caller's light cone is ever scored.
 
 A seeded world: two owners, four collections, each artifact two chunks, all in one anchor cell
 per collection. The caller holds an artifact-level grant on one artifact of col-A (its cell also

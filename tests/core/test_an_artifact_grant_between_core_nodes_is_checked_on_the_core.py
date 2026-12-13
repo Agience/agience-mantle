@@ -3,7 +3,7 @@
 The web makes artifacts on the core, and a share gives one artifact a grant on another. The
 check read only the current store, which holds neither, so `/grants/prepare` refused its own maker
 ('you hold no update on the parent', 'you hold no read on the child') and the share dialog never
-offered Confirm and send (B-7096).
+offered Confirm and send.
 """
 from __future__ import annotations
 
