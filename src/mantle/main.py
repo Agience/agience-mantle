@@ -96,6 +96,8 @@ from mantle.routers.operator_definitions_router import router as operator_defini
 from mantle.routers.mcp_router import mcp_router  # noqa: E402
 from mantle.routers.credentials_router import router as credentials_router  # noqa: E402
 from mantle.routers.device_seal_router import router as device_seal_router  # noqa: E402
+from mantle.routers.push_router import router as push_router  # noqa: E402
+from mantle.routers.home_enrol_router import plane_router as home_plane_router  # noqa: E402
 from mantle.routers.home_enrol_router import router as home_enrol_router  # noqa: E402
 from mantle.routers.oci_router import router as oci_router  # noqa: E402
 from mantle.routers.git_router import router as git_router  # noqa: E402
@@ -397,8 +399,15 @@ async def lifespan(app: FastAPI):
         try:
             from mantle.services.dependencies import get_store_db
             authority_ledger.retry_outstanding(next(get_store_db()))
-        except Exception:
-            logger.exception("authority ledger: outstanding withdrawals could not be retried")
+        except Exception as exc:
+            from mantle.clients.origin_key_share_client import OriginUnreachable
+            if isinstance(exc, OriginUnreachable):
+                # A shard whose Origin is down still starts: the feed interval settles what is owed
+                # once Origin answers, and its loop says so once (B-8434).
+                logger.warning("authority ledger: owed confirmations and withdrawals wait for Origin, "
+                               "which is unreachable (%s); settled on the feed interval", exc)
+            else:
+                logger.exception("authority ledger: outstanding withdrawals could not be retried")
         # The operator's revocations and resolutions at Origin reach this store within 30 s.
         authority_ledger.start_feed(lambda: next(get_store_db()))
 
@@ -558,7 +567,11 @@ async def lifespan(app: FastAPI):
     # A loop that stops answering exits the process with every thread's stack (loop_watchdog).
     from mantle.services import loop_watchdog
     _watchdog = loop_watchdog.start(asyncio.get_event_loop())
-    event_bus.set_event_log(event_bus.open_event_log(store_db))
+    from mantle.events.row_feed import RowFeed
+    event_bus.set_event_log(RowFeed(store_db.conn))     # the durable feed is the rows
+    # Each event reaches every container above its artifact, up to the shard root.
+    from mantle.events import containment
+    event_bus.set_container_resolver(containment.resolver(store_db))
     event_bus.set_backplane(event_backplane.backplane_from_env())
     event_backplane.require_backplane_for_workers(
         os.getenv("MANTLE_WORKERS", "1"), event_bus.backplane())
@@ -621,6 +634,15 @@ async def lifespan(app: FastAPI):
         logger.warning("Retention run not started (non-fatal)", exc_info=True)
         retention_task = None
 
+    # Tombstones: remove those every reader of the store has acknowledged, hourly
+    # (`services/tombstone_compaction.py`).
+    try:
+        from mantle.services.tombstone_compaction import run_compaction_loop
+        compaction_task = asyncio.create_task(run_compaction_loop())
+    except Exception:
+        logger.warning("Tombstone compaction not started (non-fatal)", exc_info=True)
+        compaction_task = None
+
     # Leases: return every claim whose lease has lapsed to its queue, every renew interval
     # (`services/work_queue.sweep`, which a claim also runs).
     try:
@@ -638,6 +660,29 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.warning("Schedules not started (non-fatal)", exc_info=True)
         schedule_task = None
+
+    # Core peering: a node that opts in (its mesh id and `MANTLE_CORE_PEERING`) runs its core's
+    # round on its mesh plane itself, at start, after each write and on a timer, with no mesh
+    # daemon (`mesh/core_plane.serve`).
+    core_peer_task = None
+    try:
+        from mantle.mesh import core_plane
+        _core_node = core_plane.opted_in()
+        if _core_node:
+            core_peer_task = asyncio.create_task(core_plane.serve(store_db, _core_node))
+    except Exception:
+        logger.warning("Core peering not started (non-fatal)", exc_info=True)
+
+    # A node its owner enrolled from another (`system.enrol_home`) dials that node: for each root
+    # the owner reaches there, it pulls what it lacks and sends back the owner's writes made here,
+    # over HTTPS on the owner's sign-in (`mesh/core_plane.serve_upstreams`). It reads its
+    # registrations each round, so an enrolment made while it runs is taken up.
+    upstream_task = None
+    try:
+        from mantle.mesh import core_plane
+        upstream_task = asyncio.create_task(core_plane.serve_upstreams(store_db))
+    except Exception:
+        logger.warning("Upstream peering not started (non-fatal)", exc_info=True)
 
     # Mantle stores content_type as an opaque label and emits change events; no
     # type/operation runtime (resolution, dispatch, warming) runs here. Type
@@ -701,6 +746,12 @@ async def lifespan(app: FastAPI):
             await retention_task
         except (asyncio.CancelledError, Exception):
             pass
+    if compaction_task is not None:
+        compaction_task.cancel()
+        try:
+            await compaction_task
+        except (asyncio.CancelledError, Exception):
+            pass
     if schedule_task is not None:
         schedule_task.cancel()
         try:
@@ -711,6 +762,14 @@ async def lifespan(app: FastAPI):
         lease_sweep_task.cancel()
         try:
             await lease_sweep_task
+        except (asyncio.CancelledError, Exception):
+            pass
+    for task in (core_peer_task, upstream_task):
+        if task is None:
+            continue
+        task.cancel()
+        try:
+            await task
         except (asyncio.CancelledError, Exception):
             pass
     search_init_task.cancel()
@@ -765,6 +824,12 @@ async def lifespan(app: FastAPI):
     #
     # Fail-soft, and it must stay that way: this is the last thing a dying process does, and an
     # exception here would mask whatever actually brought it down.
+    checkpoint_wal_on_shutdown()
+
+
+def checkpoint_wal_on_shutdown() -> None:
+    """Fold the store's write-ahead log back and reset it, once every writer has stopped; fail-soft.
+    A checkpoint a reader blocks is logged as busy, and any other failure as skipped."""
     try:
         from mantle.db.backend import store_handle
         from mantle.db.schema import wal_checkpoint
@@ -772,7 +837,7 @@ async def lifespan(app: FastAPI):
         _db = store_handle().artifacts.db
         _wal = _db.path + "-wal"
         _before = os.path.getsize(_wal) if os.path.exists(_wal) else 0
-        _busy, _pages, _done = wal_checkpoint(_db.conn, "TRUNCATE")
+        _busy, _pages, _done = wal_checkpoint(_db.conn(), "TRUNCATE")
         _after = os.path.getsize(_wal) if os.path.exists(_wal) else 0
         if _busy:
             # SQLite reports a blocked checkpoint by RETURNING busy=1, never by raising. Logging
@@ -786,6 +851,7 @@ async def lifespan(app: FastAPI):
                         _done, _before, _after)
     except Exception as e:
         logger.warning("WAL checkpoint on shutdown skipped: %s", e)
+
 
 # ----------------------------
 # Create app
@@ -1084,6 +1150,13 @@ async def _security_headers(request: Request, call_next):
 # and refuses traffic, rather than under-counting and admitting a flood. A limiter that fails
 # open is the thing this section exists to prevent.
 #
+# Every request is one hit, whatever it carries, and every route counts the same: none is exempt
+# but the probes in `_RL_EXEMPT`, so one client's stream and its reads share one window. A stream
+# stays well inside it by batching: an append carries many `chunks` (`POST /artifacts/{id}/segments`,
+# `POST /core/nodes/{id}/segments`, MCP `append_to_artifact`), so an agent that sends what it
+# buffered in about a second as one append spends 60 hits a minute on a live transcript at any
+# speech or log rate, and its searches and reads still answer.
+#
 # The WebSocket `/events` handshake is counted in the same window by `_WebSocketRateLimit`: an
 # `@app.middleware("http")` never sees a websocket scope, and every handshake costs a token
 # resolution.
@@ -1265,6 +1338,23 @@ async def _deferred_mints(request: Request, call_next):
 
 
 @app.middleware("http")
+async def _read_receipts(request: Request, call_next):
+    """The receipts of the reads this request made through a grant (`db.read_receipts`), written
+    once it is done, in one write, never beside the request's own."""
+    from mantle.db import read_receipts
+    token, queue = read_receipts.begin()
+    try:
+        return await call_next(request)
+    finally:
+        read_receipts.end(token)
+        try:
+            if queue:   # most requests read nothing through a grant, and take no thread for it
+                await asyncio.to_thread(read_receipts.write, queue)
+        except Exception:
+            logger.warning("read receipts for %s were not written", request.url.path, exc_info=True)
+
+
+@app.middleware("http")
 async def _page_policy(request: Request, call_next):
     response = await call_next(request)
     if "text/html" in response.headers.get("content-type", ""):
@@ -1372,7 +1462,9 @@ app.include_router(operator_definitions_router)
 app.include_router(mcp_router)
 app.include_router(credentials_router)
 app.include_router(device_seal_router)
+app.include_router(push_router)
 app.include_router(home_enrol_router)
+app.include_router(home_plane_router)
 # `/v2` — the OCI distribution surface, read-only and by digest. The registry IS the lattice: an
 # image is a collection, a blob is content, and the address is the same number. This is what closes
 # `deploy/release.sh` stage 4's warning about itself ("the sovereign copy lands with the /v2 router;

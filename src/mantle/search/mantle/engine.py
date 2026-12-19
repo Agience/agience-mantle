@@ -115,6 +115,8 @@ class MantleHit:
     score: float
     principal_id: str
     collection_id: str
+    #: ``(start, end)`` of the passage this chunk is, when its writer named one.
+    passage: Optional[Tuple[int, int]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -261,8 +263,12 @@ class MantleQueryEngine:
         *,
         authorized_artifacts: Optional[AbstractSet[str]] = None,
         space_id: Optional[str] = None,
+        cut: bool = True,
     ) -> List[MantleHit]:
         """Run a vector search over the union of authorized cells.
+
+        ``cut`` False returns every scored hit, uncut: the caller named how many it wants (a recall
+        that names its size or page), so the count is theirs, not the spectrum's.
 
         ``space_id`` is the query vector's embedding space; its AnchorSet routes the query, so
         only that space's cells are opened. ``None`` is the node's default space.
@@ -345,7 +351,7 @@ class MantleQueryEngine:
         # A cell's decrypted chunks are already resident in `_CellCache` for the TTL window,
         # so this holds one float32 row per DEDUPED hit on top of plaintext already in memory.
         vectors: Optional[dict[Tuple[str, int], np.ndarray]] = (
-            {} if self._cut == CUT_BEACON else None
+            {} if self._cut == CUT_BEACON and cut else None
         )
 
         # Systemic-fault bookkeeping — see `_load_cell` and the check below.
@@ -586,6 +592,8 @@ class MantleQueryEngine:
         q64 = np.asarray(query, dtype=np.float64)
         hits = probe.within(q64, proximity.covering_radius(unit, q64))
         kept_ids = [ids[i] for i in np.nonzero(keep)[0]]
+        spans = {(c.get("artifact_id"), c.get("chunk_id")): (int(c["start"]), int(c["end"]))
+                 for c in chunks if "start" in c and "end" in c}
         for hit in hits:
             row = int(hit.index)
             artifact_id, chunk_id = kept_ids[row]
@@ -599,6 +607,7 @@ class MantleQueryEngine:
                     score=score,
                     principal_id=principal_id,
                     collection_id=collection_id,
+                    passage=spans.get(key),
                 )
                 if vectors is not None:
                     vectors[key] = unit[row]

@@ -167,7 +167,7 @@ def test_mantle_anchors_seeds_a_fresh_shard_and_recall_ranks_by_score(shard, tmp
         raise AssertionError("%s; the server printed:\n%s" % (e, server.stop()[-4000:])) from e
     finally:
         server.stop()
-    assert got["ordering"] == "semantic", got.get("ordering")
+    assert got["ordering"] == "fused", got.get("ordering")
     ids = [h["root_id"] for h in got["hits"]]
     assert ids and ids[0] == made["near"], "the nearer vector ranks first: %s" % got["hits"]
 

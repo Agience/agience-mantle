@@ -20,6 +20,15 @@ start this needs no token.
 `mantle-init-keys --keys-dir <data>/.data/keys` writes the keyset. One process serves a data
 directory: while `mantle-serve` runs on it, this exits 3.
 
+`--url URL` serves a node that is already running instead, one this process does not start: each
+message is sent to its `/mcp` as the person `mantle-login` signed in there (or `MANTLE_TOKEN`), read
+again before each request.
+
+Either way, a `search` call with no `vector` is sent with its query's vector and space
+(`with_vector`), made here by the model `mantle-import` writes with (`mantle.clients.passages`), so a
+search ranks by meaning: the node never embeds, and an agent cannot. Without the `embed` extra the
+search goes as words only.
+
 Exit 0 when stdin closes; 2 when the keyset is missing; 3 when a server already holds the shard.
 """
 from __future__ import annotations
@@ -49,11 +58,30 @@ def _request():
                     "query_string": b"", "client": ("stdio", 0)})
 
 
-async def _answer(line: str, *, auth, store_db) -> Optional[Any]:
+def with_vector(msg: Any, embed: Any) -> Any:
+    """``msg`` (one JSON-RPC message or a batch) with each `search` call's query vector and space
+    added, when ``embed`` (a `mantle.clients.passages.Embedder`) gives one and the call has none."""
+    if isinstance(msg, list):
+        return [with_vector(m, embed) for m in msg]
+    if embed is None or not isinstance(msg, dict) or msg.get("method") != "tools/call":
+        return msg
+    params = msg.get("params") or {}
+    args = params.get("arguments") or {}
+    if params.get("name") != "search" or args.get("vector") is not None:
+        return msg
+    query = str(args.get("query") or "").strip()
+    vector = embed.vector(query) if query else None
+    if vector is None:
+        return msg
+    args = dict(args, vector=vector["values"], space_id=vector["space_id"])
+    return dict(msg, params=dict(params, arguments=args))
+
+
+async def _answer(line: str, *, auth, store_db, embed: Any = None) -> Optional[Any]:
     """The answer to one line: a JSON-RPC response, a list of them for a batch, or None."""
     from mantle.routers import mcp_router as mcp
     try:
-        msg = json.loads(line)
+        msg = with_vector(json.loads(line), embed)
     except ValueError:
         return mcp._error(None, mcp.PARSE_ERROR, "invalid JSON")
     if isinstance(msg, list):
@@ -68,7 +96,57 @@ async def _answer(line: str, *, auth, store_db) -> Optional[Any]:
     return await mcp._dispatch(msg, auth=auth, store_db=store_db, request=_request())
 
 
-async def serve(stdin, out, *, label: Optional[str] = None) -> int:
+class _FirstSearch:
+    """The query embedder, loaded at the first search, so a start that never searches loads no
+    model; words only where it cannot be had."""
+
+    def __init__(self) -> None:
+        self._embed: Any = None
+        self._tried = False
+
+    def vector(self, text: str) -> Optional[dict]:
+        if not self._tried:
+            from mantle.clients.passages import Embedder
+            self._tried, self._embed = True, Embedder.maybe()
+        return self._embed.vector(text) if self._embed is not None else None
+
+
+def forward(stdin, out, send, embed: Any = None) -> int:
+    """Each line of `stdin` sent to a running node (``send``, answering its JSON, or None for an
+    answer with no body) with `with_vector`, and each answer written to `out`, until stdin closes."""
+    for line in iter(stdin.readline, ""):
+        if not line.strip():
+            continue
+        try:
+            msg = with_vector(json.loads(line), embed)
+        except ValueError:
+            answer: Any = {"jsonrpc": "2.0", "id": None,
+                           "error": {"code": -32700, "message": "invalid JSON"}}
+        else:
+            answer = send(msg)
+        if answer is not None:
+            out.write(json.dumps(answer, separators=(",", ":")) + "\n")
+            out.flush()
+    return 0
+
+
+def _remote(url: str, token: Optional[str]):
+    """``send`` for `forward`: one POST to ``url``'s `/mcp` per message, as the sign-in."""
+    import httpx
+    from mantle.scripts import login
+    client = httpx.Client(base_url=url, timeout=120)
+
+    def send(msg: Any) -> Optional[Any]:
+        bearer = token or os.environ.get("MANTLE_TOKEN") or login.current_token(url)
+        if not bearer:
+            raise SystemExit(f"mantle-mcp: no sign-in for {url}: run mantle-login --url {url}")
+        r = client.post("/mcp", json=msg, headers={"Authorization": f"Bearer {bearer}",
+                                                   "Accept": "application/json"})
+        return r.json() if r.content else None
+    return send
+
+
+async def serve(stdin, out, *, label: Optional[str] = None, embed: Any = None) -> int:
     """Start the node, then answer `stdin` line by line on `out` until it closes."""
     from mantle import config, main as node
     from mantle.db import backend
@@ -94,7 +172,7 @@ async def serve(stdin, out, *, label: Optional[str] = None) -> int:
                 continue
             acting = set_acting_principal(acting_from_auth(auth))  # as `resolve_auth` does
             try:
-                answer = await _answer(line, auth=auth, store_db=store_db)
+                answer = await _answer(line, auth=auth, store_db=store_db, embed=embed)
             finally:
                 reset_acting_principal(acting)
             if answer is not None:
@@ -112,9 +190,18 @@ def main(argv: list | None = None) -> int:
                              "environment's, else the node's own default.")
     parser.add_argument("--label", default=None,
                         help="A second local identity on the same keyset, as mantle-token --label.")
+    parser.add_argument("--url", default=None,
+                        help="Serve a running node at this URL, as the person mantle-login signed "
+                             "in there, instead of starting one.")
+    parser.add_argument("--token", default=None,
+                        help="With --url: the bearer token (default: $MANTLE_TOKEN, else the "
+                             "sign-in mantle-login keeps for --url).")
     args = parser.parse_args(argv)
 
     out = _protocol_out()
+    embed = _FirstSearch()
+    if args.url:
+        return forward(sys.stdin, out, _remote(args.url.rstrip("/"), args.token), embed)
     from mantle.scripts._shard import use_data_dir
     use_data_dir(args.data_dir)
 
@@ -129,7 +216,7 @@ def main(argv: list | None = None) -> int:
         print("mantle-mcp: no keyset in %s: run mantle-init-keys --keys-dir %s"
               % (config.KEYS_DIR, config.KEYS_DIR), file=sys.stderr)
         return 2
-    return asyncio.run(serve(sys.stdin, out, label=args.label))
+    return asyncio.run(serve(sys.stdin, out, label=args.label, embed=embed))
 
 
 if __name__ == "__main__":

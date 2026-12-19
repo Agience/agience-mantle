@@ -29,7 +29,7 @@ def _ids(page):
 
 
 def _age(core, node_id, days):
-    core.store.connect().execute("UPDATE archived SET at = at - ? WHERE node_id = ?",
+    core.store.connect().execute("UPDATE nodes SET archived_at = archived_at - ? WHERE id = ?",
                                  (days * DAY, node_id))
 
 
@@ -46,7 +46,7 @@ def test_an_archived_node_outlives_the_purge_and_lists_under_archived(core):
     _age(core, kept, TRASH_DAYS + 1)
     _age(core, gone, TRASH_DAYS + 1)
 
-    assert core.purge_expired(at=time.time()) == {"deleted": 1, "refused": 0}
+    assert core.purge_expired(at=time.time()) == {"deleted": 1, "refused": 0, "observations": 0}
     assert ann.read(kept)["state"] == "archived"
     with pytest.raises(NotFound):
         ann.read(gone)
@@ -95,11 +95,15 @@ def test_archive_needs_update_and_leaving_trash_needs_delete(core):
     assert ann.archive(n)["state"] == "archived"
 
 
-def test_an_older_store_gains_the_kept_column_and_its_trash_stays_trash(tmp_path):
+def test_an_older_store_s_trash_stays_trash_once_folded_into_its_nodes(tmp_path):
     import sqlite3
 
     path = str(tmp_path / "old.db")
     cx = sqlite3.connect(path)
+    cx.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, content_type TEXT "
+               "NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, sealed BLOB, "
+               "content_ref TEXT)")
+    cx.execute("INSERT INTO nodes VALUES ('n1', 'n1', 'text/plain', 0, 0, NULL, NULL)")
     cx.execute("CREATE TABLE archived (node_id TEXT PRIMARY KEY, at REAL NOT NULL, by TEXT NOT NULL)")
     cx.execute("INSERT INTO archived VALUES ('n1', 0, 'ann')")
     cx.commit()

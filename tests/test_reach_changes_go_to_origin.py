@@ -953,8 +953,7 @@ def test_a_committed_change_is_confirmed_and_one_not_heard_is_told_again(db, per
     origin.confirm_down = True
     la.create_grant(db, _grant("g-2"))
     assert origin.confirmed == [1]
-    assert [r[0] for r in db.graph.db.read().execute(
-        "SELECT seq FROM authority_confirm_due").fetchall()] == [2]
+    assert sorted(reach_journal._owed) == [2]
     origin.confirm_down = False
     assert authority_ledger.retry_outstanding(db) == 0
     assert origin.confirmed == [1, 2]
@@ -1020,9 +1019,9 @@ def test_a_withdrawal_answered_409_stays_due_unless_the_later_change_is_ours(db,
     assert authority_ledger.retry_outstanding(db) == 1                 # still due
     with pytest.raises(reach_journal.ReachChangeRefused, match="outstanding"):
         la.create_grant(db, _grant("g-1"))
-    with db.graph.db.write() as cur:                                    # entry 7 is ours
-        cur.execute("INSERT OR REPLACE INTO authority_receipt(subject, kind, seq) "
-                    "VALUES('edge:C1 m-1', 'edge.add', 7)")
+    with db.graph.db.write() as cur:                  # entry 7 is ours: the row carries it
+        cur.execute("INSERT INTO edge(edge_key, src, dst, label, props) VALUES(?,?,?,?,?)",
+                    (b"k-7", "C1", "m-1", "contains", '{"authority": {"seq": 7}}'))
     assert authority_ledger.retry_outstanding(db) == 0
 
 
@@ -1272,9 +1271,9 @@ def test_under_threshold_a_card_origin_refuses_is_not_swallowed(tmp_path, monkey
             up._ensure_person_artifact(db, ctx)
 
 
-def test_a_submitted_entry_whose_confirmation_fails_is_recorded_as_owed(db):
-    """L3: an entry submitted outside a store transaction and then not confirmed is recorded in
-    `authority_confirm_due`, and told again by the next retry, as a transaction's would be."""
+def test_a_submitted_entry_whose_confirmation_fails_is_held_as_owed(db):
+    """L3: an entry submitted outside a store transaction and then not confirmed is held as owed,
+    and told again by the next retry, as a transaction's would be."""
     class Unconfirming(FakeOrigin):
         def __init__(self):
             super().__init__()
@@ -1294,15 +1293,14 @@ def test_a_submitted_entry_whose_confirmation_fails_is_recorded_as_owed(db):
         receipt = reach_journal.submit(entry)
     reach_journal.confirm_submitted(entry, receipt, db=db)
     conn = db.artifacts.db.conn()
-    owed = [r[0] for r in conn.execute("SELECT seq FROM authority_confirm_due").fetchall()]
-    assert owed == [receipt["seq"]]
+    assert sorted(reach_journal._owed) == [receipt["seq"]]
     origin.fail = False
     reach_journal.retry_due(conn)
     assert origin.told == [receipt["seq"]]
-    assert conn.execute("SELECT COUNT(*) FROM authority_confirm_due").fetchone()[0] == 0
+    assert not reach_journal._owed
 
 
-def test_a_failed_confirmation_with_no_store_at_hand_is_kept_until_the_next_retry(db):
+def test_a_failed_confirmation_is_kept_while_the_retry_still_fails(db):
     class Unconfirming(FakeOrigin):
         fail = True
         told: list = []
@@ -1320,9 +1318,8 @@ def test_a_failed_confirmation_with_no_store_at_hand_is_kept_until_the_next_retr
         receipt = reach_journal.submit(entry)
     reach_journal.confirm_submitted(entry, receipt)
     conn = db.artifacts.db.conn()
-    reach_journal.retry_due(conn)                 # still failing: now recorded in the store
-    owed = [r[0] for r in conn.execute("SELECT seq FROM authority_confirm_due").fetchall()]
-    assert owed == [receipt["seq"]]
+    reach_journal.retry_due(conn)                 # still failing: still owed
+    assert sorted(reach_journal._owed) == [receipt["seq"]]
 
 
 # -- sixth review (M3): the feed's cursor, and the store reconciled with Origin's replica ----------
@@ -1416,8 +1413,7 @@ def test_grants_written_at_origin_between_feed_passes_are_not_a_divergence(
     with reach_journal.suspended():                          # the feed's next pass
         la.create_grant(db, _grant("g-new"))
     with db.graph.db.write() as cur:
-        cur.execute("INSERT OR REPLACE INTO authority_receipt(subject, kind, seq, entry_hash) "
-                    "VALUES(?, 'applied', 1, 'h')", (authority_ledger._APPLIED,))
+        reach_journal.put_cursor(cur, authority_ledger._APPLIED, 1, "h")
     origin.verify_reach = lambda digest: {"match": True, "replica": digest}
     assert authority_ledger.verify_with_origin(db, origin) is True
 
@@ -1491,3 +1487,160 @@ def test_a_node_that_names_no_authority_asks_origin_nothing(monkeypatch):
         OriginShareCustodian()
     monkeypatch.setenv("ORIGIN_URI", "http://localhost:8080")
     assert OriginClient().enabled, "an Origin named in the environment is called, default or not"
+
+
+def _leaves_match_a_rescan(db):
+    kept = db.artifacts.merkle_leaves()
+    db.artifacts.rebuild_merkle()
+    return kept == db.artifacts.merkle_leaves()
+
+
+def test_a_co_signed_grant_and_edge_carry_their_receipts_in_their_rows(db, person):
+    """Each receipt Origin co-signs is kept in the row it signs: the grant's document and the
+    containment edge's props, with every field a reader verifies it by, and none in the table.
+    The row's merkle leaf is the one a rescan finds."""
+    _install(FakeOrigin(), "enforce")
+    db.graph.add_edges([("C1", "m-1", "contains", {"is_origin": 1})])
+    la.create_grant(db, _grant("g-1"))
+    conn = db.graph.db.read()
+    edge, grant = _receipt(db, "edge:C1 m-1"), _receipt(db, "grant:g-1")
+    for got in (edge, grant):
+        assert {k: got[k] for k in ("entry_hash", "signature", "kid")} == {
+            "entry_hash": RECEIPT["entry_hash"], "signature": RECEIPT["signature"],
+            "kid": RECEIPT["kid"]}
+    assert (edge["seq"], grant["seq"]) == (1, 2)
+    assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'authority_receipt'").fetchone()
+    assert _leaves_match_a_rescan(db)
+
+
+def test_the_schema_step_moves_a_stores_receipts_from_the_table_into_their_rows(db):
+    """A store from before receipts rode on rows keeps them in `authority_receipt`. The schema
+    step writes each into its row, drops one whose row is gone, and keeps the ledger head."""
+    from mantle.db import schema
+    db.graph.add_edges([("C1", "m-1", "contains", {"is_origin": 1})])
+    with db.graph.db.write() as cur:
+        cur.execute(schema.AUTHORITY_RECEIPT_DDL)
+        cur.executemany(
+            "INSERT INTO authority_receipt(subject, kind, seq, entry_hash, signature, kid) "
+            "VALUES(?,?,?,?,?,?)",
+            [("edge:C1 m-1", "edge.add", 4, "e" * 64, "sig-4", "origin-1"),
+             ("edge:C9 m-9", "edge.add", 5, "f" * 64, "sig-5", "origin-1"),
+             ("ledger:head", "head", 5, None, None, None)])
+    with db.graph.db.write() as cur:
+        schema._move_receipts_into_rows(cur.connection)
+    conn = db.graph.db.read()
+    assert _receipt(db, "edge:C1 m-1") == {"seq": 4, "entry_hash": "e" * 64,
+                                            "signature": "sig-4", "kid": "origin-1"}
+    assert [r[0] for r in conn.execute("SELECT subject FROM authority_receipt")] == ["ledger:head"]
+    assert _leaves_match_a_rescan(db)
+
+
+def test_an_origin_root_receipt_rides_on_the_key_principal_s_key_artifact(db):
+    """A key principal's origin-root receipt is kept in the document of the key artifact that makes
+    it one, counts as co-signed, and stays through a rewrite of that artifact that does not carry
+    it. With no such artifact there is nowhere to keep it."""
+    db.artifacts.put_artifact({"id": "master-key:p-1", "state": "live"})
+    with db.graph.db.write() as cur:
+        assert reach_journal.put_receipt(cur, "root:p-1", {**RECEIPT, "seq": 3}, kind="root")
+        assert not reach_journal.put_receipt(cur, "root:p-2", {**RECEIPT, "seq": 4}, kind="root")
+    want = {"seq": 3, "entry_hash": RECEIPT["entry_hash"], "signature": RECEIPT["signature"],
+            "kid": RECEIPT["kid"]}
+    assert _receipt(db, "root:p-1") == want
+    assert reach_journal.receipt_keys(db.graph.db.read()) >= {"root:p-1"}
+    assert "root:p-2" not in reach_journal.receipt_keys(db.graph.db.read())
+    db.artifacts.put_artifact({"id": "master-key:p-1", "state": "live", "x": 1})
+    assert _receipt(db, "root:p-1") == want
+    assert _leaves_match_a_rescan(db)
+
+
+def test_the_last_schema_step_empties_authority_receipt_and_drops_it(db, person):
+    """An older store's origin-root receipts move onto their key artifacts, a `gone:` row with no
+    tombstone becomes a local tombstone the digest reads, and the table is dropped."""
+    from mantle.db import schema
+    _install(FakeOrigin(), "enforce")
+    db.artifacts.put_artifact({"id": "master-key:p-1", "state": "live"})
+    with db.graph.db.write() as cur:
+        cur.execute(schema.AUTHORITY_RECEIPT_DDL)
+        cur.executemany(
+            "INSERT INTO authority_receipt(subject, kind, seq, entry_hash, signature, kid) "
+            "VALUES(?,?,?,?,?,?)",
+            [("root:p-1", "root", 3, "e" * 64, "sig-3", "origin-1"),
+             ("root:p-9", "root", 4, "f" * 64, "sig-4", "origin-1"),
+             ("gone:m-9", "gone", 0, None, None, None)])
+    with db.graph.db.write() as cur:
+        schema._receipts_table_dropped(cur.connection)
+    conn = db.graph.db.read()
+    assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'authority_receipt'").fetchone()
+    assert _receipt(db, "root:p-1") == {"seq": 3, "entry_hash": "e" * 64, "signature": "sig-3",
+                                         "kid": "origin-1"}
+    assert tuple(conn.execute("SELECT _origin, is_origin FROM tombstone WHERE dst = 'm-9'").fetchone()) == (
+        schema.GONE_ORIGIN + "m-9", 1)
+    assert authority_ledger._gone_nodes(db, [("m-9", "m-10", True, None)]) == {"m-9", "m-10"}
+    with db.graph.db.write() as cur:
+        schema._receipts_table_dropped(cur.connection)          # once dropped, a rerun is a no-op
+
+
+def test_the_schema_step_moves_the_ledger_head_and_feed_cursors_into_seq_counter(db):
+    """The ledger head and the feed cursors leave `authority_receipt` for `seq_counter`, each with
+    the hash it stood on, so the feed's chain is verified on from the same entry."""
+    from mantle.db import schema
+    with db.graph.db.write() as cur:
+        cur.execute(schema.AUTHORITY_RECEIPT_DDL)
+        cur.executemany(
+            "INSERT INTO authority_receipt(subject, kind, seq, entry_hash) VALUES(?,?,?,?)",
+            [("ledger:head", "head", 9, None), ("ledger:applied", "applied", 7, "a" * 64),
+             ("ledger:catchup-review19", "catchup", 7, None), ("gone:m-1", "gone", 3, None)])
+    with db.graph.db.write() as cur:
+        schema._move_cursors_into_seq_counter(cur)
+    conn = db.graph.db.read()
+    assert reach_journal.cursor(conn, "ledger:head") == (9, None)
+    assert reach_journal.cursor(conn, "ledger:applied") == (7, "a" * 64)
+    assert reach_journal.cursor(conn, "ledger:catchup-review19") == (7, None)
+    assert [r[0] for r in conn.execute("SELECT subject FROM authority_receipt")] == ["gone:m-1"]
+
+
+def test_a_ledger_head_that_goes_backwards_is_refused_from_its_cursor(db):
+    """The highest head a receipt named is the `ledger:head` cursor; a lower one is refused."""
+    with db.graph.db.write() as cur:
+        reach_journal._check_head(cur, {"head_seq": 5})
+        assert reach_journal.cursor(cur, "ledger:head") == (5, None)
+        with pytest.raises(reach_journal.ReachChangeRefused, match="backwards"):
+            reach_journal._check_head(cur, {"head_seq": 4})
+
+
+def test_a_removed_creation_edge_is_read_from_its_tombstone_with_no_gone_row(db, person):
+    """A creation edge removed here deletes its member at Origin. Its tombstone says so
+    (`is_origin`), no `gone:` row is written, and the digest reads the member, and every member
+    under it, as deleted: a deny on one is left out, as Origin leaves it out."""
+    _install(FakeOrigin(), "enforce")
+    db.graph.add_edges([("C1", "m-1", "contains", {"is_origin": 1}),
+                        ("m-1", "m-2", "contains", {"is_origin": 1}),
+                        ("C1", "m-3", "contains", {"is_origin": 0})])
+    assert db.graph.delete_edge("C1", "m-1", "contains")
+    assert db.graph.delete_edge("C1", "m-3", "contains")
+    conn = db.graph.db.read()
+    assert dict(conn.execute("SELECT dst, is_origin FROM tombstone WHERE kind = 'edge'").fetchall()) == {
+        "m-1": 1, "m-3": 0}
+    edges = [("m-1", "m-2", True, None)]
+    assert authority_ledger._gone_nodes(db, edges) == {"m-1", "m-2"}
+
+
+def test_the_schema_step_moves_a_gone_row_onto_its_creation_edge_s_tombstone(db, person):
+    """A store from before tombstones said so keeps `gone:<dst>`. The schema step marks the
+    creation edge's tombstone and drops the row; one with no tombstone is kept, and still read."""
+    from mantle.db import schema
+    _install(FakeOrigin(), "enforce")
+    db.graph.add_edges([("C1", "m-1", "contains", {"is_origin": 1})])
+    assert db.graph.delete_edge("C1", "m-1", "contains")
+    with db.graph.db.write() as cur:
+        cur.execute("UPDATE tombstone SET is_origin = 0")      # as an older store left it
+        cur.execute(schema.AUTHORITY_RECEIPT_DDL)
+        cur.executemany("INSERT INTO authority_receipt(subject, kind, seq) VALUES(?, 'gone', 0)",
+                        [("gone:m-1",), ("gone:m-9",)])
+    with db.graph.db.write() as cur:
+        schema._gone_into_tombstones(cur.connection)
+    conn = db.graph.db.read()
+    assert [r[0] for r in conn.execute(
+        "SELECT subject FROM authority_receipt WHERE kind = 'gone'")] == ["gone:m-9"]
+    assert conn.execute("SELECT is_origin FROM tombstone WHERE dst = 'm-1'").fetchone()[0] == 1
+    assert authority_ledger._gone_nodes(db, []) == {"m-1"}, "m-9's row waits for the last step"

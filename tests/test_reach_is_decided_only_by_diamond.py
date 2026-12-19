@@ -57,9 +57,9 @@ LISTING = {
         ({"get_grants_for_collection"},
          "lists the grants on a core node and its parents for the owner to see before sharing it"),
     "mantle/routers/grants_router.py::_grants_to_list":
-        ({"get_grants_for_collection", "get_grants_for_grantee"},
+        ({"get_grants_for_collection", "get_grants_for_grantee", "get_active_grants_for_grantee"},
          "lists a resource's grants, or a grantee's on the resources the caller administers, "
-         "for that admin to manage"),
+         "for that admin to manage, or the caller's own grants: what is shared with them"),
     "mantle/services/grant_key_service.py::list_members":
         ({"get_active_grants_for_grantee"}, "lists a key's members for the person who holds it"),
     "mantle/services/grant_key_service.py::authenticate":

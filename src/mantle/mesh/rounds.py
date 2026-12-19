@@ -52,8 +52,6 @@ def peer_marks(store) -> Dict[str, Any]:
     """Each peer's summary mark: its listing ETag, or the root its summary names. {} with no plane."""
     from . import sync
     plane = sync._mesh_s3(store)
-    if plane is None:
-        return {}
     me = sync._node_id()
     prefix = sync._MESH_MERKLE_PREFIX
     marks: Dict[str, Any] = {}

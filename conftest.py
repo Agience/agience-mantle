@@ -27,12 +27,15 @@ import os
 import sys
 import tempfile
 # Every temporary file or folder this run makes, by `tempfile` (`mkdtemp()` included) or by a
-# subprocess (`TMPDIR`), goes in one folder of its own, removed when the run ends. A CI host keeps its
-# temp directory in memory, and a folder left by every run fills it.
+# subprocess (`TMPDIR`), goes in one folder of its own, named with the run's pid and removed when the
+# run ends. A CI host keeps its temp directory in memory, and a stopped run never reaches its
+# `atexit`, so each run first removes the folders of runs whose process is gone (`mantle_run_tmp`).
 import atexit as _tmp_atexit
 import shutil as _tmp_shutil
 import tempfile as _tmp_tempfile
-_RUN_TMP = _tmp_tempfile.mkdtemp(prefix="mantle-tests-")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "_guard_child"))
+import mantle_run_tmp as _run_tmp  # noqa: E402
+_RUN_TMP = _run_tmp.make()
 _tmp_tempfile.tempdir = _RUN_TMP
 _nb_os.environ["TMPDIR"] = _RUN_TMP
 _tmp_atexit.register(_tmp_shutil.rmtree, _RUN_TMP, ignore_errors=True)

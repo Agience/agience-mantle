@@ -39,6 +39,7 @@ import json
 import logging
 import sys
 import time
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
@@ -49,6 +50,8 @@ logger = logging.getLogger("collapse_grants")
 
 #: Revocations written per batch.
 BATCH = 500
+#: Grants decided between two progress lines.
+PROGRESS = 5000
 
 
 @dataclass
@@ -161,6 +164,9 @@ class _Seeds:
 
     def __init__(self, grants: list) -> None:
         self.allow: Dict[str, Dict[str, int]] = {a: {} for a in ACTIONS}
+        #: The nodes each action's kept allows sit on: kept in step with `allow`, so a decision
+        #: reads it as it stands rather than copying the person's whole seed set (B-8098).
+        self.live: Dict[str, Set[str]] = {a: set() for a in ACTIONS}
         self.deny: Dict[str, Set[str]] = {a: set() for a in ACTIONS}
         for g in grants:
             self.add(g)
@@ -173,6 +179,7 @@ class _Seeds:
         for a in self.actions_of(g):
             if g.mask.allows(a):
                 self.allow[a][g.resource_id] = self.allow[a].get(g.resource_id, 0) + 1
+                self.live[a].add(g.resource_id)
             else:
                 self.deny[a].add(g.resource_id)
 
@@ -184,25 +191,73 @@ class _Seeds:
                     self.allow[a][g.resource_id] = left
                 else:
                     self.allow[a].pop(g.resource_id, None)
+                    self.live[a].discard(g.resource_id)
 
-    def allows(self, action: str) -> FrozenSet[str]:
-        return frozenset(self.allow[action])
+    def allows(self, action: str) -> Set[str]:
+        """The nodes the kept allows for `action` sit on: the live set, read and never changed
+        by the caller."""
+        return self.live[action]
 
 
-def _covered(db, node: str, action: str, allow: FrozenSet[str], deny: Set[str]) -> bool:
+class _Without(AbstractSet):
+    """A set read as if one member were not in it, with no copy: the seeds above a node are the
+    person's seeds less the node itself, asked of once per grant. It is read-only, so a `Reach`
+    made on it reads it in place (B-8098)."""
+
+    __slots__ = ("_base", "_gone")
+
+    def __init__(self, base: Set[str], gone: str) -> None:
+        self._base, self._gone = base, gone
+
+    def __contains__(self, x) -> bool:
+        return x != self._gone and x in self._base
+
+    def __iter__(self):
+        return (x for x in self._base if x != self._gone)
+
+    def __len__(self) -> int:
+        return len(self._base) - (self._gone in self._base)
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
+
+
+def _denied(db, deny: Set[str], action: str) -> Optional[FrozenSet[str]]:
+    """Everything a deny seed reaches for `action` (diamond's `Reach`, the deny side `Visible`
+    subtracts), or None when it is too wide to read. The pass keeps every deny, so this is read
+    once per action, not once per grant."""
+    from mantle.db.edge import EdgesTruncated
+    from mantle.search.mantle.diamond import Reach
+    if not deny:
+        return frozenset()
+    try:
+        return Reach(db, deny, action, deny=True).closure()
+    except EdgesTruncated:
+        return None
+
+
+def _covered(db, node: str, action: str, allow: Set[str], deny: Set[str],
+             denied: Optional[FrozenSet[str]] = None) -> bool:
     """Do the seeds reach `node` for `action` from above, the grants on `node` itself left out?
-    A deny on the node holds whatever its grants say, so the action is covered there too."""
+    A deny on the node holds whatever its grants say, so the action is covered there too.
+
+    `denied` is what the deny seeds reach (`_denied`). A node no deny reaches is covered when an
+    allow above it holds it up its creation chain, the first answer tried; only a node the chain
+    does not settle is asked of `Visible`."""
     from mantle.search.mantle.diamond import Visible
     from mantle.search.mantle.lightcone import held_up_chain
     if node in deny:
         return True
-    above = allow - {node}
+    above = _Without(allow, node)
     if not above:
         return False
     if action in CREATION_ONLY:
         return held_up_chain(db, node, action, above, deny)
-    if not deny and held_up_chain(db, node, action, above, deny):
-        return True                         # up the creation chain, with nothing to cut it
+    clear = not deny or (denied is not None and node not in denied)
+    if clear and held_up_chain(db, node, action, above, deny):
+        return True                         # up the creation chain, with no deny reaching it
+    if denied is not None and node in denied:
+        return False                        # a deny reaches it: Visible would take it away
     return node in Visible(db, above, deny, action).of({node})
 
 
@@ -246,13 +301,20 @@ def collapse(db, person: str, *, dry_run: bool = False, batch: int = BATCH) -> R
     rep.candidates = len(own)
 
     depth = _depths(db, {g.resource_id for g in own})
+    denied = {a: _denied(db, seeds.deny[a], a) for a in ACTIONS if a not in CREATION_ONLY}
+    logger.info("%s: %d grants, %d to decide (depths read in %.1f s)", person, len(held), len(own),
+                time.perf_counter() - t0)
     dropped = []
-    for g in sorted(own, key=lambda g: (depth.get(g.resource_id, 0), g.resource_id, g.id)):
+    order = sorted(own, key=lambda g: (depth.get(g.resource_id, 0), g.resource_id, g.id))
+    for i, g in enumerate(order, 1):
         acts = [a for a in seeds.actions_of(g) if g.mask.allows(a)]
-        if acts and all(_covered(db, g.resource_id, a, seeds.allows(a), seeds.deny[a])
-                        for a in acts):
+        if acts and all(_covered(db, g.resource_id, a, seeds.allows(a), seeds.deny[a],
+                                 denied.get(a)) for a in acts):
             seeds.drop(g)
             dropped.append(g)
+        if i % PROGRESS == 0:
+            logger.info("%s: %d of %d decided, %d dropped, %.0f s", person, i, len(order),
+                        len(dropped), time.perf_counter() - t0)
     rep.dropped = len(dropped)
     rep.kept = rep.grants_read - rep.dropped
 

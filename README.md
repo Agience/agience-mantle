@@ -6,6 +6,8 @@
 [![CI](https://github.com/Agience/agience-mantle/actions/workflows/ci.yml/badge.svg)](https://github.com/Agience/agience-mantle/actions/workflows/ci.yml)
 [![Sponsor](https://img.shields.io/badge/Sponsor-Agience-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/Agience)
 
+The documentation is in [docs/](docs/README.md).
+
 **The lattice — an encrypted artifact store and search engine where authorization is the
 encryption.**
 
@@ -47,14 +49,18 @@ Durability is an operator responsibility — [Backing a node up](#backing-a-node
 
 ## Run it
 
-Mantle runs on Python 3.11, 3.12 and 3.13.
+Mantle runs on Python 3.11, 3.12 and 3.13. Many Linux systems ship a Python with no `pip`, or
+refuse a system-wide install: there, install with `uv tool install 'agience-mantle[service]'`
+(uv brings a Python it supports), or make a virtual environment first
+(`python3 -m venv .venv && . .venv/bin/activate`, after the distribution's `python3-venv`
+package where it has one).
 
 **Mantle is the database.** The store is one SQLite file (`MANTLE_LATTICE_PATH`, schema created on
 open) plus a filesystem CAS, opened in-process — zero external database processes to provision.
 
 <!-- quickstart: serves -->
 ```bash
-pip install 'agience-mantle[service]'
+pip install 'agience-mantle[service]'     # or: uv tool install 'agience-mantle[service]'
 
 # A fresh KEYS_DIR does not boot: the lifespan loads key material. This writes a
 # throwaway development keyset.
@@ -67,18 +73,21 @@ AGIENCE_BASE_DIR=$PWD KEYS_DIR=./.data/keys MANTLE_LATTICE_PATH=./.data/mantle.d
   mantle-serve --port 8081
 ```
 
-An install puts eight commands on the path:
+An install puts eleven commands on the path:
 
 | command | what it does |
 |---|---|
 | `mantle-serve` | wraps uvicorn, so the app object, the default port and the log config travel with the package. Needs `[service]` |
 | `mantle-init-keys` | writes a development keyset — the signing key *and* the trust anchor that verifies it, so a node trusts its own key from first boot |
 | `mantle-token` | mints a user token against that keyset, offline, over `KEYS_DIR` |
-| `mantle-mcp` | serves the MCP tools over stdio for a desktop MCP client, as the local operator: `mantle-mcp --data-dir DIR` starts the node in its own process, answers one JSON-RPC message per line, and opens no network port. It exits 3 while `mantle-serve` holds the same data directory |
+| `mantle-login` | signs you in to a node as yourself through the OIDC issuer it trusts, in your browser: the issuer sends the code back to it on `127.0.0.1:53134`, and it keeps the answer owner-only in `~/.agience/logins/`. `mantle-login --url URL --print` prints a current token for an MCP client or `MANTLE_TOKEN`, and `mantle-import` uses it for its `--url` when given no token |
+| `mantle-mcp` | serves the MCP tools over stdio for a desktop MCP client, as the local operator: `mantle-mcp --data-dir DIR` starts the node in its own process, answers one JSON-RPC message per line, and opens no network port. It exits 3 while `mantle-serve` holds the same data directory. `mantle-mcp --url URL` serves a node that is already running instead, as the person `mantle-login` signed in there. Either way, with the `[embed]` extra it sends each search with its query's vector, made by the model `mantle-import` writes with, so the search ranks by meaning |
 | `mantle-anchors` | loads and shows the shard's AnchorSet, which switches semantic search on: `mantle-anchors --data-dir DIR load anchors.json`, then `show`. It verifies every anchor id against its own content. A running node reads its set when it starts, so a load exits 3 while `mantle-serve` holds the data directory |
+| `mantle-import` | brings first sources onto a running shard: `mantle-import folder DIR` makes a node of one workspace per Markdown, text, PDF and Word (.docx) file, names each file it skips and why, and is safe to run again; `mantle-import transcript --title T [FILE]` appends a transcript line by line, so it is searchable while it grows; `mantle-import session` is a Claude Code `Stop` hook that a repo opts in to by committing it in its own `.claude/settings.json`, appending each turn of its sessions (text, and tools by name) to one stream per session. It reads the token from `--token` or `MANTLE_TOKEN` |
+| `mantle-follow` | keeps this shard in step with one root on another node, such as a team's board: `mantle-follow --source URL --root ID` pulls that root's rows, then pulls again each time the source writes, so a write there is found here within about a second. It reads your token at the source from `--token` or `MANTLE_SOURCE_TOKEN`, else the sign-in `mantle-login` keeps for that URL, refreshed as it nears expiry; `--once` pulls once |
 | `mantle-doctor` | checks, read-only, that a local shard is safe for real data: owner-only keys and directories, a server on loopback only, a content key that opens the store, the schema step this release knows, and free disk. One line per check; non-zero on any fail |
 | `mantle-wal-checkpoint` | reclaims the write-ahead log without a restart, for a node that has been up for weeks and cannot be bounced. It needs the readers quiet and exits non-zero when they were not |
-| `mantle-service` | on macOS, runs a local shard as a per-user launchd agent: `mantle-service install --data-dir DIR` starts it at login, on 127.0.0.1 only, and launchd starts it again within seconds after a crash. `start`, `stop`, `status` and `remove` act on it; `remove` keeps the data. One agent serves one data directory. Its log is `DIR/.data/logs/mantle-service.log` |
+| `mantle-service` | runs a local shard as a per-user service, a launchd agent on macOS and a logon supervisor on Windows: `mantle-service install --data-dir DIR` starts it at login, on 127.0.0.1 only, and starts it again within seconds after a crash. `start`, `stop`, `status` and `remove` act on it; `remove` keeps the data. One agent serves one data directory. Its log is `DIR/.data/logs/mantle-service.log` |
 
 **Set `AGIENCE_BASE_DIR` on a pip-installed node.** It is the root every derived default hangs off —
 the SSE index, the encrypted cells, `KEYS_DIR` and `MANTLE_LATTICE_PATH`.
@@ -89,7 +98,91 @@ root, so `.data/` stays beside `src/` when developing here.
 Mantle boots as a pure database layer with an empty type registry; an application on top provisions
 data through the API.
 
+### On Windows
+
+The same steps in PowerShell. On Windows the shard keeps its secret keys in the Credential Manager
+(`MANTLE_KEY_PROVIDER=keychain`), so only the public files are written to `KEYS_DIR`. Set it in
+every shell that runs a `mantle-` command. A remote session signed in by key (ssh) has no Credential
+Manager: there, leave `MANTLE_KEY_PROVIDER` unset and the keys are files in `KEYS_DIR`.
+
+<!-- quickstart: windows -->
+```powershell
+python -m pip install "agience-mantle[service]"     # or: uv tool install "agience-mantle[service]"
+
+$env:MANTLE_KEY_PROVIDER = "keychain"
+mantle-init-keys --keys-dir .\.data\keys
+
+$env:AGIENCE_BASE_DIR = $PWD
+$env:KEYS_DIR = ".\.data\keys"
+$env:MANTLE_LATTICE_PATH = ".\.data\mantle.db"
+mantle-service install --data-dir $PWD --port 8081
+```
+
+The shard listens on 127.0.0.1 only. It starts at each logon and again within seconds after a
+crash; `mantle-service stop`, `start`, `status` and `remove` act on it, with the same `--data-dir`.
+Mint a token that lasts 30 days and check the shard:
+
+<!-- quickstart: windows -->
+```powershell
+$env:MANTLE_KEY_PROVIDER = "keychain"
+$env:AGIENCE_BASE_DIR = $PWD
+$env:KEYS_DIR = ".\.data\keys"
+$env:MANTLE_LATTICE_PATH = ".\.data\mantle.db"
+mantle-token --keys-dir .\.data\keys --ttl-hours 720
+mantle-doctor --keys-dir .\.data\keys --port 8081
+```
+
+Then bring in a first folder of notes, and a transcript:
+
+<!-- quickstart: windows -->
+```powershell
+$env:MANTLE_TOKEN = mantle-token --keys-dir .\.data\keys --ttl-hours 720 --token-only
+mantle-import folder $HOME\Documents\Notes
+Get-Content .\meeting.txt | mantle-import transcript --title "Planning call"
+```
+
+To keep a team's board on another node in step on this shard, follow its root there. Each
+ticket written there is found by search here within about a second while both are online. The
+rows open here with your own key, so this shard must hold your key, as one you signed up on
+does. A shard you start on your own machine takes your keys once from the node you signed up on:
+sign in to that node as yourself, then enrol this shard as your home node. It takes your own
+key and the key of each collection you reach there, one shared with you included, sealed to this
+shard alone; a key the node will not open for you stays there. A share revoked later leaves this
+shard too, its key and its rows, once the revoke reaches it. Running the enrolment again changes
+nothing.
+
+<!-- quickstart: windows -->
+```powershell
+mantle-login --url $NodeUrl
+python -m mantle.system.enrol_home --source $NodeUrl
+mantle-follow --source $BoardUrl --root $BoardId
+```
+
+`mantle-follow` and the enrolment use the sign-in `mantle-login` keeps for each URL, so neither
+needs a token of its own; `MANTLE_SOURCE_TOKEN` or `--token-file` still names one.
+
+`mantle-token` prints a `claude mcp add` line, as in the next section. Paste it into the shell
+and Claude Code reaches the shard's tools. `mantle-service` starts the shard again after a restart;
+the store and its keys stay where they are.
+
+pip's `mantle-*.exe` launchers are unsigned, so Windows Application Control (Smart App Control) may
+block one. `python -m mantle COMMAND` runs the same command through Python, with the same arguments:
+`python -m mantle import folder DIR` for `mantle-import folder DIR`, and `python -m mantle` lists them.
+
 ### Connect a client
+
+A hosted node that signs people in through its Origin needs no token pasted. Claude Code adds it with
+one command, then signs in in the browser (`/mcp` in Claude Code):
+
+    claude mcp add --transport http mantle https://mantle.agience.ai/mcp \
+      --client-id dcr_J3EsmYPfAxJARK3rQPnwGmFer5G9FgG8 --callback-port 53134
+
+That id is the client agience.ai's Origin registered for Claude Code: a public client with no
+secret, called back only at `http://localhost:53134/callback` on your own machine. It is a
+third-party client, so it receives a scoped token, with no email, name or roles. Another node's
+operator registers one for Claude Code the same way (`POST /auth/register`, with
+`http://localhost:53134/callback` among the node's registrable callbacks) and gives you its id.
+`agience-cli` is `mantle-login`'s own client and is not for other programs.
 
 To sign people in with your own OIDC issuer's tokens instead, see
 [EXTERNAL-ISSUERS.md](EXTERNAL-ISSUERS.md).
@@ -124,7 +217,14 @@ must carry, not a host anything dials. **`expires`** is
 same person and everything the last token stored stays reachable. `--subject <label>` names a second
 identity on the same keyset.
 
-Paste the `claude mcp add` line and the client is connected. The same thing over `curl`:
+Paste the `claude mcp add` line and the client is connected. A search over that connection is
+ranked by words alone, since an agent sends no vector. For searches ranked by meaning as well,
+install the `[embed]` extra and connect through `mantle-mcp`, which embeds each search's query on
+this machine:
+
+    claude mcp add mantle -- mantle-mcp --url http://localhost:8081
+
+A tool call over `curl`, with the token:
 
 <!-- quickstart -->
 ```bash
@@ -199,8 +299,21 @@ curl -s http://localhost:8081/mcp \
 Each result carries the artifact's text, its type, the collection it was made in (when you may read
 that collection), who made it and when it last changed, best first; `score` is the count of the
 query's words the result covers. A search reads an artifact's title, description and
-tags, not its content. The create sent no `title` in its `context` JSON, so the artifact is titled
+tags, and every word of a text artifact's content (`text/markdown`, `text/plain` and the other
+`text/*` types), so a word deep in a long note finds it. The create sent no `title` in its `context` JSON, so the artifact is titled
 by its `name`.
+
+Then bring in a first folder of notes, and a transcript. `mantle-import` reads the token from
+`MANTLE_TOKEN`; point `folder` at your own notes:
+
+<!-- quickstart -->
+```bash
+export MANTLE_TOKEN=$(mantle-token --keys-dir ./.data/keys --token-only)
+mkdir -p notes && echo '# Pilot plan' > notes/plan.md
+mantle-import --url http://localhost:8081 folder ./notes
+echo 'We agreed to start the pilot on Friday.' | \
+  mantle-import --url http://localhost:8081 transcript --title 'Planning call'
+```
 
 **`KEYS_DIR` is the root credential of a standalone node.** Read access to it is full access to the
 store, bounded by no grant, no revocation and no expiry. `mantle-token` names that exposure rather
@@ -212,6 +325,25 @@ an authority once one has been declared — an `AUTHORITY_ISSUER` or `ORIGIN_URI
 a `branding.origin_uri` row that differs from the default, or a configured
 `AGIENCE_TRUSTED_ISSUERS`. Point a node at a real issuer and the document names it. Every issuer,
 Origin included, is held to one contract: [EXTERNAL-ISSUERS.md](EXTERNAL-ISSUERS.md).
+
+#### From Claude on the web or on your phone
+
+Claude's custom connectors reach a node on the internet, not one on 127.0.0.1, and sign in by OAuth
+against the node's issuer. With Origin as the issuer:
+
+1. The issuer's operator registers one client for Claude. Set `CLIENT_REGISTRATION_ENABLED=1`, an
+   initial access token in `CLIENT_REGISTRATION_INITIAL_ACCESS_TOKEN` (registration has no rate
+   limit, so keep it gated), and Claude's callbacks in `CLIENT_REGISTRATION_REDIRECT_URIS`:
+   `https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback`. Then
+   `POST /auth/register` with that token as a bearer and `{"client_name": "Claude", "redirect_uris":
+   [...], "token_endpoint_auth_method": "none", "grant_types": ["authorization_code",
+   "refresh_token"]}`. It answers a public `client_id`.
+2. In Claude: Settings, Connectors, Add custom connector, with the URL `https://<node>/mcp` and,
+   under Advanced settings, that `client_id` as the OAuth Client ID. Connect, and sign in with your
+   account.
+3. The connector is on every device signed in to that Claude account, the phone app included. Its
+   searches find what your account on that node can read. Bring sources there with
+   `mantle-import --url https://<node> folder DIR`, after `mantle-login` for that URL.
 
 ### Semantic recall, and seeding an AnchorSet
 
@@ -415,8 +547,10 @@ Four properties hold across the codebase, are asserted by tests, and must surviv
 1. **Geometry never authorizes.** Embeddings and routing rank *within* an already-authorized
    candidate set. The routing path receives no key material and runs strictly before any key request.
 2. **Authorization is decided only by the light cone and grants, and the light cone is bounded above
-   by them.** Access is default-deny, and even the creator holds an explicit, revocable grant. Two
-   tighter statements hold inside this one, both structural:
+   by them.** Access is default-deny. Reach comes from grants on containers, carried down
+   containment edges: a create inside a collection adds an edge, not a grant, and a new root gets
+   one grant, its creator's, explicit and revocable like any other. Two tighter statements hold
+   inside this one, both structural:
    - *The resolve cannot exceed the read gate.* The context walk is confined to the grant-derived id
      set, so `resolve(principal, action) ⊆ grants-alone(principal, action)` is a property of how the
      call is made.
@@ -484,7 +618,7 @@ With no token: `/health` answers 200 `{"status": "ok"}` when the store answers a
 the release and commit. `/openapi.json`'s `info.version` is the release that serves it. A second
 `mantle-serve` on the same store prints one `already running` line and exits with status 3.
 [OUTBOUND.md](OUTBOUND.md) lists every connection the node may open, and how to turn each off.
-[ORIGIN.md](ORIGIN.md) covers running without Origin, adding it later, and what it holds.
+[AUTHORITY.md](AUTHORITY.md) covers running without an authority, adding the authority service later, and what it holds.
 [ENCRYPTION.md](ENCRYPTION.md) says which stored bytes are encrypted, under which key, and where
 the keys live; [KEYS.md](KEYS.md) says how to keep and replace each key.
 

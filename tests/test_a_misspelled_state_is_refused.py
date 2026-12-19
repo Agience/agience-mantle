@@ -99,7 +99,8 @@ def _other_homes():
     return {
         "search.mantle.wiring.VALID_SEGMENTS": (VALID_SEGMENTS, ()),
         "search.ingest.pipeline_unified._SEGMENTS": (_SEGMENTS, ()),
-        "mcp_router.TOOLS[update_artifact].state.enum": (update["enum"], tuple(PATCH_ALIASES)),
+        # Spelled on `core.artifacts.UpdateArtifactArgs`; the tool's schema is derived from it.
+        "core.artifacts.UpdateArtifactArgs.state": (update["enum"], tuple(PATCH_ALIASES)),
     }
 
 
@@ -124,7 +125,7 @@ def test_the_tripwire_covers_every_home_that_exists():
     import re
     src = pathlib.Path(__file__).resolve().parents[1] / "src" / "mantle"
     known = {"entities/artifact.py", "routers/artifacts_router.py", "search/mantle/wiring.py",
-             "search/ingest/pipeline_unified.py", "routers/mcp_router.py"}
+             "search/ingest/pipeline_unified.py", "core/artifacts.py"}
     pat = re.compile(r"""['"]live['"].*['"]archived['"]|['"]archived['"].*['"]live['"]""")
     found = {p.relative_to(src).as_posix() for p in src.rglob("*.py")
              if "test" not in p.name and pat.search(p.read_text(encoding="utf-8-sig",

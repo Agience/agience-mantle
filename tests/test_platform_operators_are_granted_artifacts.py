@@ -91,6 +91,13 @@ async def test_the_platform_names_its_operators_and_which_the_caller_may_invoke(
     assert sorted((i["slug"], i["id"]) for i in got) == sorted((o["slug"], P.ids()[o["slug"]]) for o in P.OPERATORS)
     assert all(i["may_invoke"] for i in got)
     assert {(i["server"], i["tool"]) for i in got} >= {("lumen", "reconcile"), ("sage", "browse_collections")}
+    # Each names how its inputs become its tool's arguments, as its own context says: a run that may
+    # invoke an operator but not read it maps its step's inputs by this (the server tool's `server`
+    # is the tool's `server_artifact_id`).
+    by_slug = {i["slug"]: i for i in got}
+    assert by_slug["op-use-a-server-tool"]["arguments"]["server_artifact_id"] == "$.body.params.server"
+    for o in P.OPERATORS:
+        assert by_slug[o["slug"]]["arguments"] == P._context(o)["operator"]["arguments"]
 
 
 async def test_the_platform_search_is_named_only_to_a_caller_who_may_run_it(db):

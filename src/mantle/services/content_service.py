@@ -43,7 +43,9 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-# Edge store: browser-visible origin. MinIO in local/self-host deployments.
+# Edge store: the node's object store, the origin of presigned links. MinIO beside a self-hosted
+# node, or any S3-compatible bucket that serves presigned links and CORS itself, which is then the
+# node's one object store, with the durable setting empty or naming that same bucket.
 _EDGE_BUCKET = os.getenv("CONTENT_EDGE_BUCKET") or config.CONTENT_BUCKET
 
 
@@ -805,9 +807,9 @@ def _decrypt_envelope(name: str, raw: bytes, owner_id: str, *,
     never appeared once). Errors that are emitted by correct behaviour are how people learn to
     ignore the log.
 
-    The final failure is still an error — `doc_boundary` raises the last exception and logs it
-    when no candidate opened the blob. What is demoted here is only an attempt the caller has
-    already said it expects to miss.
+    The final failure is still an error — `doc_boundary` raises the first (authoritative)
+    candidate's exception and logs it when no candidate opened the blob. What is demoted here is
+    only an attempt the caller has already said it expects to miss.
     """
     try:
         from mantle.services import content_crypto
@@ -850,8 +852,28 @@ def get_text_direct(content_key: str, *, owner_id: Optional[str] = None) -> str:
     return get_bytes_decrypted(content_key, owner_id).decode("utf-8")
 
 
+def _endpoint_of(client) -> Optional[str]:
+    meta = getattr(client, "meta", None)
+    url = getattr(meta, "endpoint_url", None)
+    return url.rstrip("/") if isinstance(url, str) else None
+
+
+def _durable_is_the_edge() -> bool:
+    """Does the durable setting name the edge store itself: the same bucket at the same endpoint?
+
+    That is a node with one object store, such as an S3-compatible bucket that serves presigned
+    links and CORS on its own with no MinIO in front of it. Its one copy is the durable one, so
+    there is no second store to copy to, hydrate from or delete from."""
+    if _DURABLE_BUCKET != _EDGE_BUCKET:
+        return False
+    edge, durable = _endpoint_of(_s3_edge_internal), _endpoint_of(_s3_durable)
+    return edge is not None and edge == durable
+
+
 def _durable_store_enabled() -> bool:
-    return bool(_DURABLE_BUCKET and _s3_durable is not None)
+    """A durable store distinct from the edge. The edge is the one object store when the durable
+    setting is empty or names the edge itself (`_durable_is_the_edge`)."""
+    return bool(_DURABLE_BUCKET and _s3_durable is not None) and not _durable_is_the_edge()
 
 
 def _copy_between_clients(src_client, src_bucket: str, dst_client, dst_bucket: str, key: str) -> None:

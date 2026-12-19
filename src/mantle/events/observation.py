@@ -15,8 +15,8 @@ The two halves of "observation" pull apart, and only one of them is an edge.
 * **The occurrence** — *at 13:44:58 this observer looked, having asked X, and got back Y* — must
   NOT collapse. Every occurrence is a distinct fact and the whole content of an audit.
 
-So the occurrence goes to the durable `EventLog`, which is append-only and ordered by
-`(origin, seq)` — occurrences are what it holds natively. Nothing here forecloses the standing
+So the occurrence is kept as its own node on the core (`record_on_core`), one per look, and
+published live to the observer's container. Nothing here forecloses the standing
 edge: when one is wanted, it is derived from these, and the two agree by construction because one
 is the fold of the other.
 
@@ -83,6 +83,13 @@ OBSERVATIONS_NAME = "Observations"
 #: namespace. `EventFilter` supports fnmatch globs, so `artifact.observed` is selectable alone.
 OBSERVED = "artifact.observed"
 
+#: One observation on the core: a node of its own under the observer's Observations root.
+OBSERVATION_CONTENT_TYPE = "application/vnd.agience.observation+json"
+
+#: How long the core keeps an observation, in days, unless its Observations root's context sets
+#: `retention_days` (`Core.purge_expired`).
+RETENTION_DAYS = 30
+
 #: principal_id -> container id. A lookup per query would put a store round-trip on the hot read
 #: path to answer a question whose answer does not change. Losing this costs one extra lookup and
 #: never a duplicate container, because nothing on this path creates one.
@@ -97,6 +104,34 @@ def observations_container_id(principal_id: str) -> str:
     leaving the principal owning two containers of the same content type.
     """
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"agience://observations/{principal_id}"))
+
+
+def core_root_id(principal_id: str) -> str:
+    """The id of the principal's Observations root on the core: derived, so two racing first
+    observations make one root."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"agience://observations/core/{principal_id}"))
+
+
+def record_on_core(core, principal_id: str, payload: Dict[str, Any]) -> str:
+    """Write one observation as a node of its own under the principal's Observations root on the
+    core, making the root on the first one; the node's id.
+
+    The root is the principal's own, held under the shard root by an edge that conducts nothing
+    (`mantle.core.shard`), so the observation reaches its observer and whoever they grant, and
+    no reader of what it found. Its payload is JSON content, which the core does not index, so a
+    search never finds the queries it records. A core write is local and asks Origin nothing,
+    so recording costs the read no round trip."""
+    s = core.session(principal_id)
+    root = core_root_id(principal_id)
+    if core.store.node(root) is None:
+        try:
+            s.create(content_type=OBSERVATIONS_CONTENT_TYPE, node_id=root,
+                     context={"title": OBSERVATIONS_NAME, "retention_days": RETENTION_DAYS})
+        except Exception:
+            if core.store.node(root) is None:
+                raise                                # not a racing first observation
+    return s.create(content_type=OBSERVATION_CONTENT_TYPE, parent=root,
+                    context={"tool": payload.get("tool")}, content=payload)["id"]
 
 
 def _lookup_container(store_db, principal_id: str) -> Optional[str]:
@@ -235,10 +270,6 @@ def record_observation(
         # HTTP layer has already refused or allowed it; there is no third thing to say here.
         return
     try:
-        container_id = _lookup_container(store_db, principal_id)
-        if not container_id:
-            return
-
         payload: Dict[str, Any] = {
             "tool": tool,
             "result": result,
@@ -253,7 +284,20 @@ def record_observation(
             payload["query"] = query_text
         if extra:
             payload.update(extra)
-
+    except Exception:  # observing must never break the read
+        logger.debug("observation not recorded for tool=%s", tool, exc_info=True)
+        return
+    try:
+        from mantle.core import router as core_router
+        core = core_router.open_core()
+        if core is not None:
+            record_on_core(core, principal_id, payload)
+    except Exception:  # observing must never break the read
+        logger.debug("observation not kept on the core for tool=%s", tool, exc_info=True)
+    try:
+        container_id = _lookup_container(store_db, principal_id)
+        if not container_id:
+            return
         from mantle.events import event_bus
 
         event_bus.publish_event_sync(event_bus.Event(

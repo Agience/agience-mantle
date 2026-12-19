@@ -448,22 +448,30 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         if (is_grant and d.get("grantee_type") == "invite" and not d.get("target_digest")
                 and (prior_doc or {}).get("target_digest")):
             d["target_digest"] = prior_doc["target_digest"]
+        # The authority's receipt lives in the grant's document, and in a key principal's key
+        # artifact's (`reach_journal.put_receipt`): a rewrite that does not carry it keeps the one
+        # the row holds, and a change the authority co-signs again writes its new receipt over it
+        # in this transaction.
+        if ((is_grant or str(aid).startswith(_journal.KEY_PREFIX))
+                and _journal.RECEIPT_FIELD not in d
+                and (prior_doc or {}).get(_journal.RECEIPT_FIELD)):
+            d[_journal.RECEIPT_FIELD] = prior_doc[_journal.RECEIPT_FIELD]
 
         self.leaves = _seq.recorded_leaves(cur, self.leaves)
-        leaf = K.leaf_of(aid, self.leaves)
+        leaf = _seq.LOCAL_LEAF if _seq.is_local(cur, d) else K.leaf_of(aid, self.leaves)
         cols = self._columns(d)
         cur.execute(
             "INSERT INTO vertex(id, ct, offer, content_ref, created_by, created_time,"
-            " origin_root, root_id, _origin, _seq, _leaf, doc)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+            " origin_root, root_id, _origin, _seq, _leaf, doc, cause)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(id) DO UPDATE SET ct=excluded.ct, offer=excluded.offer,"
             " content_ref=excluded.content_ref, created_by=excluded.created_by,"
             " created_time=excluded.created_time, origin_root=excluded.origin_root,"
             " _origin=excluded._origin,"
-            " _seq=excluded._seq, _leaf=excluded._leaf, doc=excluded.doc",
+            " _seq=excluded._seq, _leaf=excluded._leaf, doc=excluded.doc, cause=excluded.cause",
             (aid, cols["ct"], cols["offer"], cols["content_ref"], cols["created_by"],
              cols["created_time"], cols["origin_root"], cols["root_id"], origin, seq_val, leaf,
-             json.dumps(d)))
+             json.dumps(d), _seq.cause()))
         for hook, with_row in _ON_COMMIT.get(cols["ct"] or "", ()):
             self.db.after_commit((lambda fn=hook, row=dict(d): fn(row)) if with_row else hook)
 
@@ -472,6 +480,11 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
             old_leaf = int(prev["_leaf"]) if prev["_leaf"] is not None else leaf
             _seq.xor_leaf(cur, old_leaf, K.row_hash(aid, prev["_seq"]))
         _seq.xor_leaf(cur, leaf, K.row_hash(aid, seq_val))
+        # A row that moves into or out of a collection this node keeps local takes its edges with it (B-9120).
+        was_local = prev is not None and prev["_leaf"] is not None and int(prev["_leaf"]) == _seq.LOCAL_LEAF
+        if prev is not None and was_local != (leaf == _seq.LOCAL_LEAF):
+            from .edge import restamp_edges_of
+            restamp_edges_of(cur, aid, self.leaves)
 
         # ── allocation accounting ──
         # An update allocates a fresh seq and vacates the old one, so live rows go
@@ -1376,9 +1389,11 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         return {"relabelled": done, "batches": batches}
 
     @_seq.cosigned(lambda a: a[0].db)
-    def delete_artifact(self, artifact_id: str, *, accounted: bool = True) -> int:
+    def delete_artifact(self, artifact_id: str, *, accounted: bool = True,
+                        tomb_at: Optional[Tuple[str, int]] = None) -> int:
         """Delete one row. Returns how many edges went with it (0 for an eviction or a missing row);
-        the per-artifact erase (`services/artifact_erasure`) reports that number."""
+        the per-artifact erase (`services/artifact_erasure`) reports that number. ``tomb_at`` is a
+        peer's delete applied here: the tombstone keeps that node's ``(_origin, _seq)``."""
         edges = 0
         with self.db.write() as cur:
             r = cur.execute("SELECT ct, _seq, _origin, _leaf, doc FROM vertex WHERE id = ?",
@@ -1412,12 +1427,16 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                 # reach restores the vertex without them. See `evict_artifact`.
                 self.leaves = _seq.recorded_leaves(cur, self.leaves)
                 edges = int(_edge.retire_edges_touching(self.db, artifact_id,
-                                                        leaves=self.leaves) or 0)
+                                                        leaves=self.leaves, tomb=self.seq) or 0)
             _seq.xor_leaf(cur, int(r["_leaf"]), K.row_hash(artifact_id, r["_seq"]))
             _seq.bump(cur, _schema.c_vertex_total(), -1)
             if accounted:
-                # A real deletion, accounted in this observer's proper time.
+                # A real deletion, accounted in this observer's proper time, and its tombstone
+                # at a fresh seq, so the change feed shows which row went.
                 _seq.vacate(cur, r["_origin"])
+                _seq.tombstone(cur, self.seq, "vertex", artifact_id, root_id=old.get("root_id"),
+                               container=old.get("collection_id"),
+                               parent=(r["_origin"], r["_seq"]), at=tomb_at)
             # else: eviction of a cached copy. The authoritative row still exists at its author, and
             # this node never authored it — dropping our copy is not a deletion in anyone's
             # proper-time ledger, so it does not vacate a (foreign) origin's sequence.
@@ -2424,6 +2443,9 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                     add(_schema.c_rows(str(r["_origin"])), 1)
                 for name, delta in self._counter_deltas(None, doc, None, r["ct"]).items():
                     add(name, delta)
+            # A tombstone holds a seq of its own (`seq.tombstone`), so it counts as a row.
+            for r in cur.execute("SELECT _origin FROM tombstone"):
+                add(_schema.c_rows(str(r["_origin"])), 1)
             # `rows:<origin>` spans both tables, so the edge side must be counted
             # too or every store with edges reports permanent phantom drift.
             for r in cur.execute("SELECT _origin, label FROM edge"):
@@ -2501,6 +2523,34 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         is the only mode that can see a row lost outside the write path."""
         return _seq.seq_accounting(self.db, origin or self.origin, scan=scan)
 
+    def keep_local(self, collection_ids) -> int:
+        """Collections this node keeps from here on (B-9120): recorded in `meta` (`seq.LOCAL_KEY`), their rows already
+        held and every edge touching one moved to `seq.LOCAL_LEAF`, and the tree rebuilt without them. A row written
+        later takes the local leaf as it is written. Returns the rows moved. The release step for a store that holds a
+        local collection already, as home holds Ember's curriculum; asked again for collections it keeps, it does nothing.
+        A collection added to the set moves its rows then."""
+        with self.db.write() as cur:
+            before = _seq.local_collections(cur)
+            have = sorted(set(before) | {str(c) for c in collection_ids})
+            if set(have) == set(before):
+                return 0     # kept already: every boot may ask, and a rescan of the corpus is not free
+            cur.execute("INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                        (_seq.LOCAL_KEY, json.dumps(have)))
+        moved = 0
+        for cid in have:
+            with self.db.write() as cur:
+                cur.execute("UPDATE vertex SET _leaf = ? WHERE (_leaf IS NULL OR _leaf <> ?) AND "
+                            "(json_extract(doc, '$.collection_id') = ? OR EXISTS (SELECT 1 FROM "
+                            "json_each(doc, '$.collections') WHERE value = ?))",
+                            (_seq.LOCAL_LEAF, _seq.LOCAL_LEAF, cid, cid))
+                moved += cur.rowcount
+        with self.db.write() as cur:
+            cur.execute("UPDATE edge SET _leaf = ? WHERE (_leaf IS NULL OR _leaf <> ?) AND "
+                        "(src IN (SELECT id FROM vertex WHERE _leaf = ?) OR dst IN (SELECT id FROM vertex WHERE _leaf = ?))",
+                        (_seq.LOCAL_LEAF,) * 4)
+        self.rebuild_merkle()
+        return moved
+
     def rebuild_merkle(self) -> int:
         """Full rescan into `leaf_digest`. Bootstrap and verification only.
 
@@ -2514,6 +2564,8 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
             n = 0
             for r in cur.execute("SELECT id, _leaf, _seq FROM vertex"):
                 leaf = int(r["_leaf"]) if r["_leaf"] is not None else K.leaf_of(r["id"], self.leaves)
+                if leaf == _seq.LOCAL_LEAF:
+                    continue
                 acc[leaf] = acc.get(leaf, 0) ^ K.row_hash(r["id"], r["_seq"])
                 n += 1
             # One tree covers both tables, so a rebuild XORs the edges back in too — otherwise it
@@ -2524,6 +2576,8 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                                  "props FROM edge"):
                 key = r["edge_key"]
                 leaf = int(r["_leaf"]) if r["_leaf"] is not None else K.leaf_of(key.hex(), self.leaves)
+                if leaf == _seq.LOCAL_LEAF:
+                    continue
                 try:
                     blob = json.loads(r["props"]) if r["props"] else {}
                 except Exception:
@@ -2595,8 +2649,8 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                 for r in rows:
                     k = r["k"]
                     coord = k.hex() if isinstance(k, (bytes, bytearray)) else str(k)
-                    cur.execute("UPDATE %s SET _leaf = ? WHERE %s = ?" % (table, key),
-                                (K.leaf_of(coord, leaves), k))
+                    cur.execute("UPDATE %s SET _leaf = ? WHERE %s = ? AND (_leaf IS NULL OR _leaf <> ?)"
+                                % (table, key), (K.leaf_of(coord, leaves), k, _seq.LOCAL_LEAF))
                 after = rows[-1]["k"]
             if len(rows) < int(batch):
                 break

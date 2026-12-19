@@ -19,11 +19,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from pydantic import BaseModel, Field
 
 from mantle.api.errors import ERROR_DESCRIPTIONS
-from mantle.attenuation import ACTIONS
+from mantle.attenuation import ACTIONS, Mask
+from mantle.core.generation import DESCRIPTION as GENERATION, Generation
 from mantle.core.seal import SealError, make_secret, read_secret
-from mantle.core import grants as core_grants
-from mantle.core.service import Core, NoBytes, NotFound, Session, Stale, StreamFinal
-from mantle.core.store import Store
+from mantle.core import grants as core_grants, shard
+from mantle.core.service import Core, NoBytes, NoStream, NotFound, Session, Stale, StreamFinal
+from mantle.core.store import GrantRow, Store
 from mantle.search.field_filters import QueryFilterError
 from mantle.db import vertex
 from mantle.db.reach_journal import GRANT_CT
@@ -54,6 +55,42 @@ def core_path() -> str:
     return os.getenv("MANTLE_CORE_PATH") or str(lattice.with_name("mantle-core.db"))
 
 
+class _NodeKeyring:
+    """The node's custody of people's master keys: the oracle's own store, read at each use, the
+    oracle started at the first. A record is sealed under its owner's key, so it opens on every
+    node that holds a custody of that key (`mantle.core.peer`). Where no oracle can run (setup,
+    before the node's encryption key exists), it holds no key, and the core seals under
+    `core.key` alone."""
+
+    @staticmethod
+    def _store():
+        from mantle.search.mantle import wiring
+        oracle = wiring._oracle_singleton or wiring._build_oracle()
+        return getattr(oracle, "_store", None) if oracle is not None else None
+
+    def get(self, principal: str):
+        store = self._store()
+        return store.get(principal) if store is not None else None
+
+    def put(self, principal: str, key: bytes) -> None:
+        store = self._store()
+        if store is not None:
+            store.put(principal, key)
+
+
+def to_bus(event: str, node: Dict[str, Any], container: str, actor: str) -> None:
+    """Announce a core write on the node's event bus, as the current store's boundary announces
+    its own (`db.doc_boundary.emit_artifact_change`): the node's id, root and type, addressed to
+    its container, with no record. Each subscriber is sent it only where it reads the node. The
+node has no row in the current store, so the event is kept on the feed under `CORE_ORIGIN`."""
+    from mantle.events import event_bus
+    from mantle.events.row_feed import CORE_ORIGIN
+    event_bus.emit_artifact_event_sync(container, event, {"artifact": node}, actor_id=actor,
+                                       origin=CORE_ORIGIN)
+    from mantle.mesh import rounds
+    rounds.nudge()          # the mesh daemon's next round carries the write to the peers
+
+
 def get_core() -> Core:
     global _core
     if _core is None:
@@ -61,7 +98,10 @@ def get_core() -> Core:
             if _core is None:
                 from mantle.config import keys_dir
                 kd, path = str(keys_dir()), core_path()
-                _core = Core(_open(path, kd), lambda: read_secret(kd))
+                core = Core(_open(path, kd), lambda: read_secret(kd), keyring=_NodeKeyring(),
+                            on_change=to_bus)
+                shard.ensure(core)
+                _core = core
     return _core
 
 
@@ -92,23 +132,27 @@ _PEOPLE = frozenset({"user", "mcp_client"})
 
 
 def with_inbox(core: Core, person: str) -> None:
-    """Make ``person``'s Inbox on the core when they have no workspace of their own there: their
-    first workspace, under the id the current store gives it (`inbox_workspace_id`), so making it
-    twice makes one. Sign-in provisions the Inbox in the current store, and the core holds only
+    """Make ``person``'s Inbox on the core when they have none there, under the id the current
+    store gives it (`inbox_workspace_id`), so making it twice makes one. Their Inbox is that node,
+    else their oldest own workspace while it is named Inbox: an account made before the Inbox has
+    workspaces of its own and no Inbox among them, and gets one here, as `inbox_of` reads it in the
+    current store. Sign-in provisions the Inbox in the current store, and the core holds only
     what was migrated into it, so a person who signed up since has none on the core until this
     makes it. Checked once per person per core in this process."""
     seen = core.inboxed
     if person in seen:
         return
     from mantle.entities.artifact import WORKSPACE_CONTENT_TYPE
-    from mantle.services.seed_provisioning.user_provisioning import inbox_workspace_id
+    from mantle.services.seed_provisioning.user_provisioning import INBOX_NAME, inbox_workspace_id
     session = core.session(person)
     own = [r for r in session.roots(content_type=WORKSPACE_CONTENT_TYPE)
            if r.get("created_by") == person]
+    name = str(((own[0].get("context") or {}).get("title") if own else "") or "").strip()
     nid = inbox_workspace_id(person)
-    if not own and core.store.node(nid) is None:
+    if (not own or (name and name.casefold() != INBOX_NAME.casefold())) \
+            and core.store.node(nid) is None:
         try:
-            session.create(content_type=WORKSPACE_CONTENT_TYPE, context={"title": "Inbox"},
+            session.create(content_type=WORKSPACE_CONTENT_TYPE, context={"title": INBOX_NAME},
                            node_id=nid)
         except Exception:  # noqa: BLE001 — made meanwhile by another request: that one is kept
             if core.store.node(nid) is None:
@@ -120,15 +164,29 @@ def session_of(auth: AuthContext, core: Core) -> Session:
     """The core's view for ``auth``: its person's, held to a credential's reach and actions when
     it carries them (a Key's), by the rule the current store applies (`reach_seeds`). A grant key
     acts for the person who issued it, held to its grants: an action starts only from a resource
-    one of them allows it on."""
+    one of them allows it on. A new root the key makes is its issuer's, and the key holds it with
+    its own bits, a row in the core beside the owner's grant, so the key reaches what it made and
+    never more than it was given."""
     from mantle.entities.grant import mask_of
     from mantle.services.dependencies import (job_reach_of, reach_actions_of, reach_by_of,
                                               reach_seeds, scope_actions_of)
     issuer = getattr(auth.bearer_grant, "granted_by", None)
     if auth.principal_type == "grant_key" and issuer:
+        key = auth.bearer_grant
+        bits = mask_of(key)
         grants = [g for g in auth.grants or () if g.resource_id]
+        # The roots this key made: held in the core beside their owner's grant, one row each
+        # carrying the key's own bits, so the key reaches them on every request after.
+        holder = f"key:{key.id}"
+        made = {r.resource: Mask(r.mask) for r in core.store.grants_of_on(holder, core.store.held_by(holder))}
+
+        def joins(root: str) -> None:
+            core.store.put_grant(GrantRow(f"made:{key.id}:{root}", holder, root, bits.code, "active"))
+            made[root] = bits
+
         return core.session(str(issuer), lambda action: frozenset(
-            str(g.resource_id) for g in grants if mask_of(g).allows(action)))
+            [str(g.resource_id) for g in grants if mask_of(g).allows(action)]
+            + [r for r, m in made.items() if m.allows(action)]), made_root=joins)
     if auth.principal_type not in _PEOPLE or not auth.user_id:
         raise HTTPException(403, "the core serves a person, or a credential acting for one")
     reach, scoped = job_reach_of(auth), scope_actions_of(auth)
@@ -137,12 +195,31 @@ def session_of(auth: AuthContext, core: Core) -> Session:
         base = None
     else:
         actions, by = reach_actions_of(auth), reach_by_of(auth)
-        base = lambda action: reach_seeds(action, reach, actions, by)  # noqa: E731
+        told = _told(core, reach)
+        base = lambda action: told(action, reach_seeds(action, reach, actions, by))  # noqa: E731
     if scoped is None:
         return core.session(auth.user_id, base)
     # An agent's provider token: the actions its scopes name, and no other.
     return core.session(auth.user_id, lambda action: (
         (base(action) if base else None) if action in scoped else frozenset()))
+
+
+def _told(core: Core, reach):
+    """How a held credential's Read reaches each of its collections' instructions artifacts too:
+    whatever it may do in a collection, it may read how to (architecture section 58)."""
+    from mantle.services.collection_instructions import FIELD
+    named: list = []
+
+    def told(action: str, seeds):
+        if action != "read" or seeds is None:
+            return seeds
+        if not named:
+            for r in reach or ():
+                ctx = (core.document(str(r)) or {}).get("context")
+                i = ctx.get(FIELD) if isinstance(ctx, dict) else None
+                named.append(i.strip() if isinstance(i, str) and i.strip() else "")
+        return frozenset(seeds) | {i for i in named if i}
+    return told
 
 
 #: The people this process has seen provisioned (`provisioned`).
@@ -197,12 +274,27 @@ def _found(fn, *args, **kwargs):
         raise HTTPException(404, "not found") from None
 
 
+class VectorIn(BaseModel):
+    values: List[float]
+    space_id: str
+    model_id: Optional[str] = Field(None, description="The model that made it; the space names it "
+                                    "when omitted.")
+
+
+#: A write's vectors: the writer's embeddings of what it stores, one or more in each space (the core
+#: never embeds). A search with a vector in that space ranks the node at its nearest.
+VECTORS = Field(None, description="The writer's embeddings of this content: one or more in "
+                "each space, such as one per passage; a search ranks the node at its nearest.")
+
+
 class NodeIn(BaseModel):
     content_type: str = "text/markdown"
     context: Dict[str, Any] = Field(default_factory=dict)
     content: Any = None
     parent: Optional[str] = None
     before: Optional[str] = Field(None, description="Make it just before this member of parent.")
+    generation: Optional[Generation] = Field(None, description=GENERATION)
+    vectors: Optional[List[VectorIn]] = VECTORS
 
 
 class LinkIn(BaseModel):
@@ -238,10 +330,27 @@ class BatchIn(BaseModel):
 class NodeUpdate(BaseModel):
     context: Optional[Dict[str, Any]] = None
     content: Any = None
+    generation: Optional[Generation] = Field(None, description=GENERATION)
+    vectors: Optional[List[VectorIn]] = VECTORS
+
+
+#: The most segments one append carries.
+APPEND_CHUNKS_MAX = 1000
 
 
 class SegmentIn(BaseModel):
-    text: str = Field(..., description="The segment's text, added after the stream's last.")
+    text: Optional[str] = Field(None, description="The segment's text, added after the stream's last.")
+    chunks: Optional[List[str]] = Field(
+        None, max_length=APPEND_CHUNKS_MAX,
+        description="Several segments' texts, added in order in one request: a stream sends what "
+                    "it buffered in about a second as one append.")
+
+    def texts(self) -> List[str]:
+        """The segments this append adds: ``text``, then ``chunks``; at least one."""
+        out = ([self.text] if self.text is not None else []) + list(self.chunks or [])
+        if not out:
+            raise HTTPException(422, "an append carries `text` or `chunks`")
+        return out
 
 
 @router.get("/nodes/{node_id}", responses=_ERRORS)
@@ -334,13 +443,20 @@ def _issuing(auth: AuthContext, fn, *args, **kwargs) -> Dict[str, Any]:
     return {**out, "issued": issued} if issued else out
 
 
+def _vectors_of(body: BaseModel) -> Optional[List[Dict[str, Any]]]:
+    return [v.model_dump() for v in body.vectors] if body.vectors else None
+
+
 @router.post("/nodes", status_code=201, responses=_ERRORS)
 def create_node(body: NodeIn, s: Session = Depends(_session),
                 auth: AuthContext = Depends(get_auth)) -> Dict[str, Any]:
     relay_core_allowed(auth, create=body.model_dump())
     try:
         return _issuing(auth, s.create, content_type=body.content_type, context=body.context,
-                        content=body.content, parent=body.parent, before=body.before)
+                        content=body.content, parent=body.parent, before=body.before,
+                        vectors=_vectors_of(body),
+                        generation=body.generation.model_dump(exclude_none=True)
+                        if body.generation else None)
     except ValueError as bad:
         raise HTTPException(422, str(bad)) from None
 
@@ -355,35 +471,46 @@ def update_node(node_id: str, body: NodeUpdate, s: Session = Depends(_session),
         relay_core_allowed(auth, node=_found(s.read, node_id), update=body.model_dump())
     try:
         return _issuing(auth, s.update, node_id, context=body.context, content=body.content,
-                        if_match=if_match.strip('"') if if_match else None)
+                        if_match=if_match.strip('"') if if_match else None,
+                        vectors=_vectors_of(body),
+                        generation=body.generation.model_dump(exclude_none=True)
+                        if body.generation else None)
     except Stale as exc:
         raise HTTPException(412, {"current": exc.current}) from None
+    except ValueError as bad:
+        raise HTTPException(422, str(bad)) from None
 
 
 @router.post("/nodes/{node_id}/segments", status_code=201,
              responses={**_ERRORS, 409: {"description": "The stream is finalised."}})
 def append_segment(node_id: str, body: SegmentIn, s: Session = Depends(_session),
                    auth: AuthContext = Depends(get_auth)) -> Dict[str, Any]:
-    """Add one segment to the end of a node (Update): sealed, searchable at once, and kept apart
-    from the node, so an append writes no version. A read joins the segments in order."""
+    """Add segments to the end of a node (Update): ``text``, or ``chunks`` in order in one
+    request. Each is sealed, searchable at once, and kept apart from the node, so an append writes
+    no version. A read joins the segments in order."""
+    texts = body.texts()
     if is_relay_host(auth):
         relay_core_allowed(auth, node=_found(s.read, node_id),
-                           update={"context": None, "content": body.text})
+                           update={"context": None, "content": "\n".join(texts)})
     try:
-        return _found(s.append, node_id, body.text)
+        return _found(s.append_many, node_id, texts)
     except StreamFinal:
         raise HTTPException(409, "the stream is finalised; it takes no appends") from None
 
 
-@router.post("/nodes/{node_id}/finalise", responses=_ERRORS)
+@router.post("/nodes/{node_id}/finalise",
+             responses={**_ERRORS, 409: {"description": "The node was never appended to."}})
 def finalise_stream(node_id: str, s: Session = Depends(_session),
                     auth: AuthContext = Depends(get_auth)) -> Dict[str, Any]:
     """Join a stream's segments into its content, as one version, and stop its appends:
     ``stream`` answers ``{state: "final", segments, sha256}``. A finalised stream answers as it
-    is."""
+    is; a node never appended to has no stream, and is refused."""
     if is_relay_host(auth):
         relay_core_allowed(auth, node=_found(s.read, node_id), update={"context": None, "content": None})
-    return _found(s.finalise, node_id)
+    try:
+        return _found(s.finalise, node_id)
+    except NoStream:
+        raise HTTPException(409, "the artifact was never appended to; it has no stream to finalise") from None
 
 
 @router.get("/nodes/{node_id}/versions", responses=_ERRORS)
@@ -584,6 +711,69 @@ def delete_node(node_id: str, s: Session = Depends(_session)) -> Dict[str, Any]:
     blob no other row names; needs Delete. Answers the ids `deleted`, the `blobs` removed and the
     `shared_blobs` kept because another row names them."""
     return _found(s.delete, node_id)
+
+
+# -- a shard following a root ---------------------------------------------------------------
+# What a shard reads of this core to follow one root it reaches (`mantle.core.peer`): the digest
+# of that root's rows, a bucket's keys, the rows by key, and a wait on this core's change mark.
+# The rows stay sealed; a grant is sent signed only by the node holding the mesh authority key.
+
+
+class RowsIn(BaseModel):
+    keys: List[str] = Field(default_factory=list, max_length=500)
+
+
+def _peer_of(root_id: str, s: Session = Depends(_session),
+             core: Core = Depends(get_core)):
+    from mantle.core.peer import CorePeer
+    node = core.store.node(root_id)
+    if node is None or node.root_id != root_id:
+        raise HTTPException(404, "not found")
+    _found(s.read, root_id)
+    return CorePeer.of(core.store, scope=root_id, core=core)
+
+
+@router.get("/peer/{root_id}/digest", responses=_ERRORS)
+def peer_digest(buckets: int = Query(256, ge=1, le=4096), peer=Depends(_peer_of)) -> Dict[str, Any]:
+    """The digest of the root's rows: per bucket, the XOR of its rows' marks, in hex."""
+    return {"buckets": [format(m, "x") for m in peer.digest(buckets)]}
+
+
+@router.get("/peer/{root_id}/keys/{bucket}", responses=_ERRORS)
+def peer_keys(bucket: int, buckets: int = Query(256, ge=1, le=4096),
+              peer=Depends(_peer_of)) -> Dict[str, Any]:
+    """The keys and fingerprints of the root's rows in one bucket."""
+    return {"keys": peer.keys(bucket, buckets)}
+
+
+@router.post("/peer/{root_id}/rows", responses=_ERRORS)
+def peer_rows(body: RowsIn, peer=Depends(_peer_of)) -> Dict[str, Any]:
+    """The root's rows by key, sealed as they are kept."""
+    return {"rows": peer.rows(body.keys)}
+
+
+class RowsApply(BaseModel):
+    rows: List[Dict[str, Any]] = Field(default_factory=list, max_length=500)
+
+
+@router.post("/peer/{root_id}/apply", responses=_ERRORS)
+def peer_apply(root_id: str, body: RowsApply, s: Session = Depends(_session),
+               peer=Depends(_peer_of)) -> Dict[str, Any]:
+    """The rows the caller wrote under this root on a node of its own, applied here as its own
+    writes (`mantle.core.peer.owners_writes`): a node it may update, or a new node of the root
+    where it may create, with its versions, segments, stream, edges and links. A grant, a root's
+    owner and a row outside the root are refused and counted."""
+    from mantle.core.peer import owners_writes
+    rows, refused = owners_writes(peer.store, root_id, body.rows, s.reach.can)
+    return {"applied": peer.apply(rows) if rows else 0, "refused": refused}
+
+
+@router.get("/peer/{root_id}/wait", responses=_ERRORS)
+def peer_wait(mark: Optional[int] = Query(None), timeout: float = Query(25.0, ge=0, le=60),
+              peer=Depends(_peer_of)) -> Dict[str, Any]:
+    """This core's change mark: at once with no ``mark``, else once it is no longer ``mark``, or
+    after ``timeout`` seconds."""
+    return {"mark": peer.mark() if mark is None else peer.wait(mark, timeout)}
 
 
 __all__ = ["core_path", "get_core", "router"]

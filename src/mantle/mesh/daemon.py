@@ -13,12 +13,14 @@ by pulling differing leaves, and a wiped/new box rebuilds by the same operation.
 S3-authoritative (cas/), so a box that has the graph can read any content on demand.
 
 The daemon does two jobs per round, and starts the next round on a change (`rounds.py`): a write
-on this node, or a peer's published tree moving. With no change the next round starts after
+on this node (the lattice's or the core's), or a peer's published tree moving. With no change the next round starts after
 `interval`, which is the repair path.
 
   1. SYNC — op.mesh.reconcile: publish my tree incrementally + pull only the leaves that differ.
      Memory-bounded, idempotent, order-independent. Consumers converge to the whole graph; shard
-     boxes reconcile publish-only (max_leaves=0).
+     boxes reconcile publish-only (max_leaves=0). Then the core's own round on the same plane
+     (`core_plane`): its digest and changed buckets published, each other node's differing rows
+     pulled.
   2. ROLE / IDLE POLICY — enforce the topology so no paid box is ever idle:
        role=ingest              -> always ingest + promote content->S3.
        role=full, purpose=tests -> sync only (71): no ingest.
@@ -66,8 +68,6 @@ def _converged_to_full(store) -> bool:
     try:
         from . import sync as _sync
         r = _sync.reconcile_via_s3(store)             # publish my tree + pull any differing leaves
-        if r.get("reason") == "no-s3":
-            return False
         peers = r.get("peers") or {}
         if not peers:
             return False                              # saw no peers -> cannot claim converged
@@ -118,6 +118,16 @@ def run(store, *, interval: float = 30.0):
             rec["peers"] = res.get("peers", {})
         except Exception as e:
             rec["sync_err"] = str(e)[:120]
+        # 1b. The core's peer round on the same plane (`core_plane`): publish this core's digest and
+        #     the buckets that moved, and pull from each other node the rows that differ.
+        try:
+            from . import core_plane
+            core = core_plane.run(store, node)
+            if core is not None:
+                rec["core_published"] = core["published"]
+                rec["core_applied"] = sum(p["applied"] for p in core["pulled"].values())
+        except Exception as e:
+            rec["core_err"] = str(e)[:120]
         # 2. ROLE / IDLE POLICY.
         #
         #

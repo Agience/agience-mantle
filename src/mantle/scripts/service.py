@@ -1,5 +1,6 @@
-"""Run a local shard as a per-user launchd agent on macOS: installed once, started at login, and started
-again after a crash.
+"""Run a local shard as a per-user service: installed once, started at login, and started again within
+seconds after a crash. On macOS it is a launchd agent; on Windows, a supervisor the user's Run key
+starts at logon.
 
     mantle-service install --data-dir ~/.agience/mantle [--port 8081]
     mantle-service start|stop|status|remove --data-dir ~/.agience/mantle
@@ -14,15 +15,25 @@ starts it again when it exits non-zero (a crash, a kill) and leaves it stopped w
 One agent serves one data directory: its label is derived from the directory, and `install` refuses
 a second agent for a directory that already has one, under any label. `remove` unloads the agent and
 deletes its plist; the data stays.
+
+On Windows, `install` writes a value under the user's ``Run`` key (no administrator needed) that
+starts this module's supervisor (``run``) with ``pythonw`` at logon, with no window, and starts it at
+once. Its port and the carried settings are kept in `SETTINGS`. The supervisor runs ``mantle-serve``
+on 127.0.0.1 in the data directory, starts it again `THROTTLE_S` after it exits non-zero, and ends
+when it exits cleanly or `stop` asks it to (a stop file beside the log). It keeps its own and the
+node's process ids in `PIDS`. `remove` stops it and deletes the Run value; the data stays.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import plistlib
+import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
@@ -60,8 +71,7 @@ def agent(data_dir: Path, port: int = _DEFAULT_PORT, python: Optional[str] = Non
     log = str(data / LOG)
     return {
         "Label": label_for(data),
-        "ProgramArguments": [python or sys.executable, "-m", "mantle.scripts.serve",
-                             "--host", DEFAULT_HOST, "--port", str(int(port))],
+        "ProgramArguments": node_argv(port, python),
         "WorkingDirectory": str(data),
         "EnvironmentVariables": {**carried, "AGIENCE_BASE_DIR": str(data)},
         "RunAtLoad": True,
@@ -154,10 +164,224 @@ def control(op: str, data_dir: Path, *, agents: Optional[Path] = None,
     return (got.stdout or "").strip()
 
 
+#: The supervisor's and the node's process ids, the stop file and the port and carried settings, under the
+#: data directory (Windows).
+PIDS = Path(".data") / "mantle-service.pids"
+SETTINGS = Path(".data") / "mantle-service.json"
+STOP = Path(".data") / "mantle-service.stop"
+#: The user's Run key, whose values Windows starts at logon.
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def node_argv(port: int, python: Optional[str] = None) -> List[str]:
+    return [python or sys.executable, "-m", "mantle.scripts.serve", "--host", DEFAULT_HOST, "--port", str(int(port))]
+
+
+def node_env(data: Path, env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """The node's environment: the caller's, the carried settings and AGIENCE_BASE_DIR."""
+    base = dict(env if env is not None else os.environ)
+    return {**base, "AGIENCE_BASE_DIR": str(data)}
+
+
+def supervise(data_dir: Path, *, popen: Callable = subprocess.Popen, sleep: Callable = time.sleep,
+              env: Optional[Dict[str, str]] = None, kill: Optional[Callable] = None) -> int:
+    """Run the node in `data_dir`, on the port and with the settings `SETTINGS` keeps, until it exits
+    cleanly or the stop file is there; started again `THROTTLE_S` after any other exit. The stop file
+    is read before each start and again once the new node's pid is written, so a stop at any moment
+    leaves no node running: `win_control` writes it before it reads the pid it ends. Answers the
+    number of starts."""
+    data = Path(data_dir).resolve()
+    kept = json.loads((data / SETTINGS).read_text(encoding="utf-8"))
+    port, env = kept["port"], {**(env if env is not None else os.environ), **kept["env"]}
+    (data / LOG).parent.mkdir(parents=True, exist_ok=True)
+    (data / STOP).unlink(missing_ok=True)
+    starts = 0
+    try:
+        while not (data / STOP).exists():
+            with open(data / LOG, "ab") as log:
+                child = popen(node_argv(port), cwd=str(data), env=node_env(data, env), stdout=log,
+                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            starts += 1
+            (data / PIDS).write_text("%d %d" % (os.getpid(), child.pid), encoding="ascii")
+            if (data / STOP).exists():          # a stop that read the pid file before this start
+                (kill or _kill)(child.pid)
+                child.wait()
+                return starts
+            if child.wait() == 0:
+                return starts
+            if not (data / STOP).exists():
+                sleep(THROTTLE_S)
+        return starts
+    finally:
+        (data / PIDS).unlink(missing_ok=True)
+        (data / STOP).unlink(missing_ok=True)
+
+
+def _alive(pid: int) -> bool:
+    """Whether process `pid` is running (Windows)."""
+    import ctypes
+    k = ctypes.windll.kernel32
+    h = k.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    code = ctypes.c_ulong()
+    ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+    k.CloseHandle(h)
+    return bool(ok) and code.value == 259  # STILL_ACTIVE
+
+
+class RunKey:
+    """The user's Run key (Windows), as a mapping of value name to command."""
+
+    def _key(self, write: bool = False):
+        import winreg
+        return winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                              winreg.KEY_READ | (winreg.KEY_SET_VALUE if write else 0))
+
+    def get(self, name: str) -> Optional[str]:
+        import winreg
+        try:
+            with self._key() as k:
+                return winreg.QueryValueEx(k, name)[0]
+        except OSError:
+            return None
+
+    def __setitem__(self, name: str, command: str) -> None:
+        import winreg
+        with self._key(True) as k:
+            winreg.SetValueEx(k, name, 0, winreg.REG_SZ, command)
+
+    def pop(self, name: str, default=None):
+        import winreg
+        try:
+            with self._key(True) as k:
+                winreg.DeleteValue(k, name)
+        except OSError:
+            pass
+        return default
+
+
+def _pythonw() -> str:
+    w = Path(sys.executable).with_name("pythonw.exe")
+    return str(w) if w.exists() else sys.executable
+
+
+def supervisor_argv(data: Path, python: Optional[str] = None) -> List[str]:
+    return [python or _pythonw(), "-m", "mantle.scripts.service", "run", "--data-dir", str(data)]
+
+
+def _spawn(argv: List[str]) -> None:
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(argv, creationflags=flags, close_fds=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _pids(data: Path) -> List[int]:
+    try:
+        return [int(x) for x in (data / PIDS).read_text(encoding="ascii").split()]
+    except (OSError, ValueError):
+        return []
+
+
+def win_control(op: str, data_dir: Path, port: int = _DEFAULT_PORT, *, run: Optional[RunKey] = None,
+                spawn: Callable = _spawn, alive: Callable = _alive, kill: Optional[Callable] = None,
+                env: Optional[Dict[str, str]] = None, answers: Optional[Callable] = None) -> str:
+    """install, start, stop, status or remove the Windows service for `data_dir`; what to say."""
+    data = Path(data_dir).resolve()
+    run = run if run is not None else RunKey()
+    name = label_for(data)
+    held = run.get(name)
+    if op == "install":
+        if not data.is_dir():
+            raise ServiceError("%s is not a directory: make it and write its keys first (mantle-init-keys)" % data)
+        if held is not None:
+            raise ServiceError("a service already serves %s (mantle-service remove --data-dir %s first)" % (data, data))
+        carried = {k: v for k, v in (env if env is not None else os.environ).items() if k in CARRIED_ENV and v}
+        (data / SETTINGS).parent.mkdir(parents=True, exist_ok=True)
+        (data / SETTINGS).write_text(json.dumps({"port": int(port), "env": carried}), encoding="utf-8")
+        run[name] = subprocess.list2cmdline(supervisor_argv(data))
+        spawn(supervisor_argv(data))
+        return ("installed; it serves %s on %s:%d, starts at logon and again after a crash"
+                % (data, DEFAULT_HOST, int(port)))
+    if held is None:
+        raise ServiceError("no service serves %s (mantle-service install --data-dir %s)" % (data, data))
+    pids = _pids(data)
+    up = bool(pids) and alive(pids[0])
+    if op == "status":
+        if not up:
+            return "stopped: %s" % data
+        kept = json.loads((data / SETTINGS).read_text(encoding="utf-8"))
+        if (answers or answering)(kept["port"]):
+            return "running: supervisor %d, node %d, on %s:%d" % (pids[0], pids[1], DEFAULT_HOST, kept["port"])
+        return ("not answering on %s:%d: supervisor %d starts the node again after each exit. Its log says: %s"
+                % (DEFAULT_HOST, kept["port"], pids[0], last_error(data)))
+    if op == "start":
+        if up:
+            return "already running: supervisor %d" % pids[0]
+        spawn(supervisor_argv(data))
+        return "started %s" % data
+    if op in ("stop", "remove"):
+        if up:
+            # The stop file first, then the pid read again: the supervisor reads the stop file after it
+            # writes a new node's pid, so either it ends that node or this reads its pid (supervise).
+            (data / STOP).write_text("", encoding="ascii")
+            (kill or _kill)((_pids(data) or pids)[1])
+        if op == "remove":
+            run.pop(name)
+            return "removed the service for %s; the data stays" % data
+        return "stopped %s" % data if up else "already stopped: %s" % data
+    raise ServiceError("no such operation: %s" % op)
+
+
+#: How long `install` waits for the node to answer its first request.
+FIRST_ANSWER_S = 60
+
+
+def answering(port: int, timeout: float = 2.0) -> bool:
+    """Whether a node answers /health on 127.0.0.1:`port`."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen("http://%s:%d/health" % (DEFAULT_HOST, int(port)), timeout=timeout) as r:
+            return r.status < 500
+    except OSError:
+        return False
+
+
+def last_error(data_dir: Path) -> str:
+    """The log's last line that names an error, else its last line."""
+    try:
+        lines = [ln.strip() for ln in (Path(data_dir) / LOG).read_text(errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return "the node wrote no log"
+    named = [ln for ln in lines if re.search(r"error|refus|fail|denied|missing|not found", ln, re.I)]
+    return ((named or lines or ["the node's log is empty"])[-1])[:300]
+
+
+def first_answer(data_dir: Path, port: int, remove: Callable[[], object], *, answers: Callable = answering,
+                 within: float = FIRST_ANSWER_S, sleep: Callable = time.sleep,
+                 now: Callable = time.monotonic) -> None:
+    """Wait for a freshly installed node to answer once; when it does not within `within` seconds, `remove`
+    what was installed and refuse with the log's last error, so no service is left starting a node that
+    cannot start."""
+    end = now() + within
+    while not answers(port):
+        if now() >= end:
+            remove()
+            raise ServiceError("the node did not answer on %s:%d within %ds, so nothing is installed. Its log "
+                               "says: %s (%s)" % (DEFAULT_HOST, int(port), int(within), last_error(data_dir),
+                                                  Path(data_dir).resolve() / LOG))
+        sleep(0.5)
+
+
+def _kill(pid: int) -> None:
+    subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], capture_output=True)
+
+
 def main(argv: Optional[list] = None) -> int:
     ap = argparse.ArgumentParser(prog="mantle-service",
-                                 description="Run a local shard as a per-user launchd agent (macOS).")
-    ap.add_argument("op", choices=("install", "start", "stop", "status", "remove"))
+                                 description="Run a local shard as a per-user service: a launchd agent "
+                                             "on macOS, a logon supervisor on Windows.")
+    ap.add_argument("op", choices=("install", "start", "stop", "status", "remove", "run"))
     ap.add_argument("--data-dir", default=os.getenv("AGIENCE_BASE_DIR"),
                     help="the shard's data directory (default $AGIENCE_BASE_DIR)")
     ap.add_argument("--port", type=int, default=_DEFAULT_PORT,
@@ -165,12 +389,21 @@ def main(argv: Optional[list] = None) -> int:
     args = ap.parse_args(argv)
     if not args.data_dir:
         ap.error("no data directory: pass --data-dir or set AGIENCE_BASE_DIR")
-    if sys.platform != "darwin":
-        print("mantle-service: launchd agents are macOS only", file=sys.stderr)
+    if sys.platform not in ("darwin", "win32"):
+        print("mantle-service: macOS and Windows only", file=sys.stderr)
         return 2
     try:
-        if args.op == "install":
+        if args.op == "run":
+            supervise(Path(args.data_dir))
+        elif sys.platform == "win32":
+            said = win_control(args.op, Path(args.data_dir), args.port)
+            if args.op == "install":
+                first_answer(Path(args.data_dir), args.port,
+                             lambda: win_control("remove", Path(args.data_dir)))
+            print(said)
+        elif args.op == "install":
             path = install(Path(args.data_dir), args.port)
+            first_answer(Path(args.data_dir), args.port, lambda: control("remove", Path(args.data_dir)))
             print("installed %s; it serves %s on %s:%d and starts at login"
                   % (path, Path(args.data_dir).resolve(), DEFAULT_HOST, args.port))
         else:

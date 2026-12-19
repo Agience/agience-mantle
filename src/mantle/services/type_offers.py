@@ -207,8 +207,10 @@ def validate_on_create(declared: Any) -> List[str]:
 ON_CREATE_STAMPS = frozenset({"level", "token"})
 #: The fields a ``token`` stamp may name, each another field of the artifact: ``hint`` takes the
 #: token's last four characters; ``acts`` names the actor the token acts as, ``reach`` the ids it
-#: reaches, ``actions`` what it may do there, and ``ends`` when it ends.
-TOKEN_FIELDS = ("hint", "acts", "reach", "actions", "ends")
+#: reaches, ``actions`` what it may do there, ``ends`` when it ends, ``seals_to`` the persona
+#: the token is also answered sealed to, and ``sender`` the address the person's issuer verified
+#: when they made it, sealed to them, which an invite sent with the token names its sender by.
+TOKEN_FIELDS = ("hint", "acts", "reach", "actions", "ends", "seals_to", "sender")
 #: A token's prefix: two to eight lower-case letters and an underscore, e.g. ``agk_``.
 _TOKEN_PREFIX = re.compile(r"^[a-z]{2,8}_$")
 
@@ -256,6 +258,10 @@ def validate_shape(definition: Any) -> List[str]:
         problems.append("retention_days must be a positive whole number of days")
     if "audience" in definition and definition["audience"] not in AUDIENCES:
         problems.append("audience must be one of " + ", ".join(AUDIENCES))
+    if "secrets_used_by" in definition:
+        from mantle.services.credential_sealing import USING_PERSONAS
+        if definition["secrets_used_by"] not in USING_PERSONAS:
+            problems.append("secrets_used_by must be one of " + ", ".join(USING_PERSONAS))
     edges = definition.get("edges")
     if edges is None:
         return problems
@@ -306,8 +312,8 @@ def validate_field_rules(fields: Any) -> List[str]:
     to and bounded by. Or
     ``on_create: {"stamp": "level"}``: on create it is the level the creating token speaks at
     (``typed`` for a person's own token, ``agent`` for one acted by another). Or
-    ``on_create: {"stamp": "token", "prefix": <prefix>, "hint"|"acts"|"reach"|"actions"|"ends":
-    <field>}``: on create it is the hash of a bearer token issued once to the create (see
+    ``on_create: {"stamp": "token", "prefix": <prefix>,
+    "hint"|"acts"|"reach"|"actions"|"ends"|"seals_to"|"sender": <field>}``: on create it is the hash of a bearer token issued once to the create (see
     `TOKEN_FIELDS`). A field may carry
     ``on_update: {"stamp": "caller" | "time", "when": <field>, "to": [<value>, ...]}``: an update
     that changes ``when`` sets it to the caller or the time; with ``to``, only an update that
@@ -588,6 +594,16 @@ def _nearest(ct: str, key: str, valid: Any) -> Any:
             if key in definition and valid(definition[key]):
                 return definition[key]
     return None
+
+
+def secrets_used_by(content_type: Any) -> Optional[str]:
+    """The persona that uses the secrets an artifact of ``content_type`` names (``"secrets_used_by"``),
+    from the nearest type in its lineage that names one a credential is sealed to; None when none
+    does, and then no secret is released for it."""
+    from mantle.services.credential_sealing import USING_PERSONAS
+
+    ct = _normalize(content_type)
+    return _nearest(ct, "secrets_used_by", lambda v: v in USING_PERSONAS) if ct else None
 
 
 def closed(content_type: Any) -> bool:
@@ -929,6 +945,21 @@ def _stored(db: Any, system_id: str) -> List[Tuple[Any, dict]]:
 #: The source Crystal publishes its own builtin types under. A persona that registers the same
 #: content type takes precedence, as it does in Crystal's registry (`TypeRegistry.resolve`).
 BUILTIN_SOURCE = "crystal"
+
+
+def published(db: Any) -> Dict[str, List[dict]]:
+    """Every definition stored on this node, by the server that published it: what `publish`
+    takes, server by server, to give another node the same types (a home node at enrolment,
+    `services.home_enrol`). {} when the system principal is unknown."""
+    system_id = _system_principal_id()
+    if db is None or not system_id:
+        return {}
+    out: Dict[str, List[dict]] = {}
+    for _art, ctx in _stored(db, system_id):
+        definition = ctx.get("definition")
+        if isinstance(definition, dict) and _normalize(ctx.get("target_content_type")):
+            out.setdefault(str(ctx.get("source") or BUILTIN_SOURCE), []).append(definition)
+    return out
 
 
 def load_definitions(db: Any) -> int:

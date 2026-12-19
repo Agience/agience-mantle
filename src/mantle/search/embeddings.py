@@ -71,25 +71,26 @@ class WriterSuppliedEmbeddings:
     to learn that a vector can come from the request. The rule is unchanged: Mantle
     receives vectors, it never produces them.
 
-    One supplied vector describes one write. The first text gets it; any further text
-    gets an empty vector, because splitting one vector across several chunks would
-    invent a claim the writer did not make. The ingest arm collapses a vector-bearing
-    write to a single chunk for exactly that reason, so the second case is a guard
-    rather than a path.
+    One supplied vector describes one write, or ``rows`` give one vector per passage the
+    writer named. The i-th text gets the i-th vector; any text past the last gets an empty
+    vector, because splitting a vector across chunks the writer did not name would invent
+    a claim the writer did not make. The ingest arm makes one chunk per supplied vector for
+    exactly that reason, so the empty case is a guard rather than a path.
 
     ``space_id`` travels with the numbers and is recorded as the chunk's provenance.
     Two vectors are only comparable within one space; a vector stored without its
     space name is a vector nothing can safely be compared to later.
     """
 
-    def __init__(self, values: Sequence[float], space_id: str) -> None:
-        self._values = [float(v) for v in values]
+    def __init__(self, values: Sequence[float], space_id: str,
+                 rows: Optional[Sequence[Sequence[float]]] = None) -> None:
+        self._rows = [[float(v) for v in r] for r in rows] if rows is not None \
+            else [[float(v) for v in values]]
         self.space_id = space_id
 
     def __call__(self, input: List[str]) -> List[List[float]]:
-        if not input:
-            return []
-        return [list(self._values)] + [[] for _ in input[1:]]
+        """The i-th supplied vector for the i-th text; an empty one past the last."""
+        return [list(self._rows[i]) if i < len(self._rows) else [] for i in range(len(input))]
 
 
 # ---------------------------------------------------------------------------

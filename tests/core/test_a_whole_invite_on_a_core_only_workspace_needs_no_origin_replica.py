@@ -41,7 +41,7 @@ def world(tmp_path, monkeypatch):
     ann.create(content_type="text/markdown", context={"title": "Note"}, parent=desk)
     db = la.LatticeDatabase(str(tmp_path / "lattice.db"), origin="t")
     # The invite goes out by Origin's mail; Mantle sends none.
-    monkeypatch.setattr(grants_router, "_verified_sender", lambda auth: "")
+    monkeypatch.setattr(grants_router, "_verified_sender", lambda auth, store_db: "")
     yield db, core, desk
     core.store.close()
 

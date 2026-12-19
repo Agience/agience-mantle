@@ -22,9 +22,9 @@ What a back-plane is and is not
 It is a **signal** carrier: it moves the already-published `Event` from the process that emitted it
 to the other processes serving the same store, so a WebSocket subscriber attached to worker B sees
 a write made by worker A. It is not a queue, not a log, and not a durability mechanism — durability
-is :class:`event_bus.EventLog`, which is per-store and works with no back-plane at all. A back-plane
+is the store's own feed (`row_feed.RowFeed`), which is per-store and works with no back-plane at all. A back-plane
 that drops a message costs a live subscriber a live update; it never costs a durable subscriber an
-event, because the durable subscriber resumes from the log by cursor.
+event, because the durable subscriber resumes from the feed by cursor.
 
 It also carries **no authority**. The wire form is the event's own fields; every receiving process
 re-runs its own ACL filter before delivering to any subscriber. A compromised or confused
@@ -155,7 +155,7 @@ class RedisBackplane(EventBackplane):
     """Redis pub/sub. Requires the `[redis]` extra.
 
     Pub/sub rather than a stream: this carries signals, not durability, and a stream would invite
-    the mistake of treating the broker as the log. The log is `event_bus.EventLog`, which lives
+    the mistake of treating the broker as the log. The log is the store's feed (`row_feed.RowFeed`), which lives
     beside the store the events describe and survives the broker being absent entirely.
     """
 

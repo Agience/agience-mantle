@@ -459,6 +459,20 @@ class OriginShareCustodian:
             raise AuthorityRefused(resp.status_code, _detail(resp))
         return resp.json()
 
+    def unconfirmed_entries(self) -> list:
+        """This service's own entries Origin holds neither confirmed nor resolved, oldest first
+        (`/internal/authority/entries/unconfirmed`): each `seq`, `kind`, `row_key`, `entry_hash`
+        and `created_time`."""
+        path = "/internal/authority/entries/unconfirmed"
+        headers = {"Authorization": "Bearer " + self._authority_token("GET", path, {})}
+        try:
+            resp = self._client.get(f"{self._authority}{path}", headers=headers)
+        except httpx.HTTPError as exc:
+            raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
+        if resp.status_code != 200:
+            raise AuthorityRefused(resp.status_code, _detail(resp))
+        return resp.json().get("entries", [])
+
     def confirm_entries(self, seqs: list) -> None:
         """The writes for these ledger entries committed; Origin no longer lets them be
         withdrawn."""

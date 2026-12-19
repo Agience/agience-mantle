@@ -20,6 +20,7 @@ from starlette.websockets import WebSocketState
 
 from mantle.entities.subscription import Subscription, load_subscription, save_subscription
 from mantle.events import event_bus, sets
+from mantle.events.row_feed import KeptLog
 from mantle.routers import artifacts_router as artifacts
 from mantle.routers import events_router as ev
 from mantle.services import workspace_service as ws
@@ -141,7 +142,7 @@ async def test_no_event_names_an_artifact_the_subscriber_cannot_read(db, readabl
 
 async def test_a_durable_set_resumed_from_its_cursor_hears_what_it_missed(db, readable):  # noqa: F811
     board = _Board(db)
-    log = event_bus.EventLog(db.conn, "node-a")
+    log = KeptLog(db.conn, "node-a")
     was = event_bus.event_log()
     event_bus.set_event_log(log)
     try:

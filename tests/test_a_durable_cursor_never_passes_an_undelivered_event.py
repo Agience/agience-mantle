@@ -13,6 +13,7 @@ import asyncio
 import pytest
 
 from mantle.events import event_bus
+from mantle.events.row_feed import KeptLog
 from mantle.routers import events_router as ev
 
 from .test_the_event_path_honours_revocation import (  # noqa: F401 — fixtures
@@ -23,7 +24,7 @@ pytestmark = pytest.mark.usefixtures("content_keys")
 
 @pytest.fixture
 def log(store):
-    log = event_bus.EventLog(store.conn, "node-a")
+    log = KeptLog(store.conn, "node-a")
     event_bus.set_event_log(log)
     yield log
     event_bus.set_event_log(None)

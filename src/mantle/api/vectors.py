@@ -42,15 +42,34 @@ from pydantic import BaseModel, Field
 #: under it.
 MAX_VECTOR_DIM = 16384
 
+#: The most passages one write may carry, each a vector and a chunk in the index: a cap on what
+#: one request makes this process hold and the index write, as MAX_VECTOR_DIM is per vector.
+MAX_PASSAGES = 4096
+
 
 class VectorIngressError(ValueError):
     """A supplied vector cannot be placed. Routers surface this as a 4xx."""
 
 
-class SuppliedVector(BaseModel):
-    """One writer-supplied vector and the space it belongs to."""
+class SuppliedPassage(BaseModel):
+    """One passage of a write's content and the writer's vector for it."""
 
-    values: List[float] = Field(..., description="The vector's components, in space order.")
+    start: int = Field(..., ge=0, description="The passage's first character in the content.")
+    end: int = Field(..., gt=0, description="One past the passage's last character.")
+    values: List[float] = Field(..., description="The passage's vector, in space order.")
+
+
+class SuppliedVector(BaseModel):
+    """A writer's vectors for one write, and the space they belong to: one for the whole
+    artifact (``values``), or one per passage of its content (``passages``)."""
+
+    values: List[float] = Field(default_factory=list,
+                                description="The vector's components, in space order.")
+    passages: List[SuppliedPassage] = Field(
+        default_factory=list,
+        description="One vector per passage of the content, each with its offsets; each is "
+                    "indexed as a chunk of its own, so recall can match the passage, not the "
+                    "whole artifact.")
     space_id: str = Field(
         ...,
         description=(
@@ -113,6 +132,32 @@ def validate_vector(values: Sequence[float], space_id: Optional[str]) -> Supplie
         )
 
     return SuppliedVector(values=[float(v) for v in values], space_id=space_id.strip())
+
+
+def validate_passages(passages: Sequence, space_id: Optional[str],
+                      content_length: Optional[int] = None) -> SuppliedVector:
+    """The validated passages, as one :class:`SuppliedVector`, or :class:`VectorIngressError`.
+
+    ``passages`` is a sequence of ``(start, end, values)``. Each vector is held to
+    :func:`validate_vector`'s rules; each span must be non-empty and, when ``content_length`` is
+    known, lie inside the content. At most :data:`MAX_PASSAGES`, so one write cannot ask for an
+    unbounded index."""
+    rows = list(passages)
+    if not rows:
+        raise VectorIngressError("passages is empty: send at least one, or none at all")
+    if len(rows) > MAX_PASSAGES:
+        raise VectorIngressError(f"{len(rows)} passages exceed the maximum of {MAX_PASSAGES}")
+    out, space = [], None
+    for i, (start, end, values) in enumerate(rows):
+        if not 0 <= int(start) < int(end):
+            raise VectorIngressError(f"passage {i} has no span: start {start}, end {end}")
+        if content_length is not None and int(end) > content_length:
+            raise VectorIngressError(
+                f"passage {i} ends at {end}, past the content's {content_length} characters")
+        v = validate_vector(values, space_id)
+        space = v.space_id
+        out.append(SuppliedPassage(start=int(start), end=int(end), values=v.values))
+    return SuppliedVector(space_id=space, passages=out)
 
 
 def project_to_anchor_space(vector: SuppliedVector) -> List[float]:

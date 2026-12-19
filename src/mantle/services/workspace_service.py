@@ -13,6 +13,8 @@
 
 import json
 import logging
+
+from mantle.db import seq as _seq
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -965,7 +967,8 @@ def set_binding(
     ctx = get_workspace_context(db, user_id, workspace_id)
     bindings = ctx.setdefault("bindings", {})
     bindings[role] = value
-    update_workspace_context(db, user_id, workspace_id, ctx)
+    with _seq.caused("workspace.binding.set"):
+        update_workspace_context(db, user_id, workspace_id, ctx)
 
     event_bus.emit_artifact_event_sync(
         workspace_id,
@@ -987,7 +990,8 @@ def clear_binding(
     bindings = ctx.get("bindings")
     if isinstance(bindings, dict) and role in bindings:
         del bindings[role]
-        update_workspace_context(db, user_id, workspace_id, ctx)
+        with _seq.caused("workspace.binding.cleared"):
+            update_workspace_context(db, user_id, workspace_id, ctx)
 
     event_bus.emit_artifact_event_sync(
         workspace_id,
@@ -1283,8 +1287,9 @@ def _link_to_target_collections(
                 continue
             # Secondary containment: the artifact's creation edge is in its own container. The
             # link conducts no more than its writer holds (`link_mask`).
-            store.add_artifact_to_collection(db, target_id, artifact.root_id, origin=False,
-                                             propagate=_link_mask(db, user_id, artifact.id))
+            with _seq.caused("workspace.target_collection.linked"):
+                store.add_artifact_to_collection(db, target_id, artifact.root_id, origin=False,
+                                                 propagate=_link_mask(db, user_id, artifact.id))
             # Addressed to the target collection, not the workspace: a subscriber watching the
             # collection the artifact just entered is the one that needs to hear about it.
             event_bus.emit_artifact_event_sync(

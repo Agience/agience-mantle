@@ -116,7 +116,10 @@ async def test_a_moved_file_reads_the_same_bytes_from_the_core(db, tmp_path, mon
     with acting_as(USER, principal_type="user"):
         rep = migrate(db, core, USER)
     assert (rep.files, rep.files_moved, rep.unopened_files) == (2, 1, [lost])
-    assert not rep.ok, "a file left unopened fails the run, so the release step stops"
+    assert rep.ok, "a file that does not open is recorded, and does not fail the run"
+    recorded = core.store.unopened_files()
+    assert list(recorded) == [lost] and recorded[lost], "recorded once, by id, with why"
+    first_at = core.store.connect().execute("SELECT at FROM files_unopened").fetchone()[0]
 
     got = _read_on_the_core(core, photo)
     assert got.status_code == 200, got.text
@@ -132,5 +135,8 @@ async def test_a_moved_file_reads_the_same_bytes_from_the_core(db, tmp_path, mon
         again = migrate(db, core, USER)
     assert again.files_moved == 0 and again.unopened_files == [lost], \
         "a second run reads no file the core already holds"
+    assert again.ok == rep.ok, "the second run over the same data reads as the first"
+    assert core.store.connect().execute("SELECT at FROM files_unopened").fetchone()[0] == first_at, \
+        "the record is kept as first made"
     assert _read_on_the_core(core, photo).content == PHOTO
     core.store.close()

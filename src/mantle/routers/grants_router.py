@@ -9,7 +9,7 @@ import contextvars
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Annotated, Callable, List, Literal, Optional
+from typing import Annotated, Callable, Dict, List, Literal, Optional, Tuple
 
 #: Imported at module scope so `/my-access` can publish the same derived `action` enum that
 #: `/artifacts/visible` does. `attenuation` is stdlib-only, so there is no cycle to defer around.
@@ -113,6 +113,18 @@ class ClaimInviteRequest(CountsUnknownFields):
     token: str
 
 
+def _issued_person(issuer: str, name: str) -> str:
+    """The user id a trusted issuer's person signs in as, from the name the issuer gives them
+    (`oidc.OidcVerifier.person_id`); 400 for an issuer this node does not trust."""
+    from mantle.services.oidc import get_oidc_verifier
+    got = get_oidc_verifier().person_id(issuer.strip(), name)
+    if not got:
+        raise HTTPException(status_code=400, detail=(
+            "grantee_issuer %r is not an issuer this node trusts, or names no one by %r"
+            % (issuer, name)))
+    return got
+
+
 class CreateGrantRequest(CountsUnknownFields):
     resource_id: str
     # CRUDEASIO
@@ -129,21 +141,31 @@ class CreateGrantRequest(CountsUnknownFields):
     #: A direct grant only; an invite is always an allow.
     effect: Literal["allow", "deny"] = "allow"
     # Invite targeting (optional — makes this an invite grant)
-    grantee_type: str = "user"              # "user" | "group" | "invite" | "artifact"
-    grantee_id: Optional[str] = None        # user_id, or a provider group's name; omit for invite
+    grantee_type: str = Field("user", description="`user`, `group` or `invite`.")
+    grantee_id: Optional[str] = Field(None, description=(
+        "The user id, or the provider group's name. Omitted for an invite."))
+    #: For a person who signs in through a trusted external issuer: that issuer, and `grantee_id`
+    #: is the name it gives them, their address or their subject as the issuer names people. The
+    #: grant names them by the id their own sign-in derives, so it needs no identity service and
+    #: reaches them before they have ever signed in.
+    grantee_issuer: Optional[str] = Field(None, description=(
+        "A person's issuer; grantee_id is then their email or subject there."))
     #: For a group grant, the issuer tenant the group belongs to; the granting person's own when
     #: omitted. The group's principal id is made from the two (`db.group_claims.group_id`).
-    group_authority: Optional[str] = None
-    target_entity: Optional[str] = None     # email, domain, etc. (invite only)
+    group_authority: Optional[str] = Field(None, description=(
+        "A group's issuer tenant; yours when omitted."))
+    target_entity: Optional[str] = Field(None, description=(
+        "An invite's target, such as an email address."))
     target_entity_type: Optional[str] = None
     #: An invite's address as Origin digests it (`POST /auth/me/authority/invite-target`), in place
     #: of `target_entity`: the address never reaches Mantle, and Origin mails the invite.
     target_digest: Optional[str] = None
-    max_claims: Optional[int] = None
+    max_claims: Optional[int] = Field(None, ge=1, description=(
+        "How many times an invite may be claimed; once when omitted."))
     requires_identity: bool = False
     name: Optional[str] = None
     notes: Optional[str] = None
-    expires_at: Optional[str] = None
+    expires_at: Optional[str] = Field(None, description="ISO 8601; never when omitted.")
     state: str = "active"
     role: Optional[str] = None
     #: The id `POST /grants/prepare` gave, and the person's proof for that entry, issued in their
@@ -165,17 +187,47 @@ class CreateGrantRequest(CountsUnknownFields):
 # Helpers
 # =============================================================================
 
-def _verified_sender(auth: AuthContext) -> str:
-    """The address an invite mail names its sender by: the caller's, if their issuer verified it.
+def _verified_sender(auth: AuthContext, store_db: Database) -> str:
+    """The address an invite mail names its sender by: the person's, as their issuer verified it.
 
     An invite reaches a stranger's inbox, and the invitee decides whether to trust it by who sent
-    it; an address the sender merely typed would let anyone sign as anyone. Refused 403 before
-    anything is recorded or mailed."""
+    it; an address the sender merely typed would let anyone sign as anyone. A person's own token
+    carries it. A Key's carries none: the sender is the person who made the Key, by the address
+    their issuer verified in the session that made it, which the Key keeps sealed to them
+    (`artifact_tokens.sender_of`). Refused 403 before anything is recorded or mailed."""
+    if getattr(auth, "token_artifact", None):
+        from mantle.services import artifact_tokens
+        email = (artifact_tokens.sender_of(store_db, auth) or "").strip()
+        if not email:
+            raise HTTPException(status_code=403, detail="this Key keeps no verified address for "
+                                "the person who made it, and an invite names its sender by one: "
+                                "make a new Key from a session whose email address is verified")
+        return email
     email = (auth.email or "").strip()
     if not (email and auth.email_verified):
         raise HTTPException(status_code=403, detail="verify your email address first: an invite "
                             "names its sender by their verified address")
     return email
+
+
+def _within_key(auth: AuthContext, store_db: Database, role: Optional[str],
+                flags: Optional[Dict[str, bool]]) -> Tuple[Optional[str], Optional[Dict[str, bool]]]:
+    """An invite's ``(role, flags)``, met with the actions the caller's Key holds: an invite made
+    with a Key never grants what the Key may not do. A person's own token, or a Key that names no
+    actions, leaves them as asked."""
+    held = getattr(auth, "reach_actions", None)
+    if not getattr(auth, "token_artifact", None) or not held:
+        return role, flags
+    from mantle.attenuation import Mask
+    if flags is None:
+        from mantle.services import role_presets
+        flags = role_presets.permissions_for_role(store_db, role or "viewer")
+    met = (Mask.from_flags(flags) & Mask.of(held)).to_flags()
+    met = {f: met.get(f, False) for f in flags}
+    if not any(met.values()):
+        raise HTTPException(status_code=403, detail="this Key may do none of what the invite "
+                            "grants, and an invite made with a Key grants no more than the Key")
+    return None, met
 
 
 def _require_message_within_limit(message: Optional[str]) -> None:
@@ -419,6 +471,24 @@ def _require_admin(auth: AuthContext, resource_id: str, store_db: Database) -> N
             status_code=403,
             detail="Only the resource creator or an admin can manage grants",
         )
+    _within_reach(auth, resource_id, ("admin",), store_db)
+
+
+def _within_reach(auth: AuthContext, resource_id: str, actions: tuple, store_db: Database) -> None:
+    """Raise 403 unless a credential held to a reach (a Key's token, a timer's or an agent
+    session's delegation) carries one of ``actions`` on the resource: the person's own rights are
+    its ceiling, never its measure. A person's own session holds no reach and passes."""
+    if getattr(auth, "job_reach", None) is None:
+        return
+    from mantle.services.dependencies import check_access
+    for action in actions:
+        try:
+            check_access(auth, resource_id, action, store_db)
+            return
+        except HTTPException:
+            continue
+    raise HTTPException(status_code=403, detail="this credential's reach does not carry "
+                        f"{' or '.join(actions)} on the resource")
 
 
 async def _grant_for(store_db: Database, auth: AuthContext, grant_id: str, *,
@@ -501,6 +571,7 @@ def _require_share_or_admin(auth: AuthContext, resource_id: str, store_db: Datab
             status_code=403,
             detail="You need share or admin permission on this resource",
         )
+    _within_reach(auth, resource_id, ("share", "admin"), store_db)
 
 
 # =============================================================================
@@ -787,11 +858,18 @@ LIST_LIMIT_MAX = 200
 
 def _grants_to_list(store_db: Database, auth: AuthContext, resource_id: Optional[str],
                     grantee: Optional[str], grantee_type: str) -> list:
-    """The grants the caller may see listed, oldest first: every grant on a resource they
-    administer, or a grantee's grants on the resources among them that they administer."""
-    from mantle.db.backend import get_grants_for_collection, get_grants_for_grantee
+    """The grants the caller may see listed: every grant on a resource they administer, or a
+    grantee's grants on the resources among them that they administer, oldest first; or, when the
+    grantee is the caller, what is shared with them: the active grants that reach them, their
+    groups' included, that someone else made, newest first."""
+    from mantle.db.backend import (get_active_grants_for_grantee, get_grants_for_collection,
+                                   get_grants_for_grantee)
     from mantle.services import grant_service
 
+    if grantee and grantee == auth.user_id and grantee_type == "user":
+        shared = [g for g in get_active_grants_for_grantee(store_db, grantee, "user")
+                  if g.granted_by != grantee]
+        return sorted(shared, key=lambda g: (str(g.created_time or ""), str(g.id)), reverse=True)
     if resource_id:
         _require_admin(auth, resource_id, store_db)
         grants = get_grants_for_collection(store_db, resource_id)
@@ -821,8 +899,24 @@ async def list_grants_endpoint(
 ):
     """List grants, one page at a time: those on a resource (`resource_id`), which only its
     creator or an admin of it may list, or those naming a grantee (`grantee`), each on a resource
-    the caller administers; a caller who administers none of them is refused. Oldest first; when
-    more remain, the `Link` header names the next page (`rel="next"`, its `after`)."""
+    the caller administers; a caller who administers none of them is refused. Oldest first. The
+    caller naming themselves as `grantee` gets what is shared with them instead: the active grants
+    that reach them, their groups' included, made by someone else, newest first, each with its
+    `granted_by`. When more remain, the `Link` header names the next page (`rel="next"`, its
+    `after`)."""
+    page, more = await grant_list(store_db, auth, resource_id=resource_id, grantee=grantee,
+                                  grantee_type=grantee_type, limit=limit, after=after)
+    if more and response is not None:
+        by = f"resource_id={resource_id}" if resource_id else f"grantee={grantee}&grantee_type={grantee_type}"
+        response.headers["Link"] = f'</grants?{by}&limit={limit}&after={page[-1]["id"]}>; rel="next"'
+    return page
+
+
+async def grant_list(store_db: Database, auth: AuthContext, *, resource_id: Optional[str] = None,
+                     grantee: Optional[str] = None, grantee_type: str = "user",
+                     limit: int = LIST_LIMIT, after: Optional[str] = None):
+    """One page of the grants `GET /grants` lists, and whether more remain: the op its route and
+    the `list_grants` tool both call."""
     if not auth.user_id:
         raise HTTPException(status_code=401, detail="User identification required")
     if bool(resource_id) == bool(grantee):
@@ -835,10 +929,43 @@ async def list_grants_endpoint(
             raise HTTPException(status_code=400, detail="after names no grant in this list")
         start = ids.index(after) + 1
     page = grants[start:start + limit]
-    if start + limit < len(grants) and response is not None:
-        by = f"resource_id={resource_id}" if resource_id else f"grantee={grantee}&grantee_type={grantee_type}"
-        response.headers["Link"] = f'</grants?{by}&limit={limit}&after={page[-1].id}>; rel="next"'
-    return [_grant_response(g) for g in page]
+    return [_grant_response(g) for g in page], start + limit < len(grants)
+
+
+class ReadReceiptResponse(BaseModel):
+    """One read of a collection's content by someone other than its owner, through a grant."""
+    id: int = Field(..., description="The receipt's id; pass the last one as `before` for older ones.")
+    collection_id: str = Field(..., description="The collection the artifact was read in.")
+    artifact_id: str = Field(..., description="The artifact whose content was read.")
+    reader_id: str = Field(..., description="Who read it: a person, or a key acting for one.")
+    reader_type: str = Field(..., description="`user` or `grant_key`.")
+    at: str = Field(..., description="When, in UTC.")
+
+
+@router.get("/receipts",
+    responses=_errors(401, 403, ok=List[ReadReceiptResponse]),
+)
+async def list_read_receipts_endpoint(
+    resource_id: Annotated[str, Query(description="The collection whose reads to list")],
+    limit: Annotated[int, Query(ge=1, le=LIST_LIMIT_MAX, description="Receipts per page")] = LIST_LIMIT,
+    before: Annotated[Optional[int], Query(description="The last receipt id of the page before")] = None,
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    """The reads others made of a collection's content through a grant, newest first: who read
+    which artifact, and when, with nothing of what they asked. Only the collection's creator or an
+    admin of it may list them."""
+    return await receipt_list(store_db, auth, resource_id, limit=limit, before=before)
+
+
+async def receipt_list(store_db: Database, auth: AuthContext, resource_id: str, *,
+                       limit: int = LIST_LIMIT, before: Optional[int] = None) -> List[dict]:
+    """One page of `GET /grants/receipts`: the op its route and the `list_read_receipts` tool both
+    call."""
+    from mantle.db import read_receipts
+    await offload_sync(_require_admin, auth, resource_id, store_db)
+    return await offload_sync(read_receipts.list_for, store_db, resource_id, limit=limit,
+                              before=before)
 
 
 #: No `responses=` here, and that is the measured answer, and it asks
@@ -935,6 +1062,12 @@ async def create_grant_endpoint(
     - Invite grants (``grantee_type == "invite"``) need can_share OR can_admin.
     - Direct user→user grants need can_admin (they bypass the claim/identity flow).
     """
+    return await grant_issue(store_db, auth, body)
+
+
+async def grant_issue(store_db: Database, auth: AuthContext, body: CreateGrantRequest):
+    """The grant or invite `POST /grants` makes: the op its route and the `issue_grant` tool both
+    call."""
     if not auth.user_id:
         raise HTTPException(status_code=401, detail="User identification required")
     # A narrowed delegation (Ember's, a persona's) makes no grant at all: sharing happens only in
@@ -950,7 +1083,7 @@ async def create_grant_endpoint(
             raise HTTPException(status_code=400, detail="an invite is an allow; a deny is a direct "
                                 "grant that names its grantee")
         await offload_sync(_require_share_or_admin, auth, body.resource_id, store_db)
-        from_email = _verified_sender(auth)
+        from_email = await offload_sync(_verified_sender, auth, store_db)
         _require_message_within_limit(body.message)
         from mantle.services import grant_service
 
@@ -968,6 +1101,7 @@ async def create_grant_endpoint(
         role = body.role or _role_from_bits(body, store_db)
         asked = {f: bool(getattr(body, f)) for f in _INVITE_FLAGS}
         flags = asked if role is None and any(asked.values()) else None
+        role, flags = _within_key(auth, store_db, role, flags)
         invite = dict(user_id=auth.user_id, resource_id=body.resource_id,
                       role=role or "viewer", flags=flags,
                       target_email=target_email, target_digest=digest,
@@ -1014,6 +1148,8 @@ async def create_grant_endpoint(
             raise HTTPException(status_code=400, detail="a group grant names the group's issuer "
                                 "tenant (group_authority)")
         grantee_id = group_claims.group_id(tenant, grantee_id.strip())
+    elif body.grantee_issuer:
+        grantee_id = _issued_person(body.grantee_issuer, grantee_id)
 
     now = _now_iso()
     # On a node that does not sign grants, a share is a request: pending here until the origin
@@ -1380,6 +1516,13 @@ async def revoke_grant(
 ):
     """Revoke a grant (soft-delete → state=revoked). A revoke of anything but the caller's own
     pending invite carries the person's proof for it (`POST /grants/{id}/prepare-revoke`)."""
+    return await grant_revoke(store_db, auth, grant_id, grant_proof)
+
+
+async def grant_revoke(store_db: Database, auth: AuthContext, grant_id: str,
+                       grant_proof: Optional[str] = None):
+    """The revoke `DELETE /grants/{id}` makes: the op its route and the `revoke_grant` tool both
+    call."""
     # Granters may revoke their own pending invites; revoking anything else needs can_admin.
     def is_revocable_invite(g: GrantEntity) -> bool:
         return g.granted_by == auth.user_id and g.grantee_type == GrantEntity.GRANTEE_INVITE
@@ -1445,7 +1588,7 @@ async def resend_invite(
                              mine=lambda g: g.granted_by == auth.user_id)
     if grant.grantee_type != GrantEntity.GRANTEE_INVITE:
         raise HTTPException(status_code=404, detail="Invite not found")
-    from_email = _verified_sender(auth)
+    from_email = await offload_sync(_verified_sender, auth, store_db)
     try:
         raw_token = await offload_sync(grant_service.reissue_invite, store_db, grant)
     except InviteExhausted as exc:

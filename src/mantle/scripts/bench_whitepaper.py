@@ -1,4 +1,9 @@
-"""Latency of a collection-key release for the Agience whitepaper, section 10: Mantle's side.
+"""The Mantle whitepaper's measured figures (section 11), in one run: key release, then recall.
+
+`bench_recall` measures search (fixed overhead, each arm, results returned, query terms, scope),
+write latency through the chokepoint, light-cone resolve against grant count, revocation to
+effect, event fan-out and store size per artifact; its rows are this run's `recall`. The rest of
+this docstring is the key release, Mantle's side of a collection-key release.
 
 `OracleService.get_or_create_collection_key` over `ThresholdMasterKeyStore`, as a signed-in
 person's read opens a collection's content key:
@@ -21,7 +26,7 @@ Each measurement is the wall time of one call over `REPS` calls, one collection 
 one untimed open per collection; reported as median and 95th percentile (nearest rank) in
 milliseconds, with the commit measured.
 
-    python -m mantle.scripts.bench_whitepaper --out bench.json
+    python -m mantle.scripts.bench_whitepaper --out bench.json [--limit N]
 """
 from __future__ import annotations
 
@@ -94,6 +99,7 @@ def _peer_key(keys_dir: Path) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     ap.add_argument("--out", type=Path, help="write the result JSON here as well as to stdout")
+    ap.add_argument("--limit", type=int, default=0, help="recall over the first N files only (0: every file)")
     args = ap.parse_args()
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -103,6 +109,9 @@ def main() -> None:
         os.environ["KEYS_DIR"] = str(tmp_path / "keys")
         result = _run(tmp_path)
 
+    from mantle.scripts import bench_recall
+    result["recall"] = bench_recall.run(bench_recall.REPS, bench_recall.WARMUP,
+                                        bench_recall.COLLECTIONS, args.limit)
     text = json.dumps(result, indent=2)
     print(text)
     if args.out:

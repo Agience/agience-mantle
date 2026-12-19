@@ -292,7 +292,7 @@ _COUNT_STAR_CEILING = {
     os.path.join("mantle", "mesh", "sync.py"): 1,
     # The storage report counts a copy's rows on purpose: it runs offline, read-only, over the
     # SQLite files of a node's data folder (the core's `nodes` and `versions`, a lattice's
-    # `vertex` and `event_log`, and `dbstat`), never on a serving path.
+    # `vertex` and `kept_event`, and `dbstat`), never on a serving path.
     os.path.join("mantle", "system", "storage_report.py"): 9,
 }
 

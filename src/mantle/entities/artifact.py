@@ -158,6 +158,7 @@ class Artifact(BaseEntity):
         # The work-item fields (`WORK_ITEM_FIELDS`) the stored doc carries. Modelled so an entity
         # write keeps an item's place and claim on its queue.
         work_item: Optional[Dict[str, Any]] = None,
+        generation: Optional[Dict[str, Any]] = None,
     ):
         super().__init__(id=id, created_time=created_time, modified_time=modified_time)
 
@@ -187,6 +188,8 @@ class Artifact(BaseEntity):
         self.parent_id = parent_id
         self.work_item = {k: v for k, v in (work_item or {}).items()
                           if k in WORK_ITEM_FIELDS and v is not None} or None
+        #: How this version was made, as its write stated it (`mantle.core.generation`).
+        self.generation = dict(generation) if generation else None
         self.context = context
         self.content = content
         self.content_encrypted = content_encrypted
@@ -258,6 +261,8 @@ class Artifact(BaseEntity):
             d["parent_id"] = self.parent_id
         if self.work_item:
             d.update(self.work_item)
+        if self.generation:
+            d["generation"] = dict(self.generation)
         return {k: v for k, v in d.items() if v is not None}
 
     @classmethod
@@ -298,4 +303,5 @@ class Artifact(BaseEntity):
             expires_at=data.get("expires_at"),
             parent_id=data.get("parent_id"),
             work_item={k: data.get(k) for k in WORK_ITEM_FIELDS},
+            generation=data.get("generation"),
         )

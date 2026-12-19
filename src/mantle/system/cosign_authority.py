@@ -5,7 +5,7 @@ WHY. Origin decides key release by its own replica of the authority ledger, and 
 only entries it co-signed. Changes made from now on are journaled as they happen
 (`db.reach_journal`); what was granted before has never been seen by Origin. This pass submits the
 current state of every containment edge, every key principal's origin root and every grant as
-bootstrap entries, and keeps each receipt in the store's `authority_receipt` table. It runs before
+bootstrap entries, and keeps each receipt in the row it co-signs (`reach_journal.put_receipt`). It runs before
 `MANTLE_MASTER_KEY_CUSTODY=threshold` is turned on, and before `mantle.system.split_master_keys`,
 whose check read needs Origin to know each key.
 
@@ -239,7 +239,8 @@ def pending(db, p: Optional[dict] = None) -> dict:
     it has seen decides those."""
     p = p or plan(db)
     # One read of every receipt subject and one pass over the plan: linear in the store's size.
-    kept = {r[0] for r in db.graph.db.read().execute("SELECT subject FROM authority_receipt")}
+    from mantle.db import reach_journal
+    kept = reach_journal.receipt_keys(db.graph.db.read())
     from mantle.services.authority_ledger import core_only_of, reach_ids
 
     # Reach on a node only the core holds is the core's alone: nothing to co-sign. One chunked
@@ -347,13 +348,12 @@ def cosign(db, custodian, bootstrap_credential: str, only: Optional[set] = None,
             counts[group] += 1
             receipt = receipt_of(answer)
             if receipt:
-                rows.append((_key(entry), entry["kind"], receipt["seq"], receipt["entry_hash"],
-                             receipt["signature"], receipt["kid"]))
+                rows.append((_key(entry), entry["kind"], receipt))
         if rows:
+            from mantle.db import reach_journal
             with db.graph.db.write() as cur:
-                cur.executemany(
-                    "INSERT OR REPLACE INTO authority_receipt(subject, kind, seq, entry_hash,"
-                    " signature, kid) VALUES(?,?,?,?,?,?)", rows)
+                for key, kind, receipt in rows:
+                    reach_journal.put_receipt(cur, key, receipt, kind=kind)
         if stop is not None:
             raise stop
         if len(answers) < len(chunk):

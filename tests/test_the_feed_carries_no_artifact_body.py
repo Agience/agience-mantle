@@ -3,7 +3,7 @@
 "Storage gets ciphertext" is the claim `db.doc_boundary` makes and enforces: an artifact's inline
 `content` is envelope-encrypted on the way into the store and opened again only at the single read
 chokepoint, under key custody. An event is neither of those things. It fans out to every subscriber
-whose filter selects it, and — wherever a durable log is installed — lands in an `event_log` row
+whose filter selects it, and — wherever a durable log is installed — lands in a `kept_event` row
 that no ACL covers, inside the same file whose `artifacts.content` column is encrypted. A body on
 that path is a body outside both controls.
 
@@ -33,6 +33,7 @@ if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
 from mantle.events import event_bus                                  # noqa: E402
+from mantle.events.row_feed import KeptLog                               # noqa: E402
 from mantle.db import lattice_api                             # noqa: E402
 from mantle.entities.artifact import Artifact                 # noqa: E402
 from mantle.entities.collection import Collection             # noqa: E402
@@ -219,31 +220,32 @@ async def test_an_archive_announces_neither_plaintext_nor_ciphertext(store, bus,
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 
 @pytest.mark.asyncio
-async def test_the_durable_log_row_holds_no_body(store, bus, content_key):
-    """`event_log` lives in the same SQLite file as `artifacts`, and its `payload` column is plain
-    JSON that no grant covers. A body written there is a body sitting beside the encrypted column
-    it was supposed to be protected by, for as long as the operator's retention keeps it.
+async def test_the_durable_feed_holds_no_body(store, bus, content_key):
+    """The durable feed is read from the store's rows, so a reader that replays it is served from
+    the same file whose content column is encrypted. Every event it serves is stripped as the live
+    one is: the body is neither a field nor a substring of the payload.
     """
-    event_bus.set_event_log(event_bus.open_event_log(store))
+    from mantle.events.row_feed import RowFeed
+    feed = RowFeed(store.conn)
+    event_bus.set_event_log(feed)
     queue = await bus.subscribe_filtered(bus.EventFilter(event_names=["artifact.*"]))
 
     lattice_api.create_artifact(store, Artifact(
         id="a-log", collection_id="col-1", name="q3", content=SECRET, created_by="u-1"))
     (event,) = await _drain(queue, expect=1)
-    assert event.seq is not None, "the event was never logged, so this proves nothing"
+    assert event.seq is not None, "the event carries no row place, so this proves nothing"
 
-    rows = store.conn.read().execute("SELECT payload FROM event_log").fetchall()
-    assert rows, "no log row was written"
-    for (payload,) in rows:
-        assert SECRET not in payload, f"the durable log stored the plaintext body: {payload[:200]}"
-        assert json.loads(payload).get("artifact", {}).get("content") is None
+    replayed = [e for e in feed.read_since(None, limit=1000) if e.artifact_id == "a-log"]
+    assert replayed, "the feed served no event for the write"
+    for e in replayed:
+        _assert_no_body(e, where="the durable feed")
 
 
 @pytest.mark.asyncio
 async def test_a_logged_event_still_identifies_what_changed(store, bus, content_key):
     """The control on all of the above. Stripping the body must leave a usable descriptor —
     a feed that carried nothing would pass every assertion in this file and serve nobody."""
-    event_bus.set_event_log(event_bus.open_event_log(store))
+    event_bus.set_event_log(KeptLog(store.conn, getattr(store, "origin", None) or "mantle"))
     queue = await bus.subscribe_filtered(bus.EventFilter(event_names=["artifact.*"]))
 
     lattice_api.create_artifact(store, Artifact(
@@ -341,12 +343,12 @@ async def test_a_raw_stored_doc_on_the_feed_carries_live(store, bus, legacy):
 @pytest.mark.asyncio
 async def test_a_replayed_log_row_carries_live(store, bus):
     """A durable-log row that carries a legacy state is read back as `live`."""
-    log = event_bus.open_event_log(store)
+    log = KeptLog(store.conn, getattr(store, "origin", None) or "mantle")
     event_bus.set_event_log(log)
     head = log.head()
     with store.conn.write() as cur:
         cur.execute(
-            "INSERT INTO event_log(_origin, _seq, event_id, name, ts, container_id, artifact_id, "
+            "INSERT INTO kept_event(_origin, _seq, event_id, name, ts, container_id, artifact_id, "
             "content_type, actor_id, containers, payload) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (log.origin, 1, "e-old", "artifact.updated", 0.0, "col-1", "o-1", None, "u-1",
              json.dumps(["col-1"]),

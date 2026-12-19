@@ -396,11 +396,22 @@ class SqlitePostingStore:
     # PostingStore Protocol — the legacy whole-slot blob, read-only
     # ------------------------------------------------------------------
 
-    def has_legacy_postings(self, principal_id: str) -> bool:
-        """Whether any legacy whole-slot blob of ``principal_id`` remains to convert."""
-        return self._conn().execute(
-            "SELECT 1 FROM posting WHERE principal_id = ? LIMIT 1", (principal_id,)
-        ).fetchone() is not None
+    def legacy_owners(self, principal_ids) -> set:
+        """Those of ``principal_ids`` with a legacy whole-slot blob left to convert, in one
+        statement however many owners are asked: a search over thousands of collections, each its
+        own owner, asked one statement per owner, and under load that round was most of its time
+        (B-7825). The owners are bound as one JSON array, as `_across` binds its pairs, and each is
+        one probe of the primary key's first column."""
+        want = sorted({str(p) for p in principal_ids})
+        if not want:
+            return set()
+        c = self._conn()
+        with bounded(c):
+            (packed,) = c.execute(
+                "SELECT json_group_array(w.value) FROM json_each(?) AS w WHERE EXISTS "
+                "(SELECT 1 FROM posting AS t WHERE t.principal_id = w.value)",
+                (json.dumps(want),)).fetchone()
+        return set(json.loads(packed or "[]"))
 
     def get_posting(self, principal_id: str, blind_token: str) -> Optional[bytes]:
         row = self._conn().execute(

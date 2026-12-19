@@ -332,7 +332,10 @@ def create_artifact(db: LatticeDatabase, entity: ArtifactEntity, *,
     ``own_key`` makes the artifact its own seal boundary: its content is keyed under its own key,
     not its collection's, so a reach to it opens that key and no other in its collection. Only
     the server sets it (`services.on_create` for the part it makes)."""
+    from mantle.core import generation
     from mantle.services import on_create, workflow
+    if generation.stated():
+        entity.generation = generation.stated()
     on_create.strip_stamps(db, entity)
     flow = workflow.check_create(entity, db)
     rules = on_create.rules_for(entity)
@@ -518,7 +521,10 @@ def update_artifact(db: LatticeDatabase, entity: ArtifactEntity) -> ArtifactEnti
     The transition is checked inside the write that makes it, under the store's write lock, so it
     is decided on the state the write replaces: of two writers moving one item from the same state,
     the second is checked against what the first committed, and refused when no transition leads
-    from there. A co-signed write run again (`cosigned_write`) checks again."""
+    from there. A co-signed write run again (`cosigned_write`) checks again. A new version keeps
+    the generation its write stated, or none; a write in place keeps the version's unless it
+    states one (`core.generation.writing`)."""
+    from mantle.core import generation
     from mantle.services import on_create, workflow
 
     def put() -> None:
@@ -529,6 +535,9 @@ def update_artifact(db: LatticeDatabase, entity: ArtifactEntity) -> ArtifactEnti
             flow, move = workflow.check_write(db, entity)
             on_create.guard_types(db, entity, update=True)
             new_version = _content_changed(db, entity)
+        if new_version or generation.stated():
+            # A new version carries only what its own write stated (`core.generation.writing`).
+            entity.generation = generation.stated()
         db.artifacts.put_artifact(to_lattice_doc(entity), new_version=new_version)
         workflow.after_write(db, entity, flow, move)
     _announce(db, entity, _boundary.UPDATED, put)
@@ -1790,7 +1799,7 @@ def _feed_doc(raw: Dict[str, Any], **overrides: Any) -> Dict[str, Any]:
     forwarding it verbatim hands every subscriber a blob it holds no key for; an entity from a
     write path carries the plaintext instead, because `to_lattice_doc` encrypts a fresh dict and
     leaves the entity's own `content` untouched. Neither belongs on a wire that fans out to every
-    selected subscriber and, where a durable log is installed, into an un-ACL'd `event_log` row.
+    selected subscriber and, for a core write's event, into an un-ACL'd `kept_event` row.
 
     `event_bus.redacted_artifact` holds the rule and `event_bus.publish_event` enforces it at the
     seam, so this is a local spelling of one decision rather than a second copy of it. The
@@ -1820,16 +1829,18 @@ def delete_artifacts_by_root(db: LatticeDatabase, root_id: str) -> list:
     return deleted
 
 
-def erase_versions(db: LatticeDatabase, version_ids) -> Tuple[int, int]:
+def erase_versions(db: LatticeDatabase, version_ids, *,
+                   tomb_at: Optional[Tuple[str, int]] = None) -> Tuple[int, int]:
     """Hard-delete these version rows and every edge touching each. Returns `(rows, edges)`.
 
     The row half of the per-artifact erase (`services/artifact_erasure.erase_artifact`), which
-    reports both counts. Silent on the feed like every delete here: its callers announce it."""
+    reports both counts. Silent on the feed like every delete here: its callers announce it.
+    ``tomb_at`` is a peer's delete applied here (`vertex.delete_artifact`)."""
     rows = edges = 0
     for vid in version_ids:
         if not vid:
             continue
-        n = db.artifacts.delete_artifact(vid)
+        n = db.artifacts.delete_artifact(vid, tomb_at=tomb_at) if tomb_at else db.artifacts.delete_artifact(vid)
         rows += 1
         edges += n if isinstance(n, int) and not isinstance(n, bool) else 0
     return rows, edges

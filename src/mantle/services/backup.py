@@ -18,8 +18,14 @@ so a restore can tell the right keys from the wrong ones before anything is read
 `restore` puts a node back from its parts into an empty data directory: the store copy, the core's
 copy, the key files, the CAS, and the search indexes, which are derived from the store but take days
 to rebuild. The core's search index is in its own file, so its copy restores with its search.
+The two stores are copied in separate calls, so a grant made, changed or revoked between them is
+in one copy only: a restore with the core's copy brings the core's grants in line with the
+store's (`core.grants.resync`), which decides every grant.
 It refuses keys whose check values differ from the copy's, since a store opened under the wrong
-keys reads as one with nothing in it. `python -m mantle.scripts.restore` runs it.
+keys reads as one with nothing in it. Each copy records which store it is (`KINDS`), so a core copy
+given as the lattice, or the other way round, is refused, and each copy must pass SQLite's
+`quick_check`, so a truncated or damaged download is refused too. Nothing is written until every
+copy passes. `python -m mantle.scripts.restore` runs it.
 
 A backup holds what the store held when it was taken. An erasure made after it is undone by
 restoring it, so whatever keeps backups must erase from them too, or keep them no longer than an
@@ -45,8 +51,11 @@ KEY_NAMES = ("encryption.key", "content.key")
 #: tokens derive from, and the content cipher its files share with the CAS.
 CORE_KEY_NAMES = ("core.key", "content.key")
 
-#: The table a snapshot records its key check values in. A restore reads and drops it.
+#: The table a snapshot records its key check values and its store's kind in. A restore reads and
+#: drops it.
 CHECK_TABLE = "mantle_backup"
+#: The store a copy is of, by the keys it is sealed under: the lattice, or the core's own store.
+KINDS = {KEY_NAMES: "lattice", CORE_KEY_NAMES: "core"}
 
 #: The file name a restored store takes in its data directory.
 STORE_NAME = "mantle-lattice.db"
@@ -132,31 +141,66 @@ def _write_copy(source: Path, dest: Path, keys_dirs, key_names=KEY_NAMES) -> Non
     if keys_dirs is None:
         keys_dirs = (_node_keys_dir(source), source.parent / "keys")
     checks = key_checks(keys_dirs, key_names)
+    rows = [("taken_at", datetime.now(timezone.utc).isoformat())]
     if checks:
-        c = sqlite3.connect(str(dest))
-        try:
-            with c:
-                c.execute("CREATE TABLE %s (name TEXT PRIMARY KEY, value TEXT)" % CHECK_TABLE)
-                c.executemany("INSERT INTO %s VALUES (?, ?)" % CHECK_TABLE,
-                              [("key_checks", json.dumps(checks, sort_keys=True)),
-                               ("taken_at", datetime.now(timezone.utc).isoformat())])
-        finally:
-            c.close()
+        rows.append(("key_checks", json.dumps(checks, sort_keys=True)))
+    if tuple(key_names) in KINDS:
+        rows.append(("kind", KINDS[tuple(key_names)]))
+    c = sqlite3.connect(str(dest))
+    try:
+        with c:
+            c.execute("CREATE TABLE %s (name TEXT PRIMARY KEY, value TEXT)" % CHECK_TABLE)
+            c.executemany("INSERT INTO %s VALUES (?, ?)" % CHECK_TABLE, rows)
+    finally:
+        c.close()
     if os.name != "nt":
         os.chmod(dest, 0o600)
 
 
-def recorded_checks(backup: Path) -> Optional[Dict[str, str]]:
-    """The key check values `backup` records, or None for a copy that records none."""
+def _recorded(backup: Path, name: str) -> Optional[str]:
     c = sqlite3.connect("file:%s?mode=ro" % Path(backup).as_posix(), uri=True)
     try:
         if not c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
                          (CHECK_TABLE,)).fetchone():
             return None
-        row = c.execute("SELECT value FROM %s WHERE name = 'key_checks'" % CHECK_TABLE).fetchone()
+        row = c.execute("SELECT value FROM %s WHERE name = ?" % CHECK_TABLE, (name,)).fetchone()
     finally:
         c.close()
-    return json.loads(row[0]) if row else None
+    return row[0] if row else None
+
+
+def recorded_checks(backup: Path) -> Optional[Dict[str, str]]:
+    """The key check values `backup` records, or None for a copy that records none."""
+    raw = _recorded(backup, "key_checks")
+    return json.loads(raw) if raw else None
+
+
+def recorded_kind(backup: Path) -> Optional[str]:
+    """The store `backup` is a copy of (`KINDS`): the kind it records, else the one its key check
+    values name (a copy taken before kinds were recorded), else None."""
+    kind = _recorded(backup, "kind")
+    if kind:
+        return kind
+    names = tuple(sorted(recorded_checks(backup) or ()))
+    return next((k for keys, k in KINDS.items() if tuple(sorted(keys)) == names), None)
+
+
+def check_copy(backup: Path, kind: str) -> None:
+    """Refuse `backup` unless it is a whole SQLite database (`PRAGMA quick_check`) and a copy of
+    the `kind` store. A copy that names no kind is taken on the operator's word."""
+    try:
+        c = sqlite3.connect("file:%s?mode=ro" % Path(backup).as_posix(), uri=True)
+        try:
+            found = [r[0] for r in c.execute("PRAGMA quick_check")]
+        finally:
+            c.close()
+    except sqlite3.DatabaseError as e:
+        raise RestoreRefused(f"{Path(backup).name} is not a whole store copy: {e}") from None
+    if found != ["ok"]:
+        raise RestoreRefused(f"{Path(backup).name} fails its integrity check: {'; '.join(found[:3])}")
+    got = recorded_kind(backup)
+    if got is not None and got != kind:
+        raise RestoreRefused(f"{Path(backup).name} is a copy of the {got} store, given as the {kind}")
 
 
 def check_keys(backup: Path, keys_dir: Path) -> None:
@@ -207,6 +251,9 @@ def restore(backup: Path, keys_dir: Path, into: Path, *, cas: Optional[Path] = N
         raise RestoreRefused(f"no keys at {keys_dir}")
     if into.exists() and any(into.iterdir()):
         raise RestoreRefused(f"{into} is not empty; a restore writes only into an empty directory")
+    check_copy(backup, "lattice")
+    if core is not None:
+        check_copy(Path(core), "core")
     if not unverified:
         check_keys(backup, keys_dir)
         if core is not None:
@@ -218,6 +265,7 @@ def restore(backup: Path, keys_dir: Path, into: Path, *, cas: Optional[Path] = N
     if core is not None:
         shutil.copyfile(str(core), str(into / CORE_NAME))
         _drop_checks(into / CORE_NAME)
+        _resync(store, into / CORE_NAME)
     keys = into / "keys"
     shutil.copytree(str(keys_dir), str(keys))
     _copy_tree(cas, into / "cas")
@@ -236,6 +284,20 @@ def restore(backup: Path, keys_dir: Path, into: Path, *, cas: Optional[Path] = N
     if core is not None:
         env["MANTLE_CORE_PATH"] = str(into / CORE_NAME)
     return env
+
+
+def _resync(store: Path, core: Path) -> Dict[str, int]:
+    """The core copy's grants brought in line with the store copy's grants."""
+    from mantle.core import grants
+    from mantle.core.store import Store
+    from mantle.db.lattice_api import open_database
+
+    db, core_store = open_database(str(store)), Store(str(core))
+    try:
+        return grants.resync(db, core_store)
+    finally:
+        core_store.close()
+        db.close()
 
 
 def stream_once(path: Path, chunk: int = 1 << 20):

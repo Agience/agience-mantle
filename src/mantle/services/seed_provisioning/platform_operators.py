@@ -220,14 +220,19 @@ def _search_context() -> Dict[str, Any]:
             "size": PLATFORM_SEARCH["size"], "rank": list(PLATFORM_SEARCH["rank"])}
 
 
-def _context(op: Dict[str, Any]) -> Dict[str, Any]:
+def arguments_of(op: Dict[str, Any]) -> Dict[str, str]:
+    """How the operator's inputs become its tool's arguments: its own mapping, else each input
+    passed on under its own name when given."""
     props = (op["input_schema"] or {}).get("properties") or {}
+    return op.get("arguments") or {name: f"$.body.params.{name}?" for name in props}
+
+
+def _context(op: Dict[str, Any]) -> Dict[str, Any]:
     context = {
         "content_type": OPERATOR_CT, "title": op["title"], "description": op["description"],
         "platform": True,
         "input_schema": op["input_schema"],
-        "operator": {"server": op["server"], "tool": op["tool"],
-                     "arguments": op.get("arguments") or {name: f"$.body.params.{name}?" for name in props}},
+        "operator": {"server": op["server"], "tool": op["tool"], "arguments": arguments_of(op)},
     }
     if op.get("definition"):
         # The operator definition it runs, by id; the definition is an artifact in this collection.

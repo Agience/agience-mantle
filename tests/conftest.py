@@ -95,6 +95,14 @@ def _no_core_left_open():
 
 
 @pytest.fixture(autouse=True)
+def _no_body_held_back():
+    """Each test reads bodies with nothing held back from an earlier one (`doc_boundary._unopened`):
+    a store one test could not open is not the store the next test reads."""
+    from mantle.db import doc_boundary
+    doc_boundary._unopened.clear()
+
+
+@pytest.fixture(autouse=True)
 def _no_inbox_made_unasked(monkeypatch):
     """The core makes a person's Inbox on their first request (`core.router.with_inbox`). Tests of
     anything else list exactly what they made, so it is off here; the test of the Inbox itself
@@ -356,13 +364,21 @@ READABLE_TYPES = {ct: {"content_type": ct, "readable_context": True} for ct in (
     "application/vnd.agience.subscription+json",
 )}
 
+#: The types whose artifacts release a secret, each naming the persona that uses it, as the
+#: personas publish them.
+SECRET_CARD_TYPES = {ct: {"content_type": ct, "secrets_used_by": persona} for ct, persona in (
+    ("application/vnd.agience.llm-connection+json", "lumen"),
+    ("application/vnd.agience.authorizer+json", "iris"),
+    ("application/vnd.agience.mcp-server+json", "iris"),
+)}
+
 
 @pytest.fixture(autouse=True)
 def _no_published_types():
-    """A test starts with only the readable platform types published, so every other type reads
+    """A test starts with only the platform types above published, so every other type reads
     the default offer."""
     from mantle.services import type_offers
-    type_offers.set_definitions(dict(READABLE_TYPES))
+    type_offers.set_definitions({**READABLE_TYPES, **SECRET_CARD_TYPES})
     yield
     type_offers.set_definitions({})
 

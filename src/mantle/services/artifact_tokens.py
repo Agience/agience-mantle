@@ -112,7 +112,7 @@ def resolve(store_db: Any, token: str) -> Optional[Tuple[Dict[str, Any], Dict[st
 
 def auth_of(store_db: Any, token: str):
     """The `AuthContext` a live token authenticates as, or None."""
-    from mantle.services.dependencies import AGENT_SCOPE, JOB_REACH_ACTIONS, AuthContext
+    from mantle.services.dependencies import AGENT_SCOPE, AuthContext
     found = resolve(store_db, token)
     if found is None:
         return None
@@ -121,8 +121,9 @@ def auth_of(store_db: Any, token: str):
     if not person:
         return None
     reach = tuple(str(i) for i in (ctx.get(rule["reach"]) or [])) if rule.get("reach") else ()
-    actions = (frozenset(ctx.get(rule["actions"]) or []) & JOB_REACH_ACTIONS
-               if rule.get("actions") else frozenset())
+    # The actions the Key names (checked against the vocabulary when it was made), each conducted
+    # only as far as the person holds it at every check.
+    actions = frozenset(ctx.get(rule["actions"]) or []) if rule.get("actions") else frozenset()
     actor = str(ctx.get(rule["acts"]) or "") if rule.get("acts") else ""
     return AuthContext(
         principal_id=person, principal_type="user", user_id=person,
@@ -133,4 +134,49 @@ def auth_of(store_db: Any, token: str):
     )
 
 
-__all__ = ["TOKEN_SHAPE", "auth_of", "looks_like", "resolve"]
+def context_of(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """``doc``'s context as a dict."""
+    return _ctx(doc)
+
+
+def current_document(store_db: Any, root_id: str) -> Optional[Dict[str, Any]]:
+    """``root_id``'s current document from the store that holds it, the core when this store has
+    never held it; None when it is archived or gone."""
+    if not store_db.artifacts.versions_of(root_id):
+        return _core_doc(root_id)
+    return _current(store_db, root_id)
+
+
+def seal_sender(person: str, address: str) -> str:
+    """``address`` sealed to ``person`` (`content_crypto.encrypt_content`), as a rule's ``sender``
+    field keeps it: only the server opens it, and a reader of the artifact sees ciphertext."""
+    import base64
+    from mantle.services.content_crypto import encrypt_content
+    return base64.b64encode(encrypt_content(person, address.encode("utf-8"))).decode("ascii")
+
+
+def sender_of(store_db: Any, auth: Any) -> Optional[str]:
+    """The verified address an invite sent with ``auth``'s token names its sender by: the one its
+    rule's ``sender`` field kept when the person made it, else None."""
+    import base64
+    from mantle.services import type_offers
+    from mantle.services.content_crypto import decrypt_content
+    root_id = str(getattr(auth, "token_artifact", None) or "")
+    person = str(getattr(auth, "user_id", None) or "")
+    if not root_id or not person:
+        return None
+    doc = current_document(store_db, root_id)
+    if doc is None:
+        return None
+    ctx = _ctx(doc)
+    found = type_offers.token_rule(doc.get("content_type") or ctx.get("content_type") or "")
+    sealed = ctx.get(found[1].get("sender") or "") if found else None
+    if not isinstance(sealed, str) or not sealed:
+        return None
+    try:
+        return decrypt_content(person, base64.b64decode(sealed), require_encrypted=True).decode("utf-8")
+    except Exception:  # noqa: BLE001 - an address that does not open is no address
+        return None
+
+
+__all__ = ["TOKEN_SHAPE", "auth_of", "looks_like", "resolve", "sender_of"]

@@ -43,12 +43,12 @@ def test_the_report_counts_a_core_s_versions_and_the_files_beside_it(tmp_path, c
     assert "private note" not in capsys.readouterr().out
 
 
-def test_the_report_breaks_down_a_lattice_and_its_event_log(tmp_path, capsys):
+def test_the_report_breaks_down_a_lattice_and_its_kept_events(tmp_path, capsys):
     import sqlite3
     conn = sqlite3.connect(str(tmp_path / "lattice.db"))
     conn.execute("CREATE TABLE vertex (id TEXT PRIMARY KEY, ct TEXT, content_ref TEXT, "
                  "root_id TEXT, doc TEXT)")
-    conn.execute("CREATE TABLE event_log (name TEXT, ts REAL, payload TEXT)")
+    conn.execute("CREATE TABLE kept_event (name TEXT, ts REAL, payload TEXT)")
     secret = "a private note nobody else reads"
     rows = [("v1", "text/plain", None, "r", {"state": "archived", "content": secret}),
             ("v2", "text/plain", None, "r", {"state": "archived", "content": secret,
@@ -57,7 +57,7 @@ def test_the_report_breaks_down_a_lattice_and_its_event_log(tmp_path, capsys):
             ("g1", "application/vnd.agience.grant+json", None, "g1", {"state": "active"})]
     for i, ct, ref, root, doc in rows:
         conn.execute("INSERT INTO vertex VALUES (?, ?, ?, ?, ?)", (i, ct, ref, root, json.dumps(doc)))
-    conn.executemany("INSERT INTO event_log VALUES (?, ?, ?)",
+    conn.executemany("INSERT INTO kept_event VALUES (?, ?, ?)",
                      [("artifact.updated", 0.0, secret), ("artifact.updated", 86400.0, secret)])
     conn.commit()
     conn.close()

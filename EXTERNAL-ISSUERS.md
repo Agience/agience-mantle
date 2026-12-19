@@ -83,6 +83,34 @@ issuer:
 - Refresh: the client refreshes with the issuer (a refresh token, or a new authorization code
   flow with PKCE) and sends the new access token. Nothing about refresh reaches the node.
 
+## Signing in from a command line
+
+`mantle-login` gets a person their own token from the issuer, signed in in their own browser, as a
+native app signs in (RFC 8252). It reads the issuer the node names (its
+`/.well-known/oauth-protected-resource`), then the issuer's discovery document, opens the issuer's
+sign-in page, and takes the code the issuer sends back to `http://127.0.0.1:53134/callback`,
+bound to it by PKCE:
+
+```bash
+mantle-login --url https://mantle.example --client-id CLIENT_ID
+# Sign in at https://idp.example.com/authorize?...
+```
+
+`CLIENT_ID` is the public client the issuer registered for this command with that callback
+(`MANTLE_LOGIN_CLIENT_ID` sets it once; Agience's own Origin lists `agience-cli`, the default).
+`--port` names another callback port. On a machine with no browser, open the printed address on one
+that has it, with the port forwarded (`ssh -L 53134:127.0.0.1:53134 HOST`). Add `--audience` when
+the issuer mints for an API by an `audience` parameter, and ask for `offline_access` (in the
+default scope) so a refresh token comes back.
+
+The token and its refresh token are kept owner-only in `~/.agience/logins/`, one file per node.
+`mantle-import --url URL` uses it when given no token, and refreshes it a minute before it expires.
+For an HTTP MCP client, or anything else that takes a bearer token:
+
+```bash
+TOKEN=$(mantle-login --url https://mantle.example --print)
+```
+
 ## Delegation (RFC 8693)
 
 A client that acts for a person exchanges the person's token at the issuer (RFC 8693 token

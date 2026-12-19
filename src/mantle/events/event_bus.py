@@ -18,9 +18,9 @@ the overflow (see *Backpressure* below) and is told how much it lost. This is th
 a UI: a dropped intermediate state is invisible once the next one arrives, and a stalled browser
 tab must never be able to stall the writer.
 
-**Durable — at-least-once, cursor and ack.** :class:`EventLog` +
-:mod:`mantle.entities.subscription`. Events are appended to a per-store append-only log ordered by
-`(origin, seq)`; a subscriber reads forward from a cursor and advances it only after it has taken
+**Durable — at-least-once, cursor and ack.** the installed feed
+(`mantle.events.row_feed.RowFeed`) + :mod:`mantle.entities.subscription`. The feed is the store's
+rows in `(origin, seq)` order; a subscriber reads forward from a cursor and advances it only after it has taken
 responsibility for what it read. A disconnect resumes exactly where the cursor stands, so nothing
 between disconnect and reconnect is lost. Redelivery is possible and expected — a consumer that
 crashes after acting but before acking sees the event again — so durable consumers must be
@@ -93,7 +93,6 @@ import fnmatch
 import json
 import logging
 import os
-import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -109,7 +108,7 @@ __all__ = [
     "set_event_loop", "subscribe_filtered", "subscribe_live", "unsubscribe_filtered",
     "publish_event", "publish_event_sync", "emit_artifact_event_sync",
     "visibility_mask", "may_see", "containers_of", "set_container_resolver",
-    "Cursor", "EventLog", "set_event_log", "event_log", "EVENT_LOG_DDL",
+    "Cursor", "Batch", "set_event_log", "event_log",
     "set_backplane", "backplane", "deliver_from_backplane",
     "DELIVERY_LIVE", "DELIVERY_DURABLE",
     "FEED_BODY_FIELDS", "redacted_artifact", "redact_content",
@@ -136,8 +135,8 @@ DEFAULT_QUEUE_MAX = int(os.getenv("MANTLE_EVENTS_QUEUE_MAX") or 1000)
 #: Storage gets ciphertext: `db.doc_boundary.encrypt_artifact_content` envelope-encrypts an
 #: artifact's inline body on the way into the store, and `decrypt_artifact_content` is the one
 #: read chokepoint that opens it, under key custody. An event is neither of those. It travels to
-#: every subscriber the filter selects, and — where a durable log is installed — into an
-#: `event_log` row that no ACL covers, in the same file whose `artifacts.content` column is
+#: every subscriber the filter selects, and — for a core write's event — into a `kept_event`
+#: row that no ACL covers, in the same file whose `artifacts.content` column is
 #: encrypted. A body on that path is a body outside both controls.
 #:
 #: So the feed says *what changed*, and a subscriber that needs the bytes reads them back through
@@ -247,8 +246,8 @@ class Event:
     `artifact.invoke.completed`). `payload` is the free-form JSON body. The other fields are used
     for server-side filter evaluation and for the ACL check the delivery side performs.
 
-    `origin` / `seq` are the durable log's proper-time coordinates, stamped by :meth:`EventLog.append`
-    and absent on an event that was never logged. They carry the same meaning as the lattice's
+    `origin` / `seq` are the durable log's proper-time coordinates, read from its row (or its
+    `kept_event` row, `row_feed.KeptLog.append`) and absent on an event that was never logged. They carry the same meaning as the lattice's
     `(_origin, _seq)`: `origin` is the authoring observer and `seq` is that observer's monotonic,
     gap-free proper time, so `seq > cursor` is a correct resume with no tie-breaking.
     """
@@ -547,7 +546,7 @@ _filtered_subscribers: list[LiveSubscription] = []
 
 _loop: Optional[asyncio.AbstractEventLoop] = None
 
-_log: Optional["EventLog"] = None
+_log: Optional[Any] = None
 
 _backplane: Optional[Any] = None
 
@@ -731,8 +730,12 @@ def emit_artifact_event_sync(
     actor_id: Optional[str] = None,
     subscribers: Tuple[str, ...] = (),
     conn: Any = None,
+    origin: Optional[str] = None,
+    seq: Optional[int] = None,
 ) -> None:
-    """Convenience helper for service-layer and write-path code.
+    """Convenience helper for service-layer and write-path code. `origin` and `seq` are the
+    `(_origin, _seq)` of the row the event announces, its place on the durable feed
+    (`row_feed`); an event with none is delivered live and moves no reader's cursor.
 
     Constructs an `Event` with extracted artifact_id / content_type and publishes it through the
     thread-safe path, or, given the `conn` whose open write it announces, in that write
@@ -749,6 +752,8 @@ def emit_artifact_event_sync(
         content_type=content_type,
         actor_id=actor_id,
         subscribers=tuple(subscribers),
+        origin=origin,
+        seq=seq,
     )
     if conn is not None:
         publish_event_in(conn, event)
@@ -845,33 +850,6 @@ def deliver_from_backplane(wire: Mapping[str, Any]) -> None:
 # The durable log — proper-time ordering, borrowed in shape from the lattice
 # ---------------------------------------------------------------------------
 
-#: The table the log needs. Kept here as a constant, and created by `EventLog` with
-#: `IF NOT EXISTS`, so the log works against a store whose schema module has not adopted it yet.
-#:
-#: The shape is the lattice's: `(_origin, _seq)` primary key, `_origin` the authoring observer and
-#: `_seq` its monotonic proper time. `WITHOUT ROWID` because the primary key IS the access path —
-#: every read is a range scan over one origin's ordered seqs, and a second b-tree keyed on a rowid
-#: nobody queries would be pure write amplification on the hottest write in the system.
-EVENT_LOG_DDL = """
-CREATE TABLE IF NOT EXISTS event_log (
-    _origin      TEXT    NOT NULL,
-    _seq         INTEGER NOT NULL,
-    event_id     TEXT    NOT NULL,
-    name         TEXT    NOT NULL,
-    ts           REAL    NOT NULL,
-    container_id TEXT,
-    artifact_id  TEXT,
-    content_type TEXT,
-    actor_id     TEXT,
-    containers   TEXT,
-    payload      TEXT    NOT NULL,
-    PRIMARY KEY (_origin, _seq)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS ix_event_log_name      ON event_log(name, _origin, _seq);
-CREATE INDEX IF NOT EXISTS ix_event_log_container ON event_log(container_id, _origin, _seq);
-"""
-
-
 @dataclass(frozen=True)
 class Cursor:
     """A durable subscriber's position: the last `_seq` it has taken responsibility for, per origin.
@@ -949,193 +927,16 @@ class Batch(list):
         self.rows = rows
 
 
-class EventLog:
-    """The append-only change log, ordered by `(origin, seq)` — the durable half of the bus.
-
-    **Why its own counter rather than `seq.SeqAllocator`.** The lattice's allocator is shared by
-    `vertex` and `edge` and underwrites an exact accounting identity —
-    `live_rows + vacated == last_seq` — which is how a row lost outside the write path is detected
-    at all. Drawing event seqs from it would inflate `last_seq` by rows that live in neither table,
-    so every store would report `unaccounted > 0` and the loss detector would be permanently
-    saturated. The log therefore takes the *shape and the discipline* of proper time — per-origin,
-    monotonic, allocated inside the writing transaction so a rollback consumes none — with a
-    counter of its own, derived from `MAX(_seq)` within the write lock.
-
-    **The log is a replication of the feed, not the system of record.** The artifacts are. An
-    append that fails is logged and counted and never propagated into the write path, because the
-    persistence boundary's contract is that a failed emit does not break a write. What a lost log
-    row costs is a durable subscriber's ability to learn about that one change by cursor; it can
-    still see the artifact, because the artifact is what was actually written.
-    """
-
-    def __init__(self, conn: Any, origin: str, *, ensure: bool = True):
-        self.conn = conn
-        self.origin = str(origin)
-        self._lock = threading.Lock()
-        self.appended = 0
-        self.failed = 0
-        if ensure:
-            self.ensure_schema()
-
-    def ensure_schema(self) -> None:
-        """Create the table if the store's schema module has not. Defensive on purpose: the log
-        must work against a store file that predates it, and `IF NOT EXISTS` makes adopting the
-        DDL centrally a no-op rather than a conflict."""
-        with self.conn.write() as cur:
-            for statement in EVENT_LOG_DDL.strip().split(";"):
-                if statement.strip():
-                    cur.execute(statement)
-
-    # -- append ------------------------------------------------------------------------
-
-    def append(self, event: Event) -> Optional[Cursor]:
-        """Append one event and stamp its `(origin, seq)` onto it. Returns the new head, or `None`
-        if the append failed.
-
-        Allocation and insert share one transaction, so a rolled-back append consumes no proper
-        time and the next one reissues the same seq — the gap-freeness the cursor arithmetic rests
-        on. The store's write lock serializes allocation; the log's own lock is taken inside it, so
-        a caller already inside a write (an emit from a store method) and one outside it take the
-        two locks in the same order and cannot deadlock each other.
-        """
-        try:
-            with self.conn.write() as cur, self._lock:
-                row = cur.execute(
-                    "SELECT _seq FROM event_log WHERE _origin = ? "
-                    "ORDER BY _origin DESC, _seq DESC LIMIT 1", (self.origin,)).fetchone()
-                seq = (int(row[0]) if row is not None else 0) + 1
-                cur.execute(
-                    "INSERT INTO event_log(_origin, _seq, event_id, name, ts, container_id, "
-                    "artifact_id, content_type, actor_id, containers, payload) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (self.origin, seq, event.event_id, event.name, float(event.ts),
-                     event.container_id, event.artifact_id, event.content_type, event.actor_id,
-                     json.dumps(list(event.containers)),
-                     json.dumps(event.payload, default=str)))
-            event.origin = self.origin
-            event.seq = seq
-            self.appended += 1
-            return Cursor.of({self.origin: seq})
-        except Exception:
-            self.failed += 1
-            logger.error("durable event log append failed for %s — the write itself stands; a "
-                         "durable subscriber will not learn of this change by cursor",
-                         event.name, exc_info=True)
-            return None
-
-    # -- read --------------------------------------------------------------------------
-
-    def read_since(self, cursor: Any, *, event_filter: Optional[EventFilter] = None,
-                   limit: int = 500) -> "Batch":
-        """Events strictly after *cursor*, in `(origin, seq)` order, from at most *limit* rows.
-
-        Strictly after, so acking a cursor and resuming from it cannot redeliver the acked event —
-        the one redelivery at-least-once still permits is the one where the consumer never got to
-        ack. Filtering is applied after the read rather than pushed into SQL for the glob cases,
-        since `event_names` is fnmatch and SQL has no equivalent; the indexed columns still narrow
-        the scan.
-
-        So a page of rows can hold no event the filter keeps. The `Batch` says how far the read
-        went (`scanned`, `rows`): a reader resumes from `scanned`, and is caught up only when a read
-        looks at no rows at all, never merely when it returns no events.
-        """
-        cur = Cursor.parse(cursor)
-        marks = cur.to_dict()
-        clauses: List[str] = []
-        params: List[Any] = []
-        if marks:
-            placeholders = ",".join("?" for _ in marks)
-            clauses.append(f"_origin NOT IN ({placeholders})")
-            params.extend(marks.keys())
-            for origin, seq in marks.items():
-                clauses.append("(_origin = ? AND _seq > ?)")
-                params.extend((origin, int(seq)))
-        where = (" WHERE " + " OR ".join(clauses)) if clauses else ""
-        sql = ("SELECT _origin, _seq, event_id, name, ts, container_id, artifact_id, "
-               "content_type, actor_id, containers, payload FROM event_log"
-               f"{where} ORDER BY _origin, _seq LIMIT ?")
-        rows = self.conn.read().execute(sql, (*params, max(1, int(limit)))).fetchall()
-
-        out = Batch(scanned=cur, rows=len(rows))
-        for row in rows:
-            out.scanned = out.scanned.advanced(str(row[0]), int(row[1]))
-            event = self._row_to_event(row)
-            if event_filter is not None and not event_filter.matches(event):
-                continue
-            out.append(event)
-        return out
-
-    def head(self) -> Cursor:
-        """The cursor a subscriber would hold if it had already read everything."""
-        rows = self.conn.read().execute(
-            "SELECT _origin, MAX(_seq) FROM event_log GROUP BY _origin").fetchall()
-        return Cursor.of({str(r[0]): int(r[1]) for r in rows if r[1] is not None})
-
-    @staticmethod
-    def _row_to_event(row: Any) -> Event:
-        try:
-            payload = json.loads(row[10])
-        except Exception:
-            payload = {}
-        # A replayed row is held to the rule a published one is (`redact_content`).
-        payload = redact_content(payload)
-        try:
-            containers = tuple(json.loads(row[9] or "[]"))
-        except Exception:
-            containers = ()
-        return Event(
-            name=row[3], payload=payload if isinstance(payload, dict) else {},
-            container_id=row[5], artifact_id=row[6], content_type=row[7], actor_id=row[8],
-            ts=float(row[4]), event_id=row[2],
-            containers=tuple(str(c) for c in containers),
-            origin=str(row[0]), seq=int(row[1]),
-        )
-
-    # -- retention ---------------------------------------------------------------------
-
-    def prune(self, *, keep_last: int) -> int:
-        """Drop all but the most recent *keep_last* events per origin. Returns rows removed.
-
-        Uncalled by default, and deliberately so: retention is an operator's fact about their disk
-        and their slowest consumer, not a constant this module can know. Trimming past a live
-        subscriber's cursor turns at-least-once into at-most-once for that subscriber, which is why
-        this is a call an operator makes rather than a default that makes it for them.
-        """
-        removed = 0
-        with self.conn.write() as cur, self._lock:
-            for row in cur.execute("SELECT DISTINCT _origin FROM event_log").fetchall():
-                origin = str(row[0])
-                keep = cur.execute(
-                    "SELECT _seq FROM event_log WHERE _origin = ? "
-                    "ORDER BY _seq DESC LIMIT 1 OFFSET ?",
-                    (origin, max(0, int(keep_last)) - 1 if keep_last > 0 else 0)).fetchone()
-                if keep is None:
-                    continue
-                result = cur.execute("DELETE FROM event_log WHERE _origin = ? AND _seq < ?",
-                                     (origin, int(keep[0])))
-                removed += int(result.rowcount or 0)
-        return removed
-
-
-def set_event_log(log: Optional["EventLog"]) -> None:
-    """Install (or clear) the durable log. `None` means live-only, which is a legal configuration:
+def set_event_log(log: Optional[Any]) -> None:
+    """Install (or clear) the durable feed (`row_feed.RowFeed`). `None` means live-only, which is a legal configuration:
     the in-process bus is complete without it, exactly as it is without a back-plane."""
     global _log
     _log = log
 
 
-def event_log() -> Optional["EventLog"]:
-    """The installed durable log, or `None`."""
+def event_log() -> Optional[Any]:
+    """The installed durable feed, or `None`."""
     return _log
-
-
-def open_event_log(db: Any) -> "EventLog":
-    """Build the log for a `LatticeDatabase`, taking its connection and its origin.
-
-    The origin is the store's, not a fresh one: the log is that observer's account of what it did,
-    so its proper time belongs on the same axis the store's own writes are stamped with.
-    """
-    return EventLog(db.conn, getattr(db, "origin", None) or "mantle")
 
 
 def _append_to_log(event: Event) -> None:

@@ -60,8 +60,8 @@ async def test_one_call_moves_each_person_s_nodes_and_files(db, tmp_path, monkey
     core.store.close()
 
 
-async def test_a_file_that_does_not_open_fails_the_call_and_names_its_person(db, tmp_path,  # noqa: F811
-                                                                             monkeypatch, capsys):
+async def test_a_file_that_does_not_open_is_named_and_the_call_reads_the_same_each_run(  # noqa: F811
+        db, tmp_path, monkeypatch, capsys):
     _, broken = _old_store_files(monkeypatch)
     await _home_with_a_file(db, ANN, b"fine")
     _, lost = await _home_with_a_file(db, BOB, b"lost")
@@ -72,12 +72,89 @@ async def test_a_file_that_does_not_open_fails_the_call_and_names_its_person(db,
     monkeypatch.setattr(migration, "_start", lambda: db)
     monkeypatch.setattr("mantle.core.router.get_core", lambda: core)
 
-    assert migration.main(["--all"]) == 1
-    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.strip()]
-    per = {x["person"]: x for x in lines if "person" in x}
-    assert per[ANN]["ok"] is True and per[BOB]["unopened_files"] == 1
-    total = lines[-1]["total"]
-    assert (total["ok"], total["unopened_files"], total["not_ok"]) == (False, 1, [BOB])
+    for run in ("first", "second"):
+        assert migration.main(["--all"]) == 0, run
+        lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.strip()]
+        per = {x["person"]: x for x in lines if "person" in x}
+        assert per[ANN]["ok"] is True and per[BOB]["unopened_files"] == 1, run
+        assert list(per[BOB]["unopened_files_why"]) == [lost], run
+        total = lines[-1]["total"]
+        assert (total["ok"], total["unopened_files"], total["not_ok"]) == (True, 1, []), run
+    assert list(core.store.unopened_files()) == [lost]
+    core.store.close()
+
+
+async def test_a_file_whose_bytes_this_node_cannot_reach_is_left_and_the_run_is_ok(db, tmp_path,  # noqa: F811
+                                                                                   monkeypatch):
+    # A restored copy holds the data but not the object store its files live in.
+    import mantle.services.content_service as cs
+    held, _ = _old_store_files(monkeypatch)
+    _, far = await _home_with_a_file(db, BOB, b"far away")
+    gone = _ref(db, far)
+    get = cs.get_bytes_decrypted
+
+    def unreachable(content_key, owner_id, *, cas_ref=None, **kw):
+        if cas_ref == gone:
+            raise cs.ContentStoreUnavailable("not in this node's local content tier and no object-store address")
+        return get(content_key, owner_id, cas_ref=cas_ref, **kw)
+    monkeypatch.setattr(cs, "get_bytes_decrypted", unreachable)
+    secret = os.urandom(32)
+    core = Core(Store(str(tmp_path / "core.db")), lambda: secret, blobs=lambda: _Tier())
+    rep = migration.migrate_all(db, core)[BOB]
+    assert rep.ok and rep.files_left == 1 and rep.unopened_files == [], rep.as_dict()
+    assert core.store.node(far) is not None and not core.store.node(far).content_ref
+    core.store.close()
+
+
+@pytest.mark.parametrize("why, left", [("no key here", True), ("no bytes here", True), ("no grant here", True),
+                                       ("broken envelope", False), ("opens here", None)])
+async def test_a_node_sealed_under_a_key_this_node_lacks_is_left_and_any_other_stays_a_failure(
+        db, tmp_path, monkeypatch, why, left):  # noqa: F811
+    # A restored copy holds the data but not the keys its bodies are sealed under, nor the object
+    # store a body kept as bytes lives in.
+    from mantle.db import doc_boundary, lattice_api
+    from mantle.search.mantle.custody import MasterKeyMissing
+    from mantle.services.content_service import ContentStoreUnavailable
+    from mantle.db.doc_boundary import ContentDecryptionError
+    from mantle.search.mantle.oracle import GrantDenied
+    _old_store_files(monkeypatch)
+    home, _ = await _home_with_a_file(db, BOB, b"photo")
+    listed, opened = lattice_api.decrypt_listed, doc_boundary.decrypt_artifact_content
+
+    def sealed(d):
+        if d.get("id") == home:
+            d["content_encrypted"] = True
+            return
+        listed(d)
+
+    def strict(d, strict=True):
+        if d.get("id") == home and why == "opens here":
+            # The list read left it sealed; the single read opens it (B-8991).
+            d["content"], d["content_encrypted"] = "photo", False
+            return
+        if d.get("id") == home:
+            cause = {"no key here": MasterKeyMissing("no master key"),
+                     "no bytes here": ContentStoreUnavailable("not in this node's local content tier"),
+                     # A linked node the person holds no read grant on (B-8991, the copy's last four).
+                     "no grant here": GrantDenied("holds no 'read' grant reaching it"),
+                     }.get(why, ValueError("bad tag"))
+            # The read wraps what it met, as _decrypt_body does under strict (B-8991).
+            raise ContentDecryptionError("could not be read") from cause
+        return opened(d, strict=strict)
+    monkeypatch.setattr(lattice_api, "decrypt_listed", sealed)
+    monkeypatch.setattr(doc_boundary, "decrypt_artifact_content", strict)
+    secret = os.urandom(32)
+    core = Core(Store(str(tmp_path / "core.db")), lambda: secret, blobs=lambda: _Tier())
+    rep = migration.migrate_all(db, core)[BOB]
+    if left is None:
+        assert (rep.nodes_left, rep.unopened) == ([], []), rep.as_dict()
+        assert rep.ok and core.store.node(home) is not None, rep.as_dict()
+    else:
+        assert (rep.nodes_left, rep.unopened) == (([home], []) if left else ([], [home])), rep.as_dict()
+        assert rep.ok is left, rep.as_dict()
+        # The report names why a node did not open, down its read's cause chain (B-8991).
+        assert rep.as_dict()["unopened_why"] == ({} if left else {
+            home: "ContentDecryptionError: could not be read <- ValueError: bad tag"}), rep.as_dict()
     core.store.close()
 
 

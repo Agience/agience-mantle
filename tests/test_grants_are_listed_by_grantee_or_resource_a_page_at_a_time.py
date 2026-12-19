@@ -98,3 +98,45 @@ async def test_a_list_names_one_of_resource_or_grantee(db):
         with pytest.raises(HTTPException) as refused:
             await _list(db, USER, **query)
         assert refused.value.status_code == 400
+
+
+async def test_a_person_lists_what_is_shared_with_them_directly_and_through_a_group(db):
+    """B-9027: OTHER is granted one workspace directly and another through a provider group its
+    token states. OTHER naming themselves as grantee lists both, newest first, with who granted
+    each, and not the grant OTHER made on its own workspace. `list_grants` with no resource gives
+    the same list over MCP."""
+    import time as _time
+    from unittest.mock import MagicMock
+
+    from mantle.db import group_claims
+    from mantle.routers import mcp_router
+
+    tenant = "https://idp.test"
+    group = group_claims.group_id(tenant, "engineering")
+    with acting_as(USER, principal_type="user"):
+        direct = ws.create_container(db, USER, content_type=WORKSPACE_CT, name="Direct").id
+        via_group = ws.create_container(db, USER, content_type=WORKSPACE_CT, name="Team").id
+        first = await grants.create_grant_endpoint(
+            body=grants.CreateGrantRequest(resource_id=direct, grantee_type="user",
+                                           grantee_id=OTHER, can_read=True),
+            auth=_auth(USER), store_db=db)
+        second = await grants.create_grant_endpoint(
+            body=grants.CreateGrantRequest(resource_id=via_group, grantee_type="group",
+                                           grantee_id="engineering", group_authority=tenant,
+                                           can_read=True),
+            auth=_auth(USER), store_db=db)
+    with acting_as(OTHER, principal_type="user"):
+        ws.create_container(db, OTHER, content_type=WORKSPACE_CT, name="Mine")
+    group_claims.record(OTHER, [group], _time.time() + 3600)
+    try:
+        listed = await _list(db, OTHER, grantee=OTHER)
+        assert [g["id"] for g in listed] == [second["id"], first["id"]], "newest first"
+        assert {g["resource_id"] for g in listed} == {direct, via_group}
+        assert {g["granted_by"] for g in listed} == {USER}
+
+        with acting_as(OTHER, principal_type="user"):
+            over_mcp = await mcp_router._call_tool("list_grants", {}, auth=_auth(OTHER), store_db=db,
+                                                  request=MagicMock())
+        assert [g["id"] for g in over_mcp] == [second["id"], first["id"]]
+    finally:
+        group_claims.clear()

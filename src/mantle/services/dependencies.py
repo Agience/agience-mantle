@@ -467,7 +467,8 @@ def _validate_aud_for_principal(payload: dict) -> None:
         # A person's Origin token is taken only addressed to Mantle (review 23, H1): the web app
         # gets that one in the person's Origin session, and it mints nothing. One addressed to
         # Origin is what Origin exchanges, and Mantle never holds it.
-        if payload.get("iss") == config.AUTHORITY_ISSUER:
+        if payload.get("iss") == config.AUTHORITY_ISSUER or get_oidc_verifier().is_upstream(
+                payload.get("iss")):
             if aud != "mantle":
                 raise HTTPException(status_code=401, detail="a person's token is taken here "
                                     "only addressed to Mantle")
@@ -597,6 +598,10 @@ NARROWED_SCOPE_ROUTES = {
     "persona:sage": (_PLATFORM_OPERATORS,),
     "persona:seraph": (_PLATFORM_OPERATORS,),
     "persona:crystal": (_PLATFORM_OPERATORS,),
+    # A native client's sign-in Origin narrows to Mantle (`NARROW_CLIENTS` there, mantle-login's):
+    # the owner's home node, enrolled and dialled on their own sign-in, and nothing else.
+    "mantle:home": (("POST", re.compile(r"^/keys/home-enrol/?$")),
+                    *((m, re.compile(r"^/mesh/plane/.+$")) for m in ("GET", "HEAD", "PUT"))),
 }
 
 _GET_ID = ("GET", re.compile(rf"^/artifacts/{_ID}/?$"))
@@ -606,8 +611,8 @@ _GET_CONTENT = ("GET", re.compile(rf"^/artifacts/{_ID}/content/?$"))
 _GET_CONTENT_URL = ("GET", re.compile(rf"^/artifacts/{_ID}/content-url/?$"))
 _USE = ("POST", re.compile(rf"^/artifacts/{_ID}/use/?$"))
 _OP = ("POST", re.compile(rf"^/artifacts/{_ID}/op/[^/]+/?$"))
-#: A collection's queue (`services/work_queue`): claim from it, renew and release a claim.
-_QUEUE = ("POST", re.compile(rf"^/artifacts/{_ID}/(claim|lease|release)/?$"))
+#: A collection's queue (`services/work_queue`): claim from it, renew, release and settle a claim.
+_QUEUE = ("POST", re.compile(rf"^/artifacts/{_ID}/(claim|lease|release|settle)/?$"))
 _CREATE = ("POST", re.compile(r"^/artifacts/?$"))
 _VISIBLE = ("GET", re.compile(r"^/artifacts/visible/?$"))
 _OPERATORS = ("GET", re.compile(r"^/artifacts/platform-operators/?$"))
@@ -860,14 +865,14 @@ def relay_core_allowed(auth: "AuthContext", *, create: Optional[dict] = None,
     if create is not None:
         ok = ok and (create.get("content_type") == RELAY_CONTENT_TYPE
                      and not create.get("parent") and not create.get("before")
-                     and create.get("content") is None
+                     and create.get("content") is None and not create.get("vectors")
                      and _relay_core_context(user, create.get("context")))
     if node is not None:
         ok = ok and (node.get("content_type") == RELAY_CONTENT_TYPE
                      and node.get("created_by") == user
                      and _relay_core_context(user, node.get("context")))
     if update is not None:
-        ok = ok and (update.get("content") is None
+        ok = ok and (update.get("content") is None and not update.get("vectors")
                      and _relay_core_context(user, update.get("context")))
     if not ok:
         raise HTTPException(status_code=403, detail="the relay host writes only the person's own "
@@ -984,7 +989,7 @@ JOB_SERVER_ROUTES = {"lumen": (_PATCH_ID, _EVENTS), "crystal": (_PATCH_ID, _CORE
 #: `_MY_ACCESS`: Crystal's gate asks it before running a timer's target (every
 #: firing failed "upstream 403 from /grants/my-access"). It answers through `check_access`, which
 #: holds the job to its reach, so it says yes only within what the grant reaches.
-#: `_QUEUE`: a claim asks `check_access` of the collection, a renewal or release of the item.
+#: `_QUEUE`: a claim asks `check_access` of the collection, a renewal, release or settle of the item.
 #: The core's routes for the same work (`core/router.py`), each held to the reach by the session's
 #: seeds (`reach_seeds`): a node read and written, its children and links read, a node made and
 #: filed or linked inside one. Crystal's client reads and writes the core, so without them every
@@ -995,8 +1000,9 @@ JOB_REACH_ROUTES = (_GET_ID, _PATCH_ID, _GET_CHILDREN, _GET_CONTENT, _CREATE, _U
                     _CORE_GET_ID, _CORE_PUT_ID, _CORE_GET_CHILDREN, _CORE_CREATE, _CORE_FILE,
                     _VISIBLE, _CORE_VISIBLE)
 
-#: The actions a timer's reach conducts: it reads, writes, adds and runs; it never deletes,
-#: evicts, shares or administers.
+#: The actions a reach conducts when its credential names none (a timer's): it reads, writes, adds
+#: and runs; it never deletes, evicts, shares or administers. A credential that names its actions (a
+#: Key's, an agent session's `reach_actions`) conducts those, and never more than its person holds.
 JOB_REACH_ACTIONS = frozenset({"create", "read", "update", "invoke", "add"})
 
 #: The scope of an agent session's delegation: the person's (`sub`), acted by the agent
@@ -1030,12 +1036,10 @@ def enforce_job_reach_routes(auth: "AuthContext", request: Optional[Request]) ->
 
 def reach_seeds(action: str, reach: tuple, actions: Optional[frozenset] = None,
                 by: Optional[dict] = None) -> frozenset:
-    """The ids of `reach` a credential's `action` starts from: none for an action a reach never
-    conducts (`JOB_REACH_ACTIONS`) or one `actions` leaves out, and of the rest those `by` lets
+    """The ids of `reach` a credential's `action` starts from: none for an action the credential's
+    `actions` leave out (`JOB_REACH_ACTIONS` when it names none), and of the rest those `by` lets
     conduct it. One rule for the current store and the core (`mantle.core.reach`)."""
-    if action not in JOB_REACH_ACTIONS or not reach:
-        return frozenset()
-    if actions is not None and action not in actions:
+    if not reach or action not in (JOB_REACH_ACTIONS if actions is None else actions):
         return frozenset()
     return frozenset(str(r) for r in reach if r and (by is None or action in by.get(r, ())))
 

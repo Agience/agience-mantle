@@ -8,6 +8,8 @@ Grouped by the question each group answers:
 
 - ``TestTheCutIsTaken`` — does the arm actually cut, and is the cut derived from the data?
 - ``TestTheCutIsSelectable`` — can an operator turn it off, and is off honest?
+- ``TestACallerThatNamesItsCountGetsIt`` — a recall that names its size or page gets the top of
+  the cosine order, that many; the cut decides only when the count is left to the recall.
 - ``TestTheCutNeverCostsTheAnswer`` — does a cut that cannot be taken degrade to the uncut set?
 - ``TestTheCutDoesNotDragPrismIn`` — does putting the cut on the path add an install requirement?
 - ``TestWhyNotTheFusedList`` — the reason the cut is here and not after RRF, measured.
@@ -133,6 +135,29 @@ class TestTheCutIsTaken:
             )))
         assert len(counts) > 1, f"the cut returned the same size every time: {counts}"
 
+
+
+class TestACallerThatNamesItsCountGetsIt:
+    """B-9035: the cut kept 1 to 8 of about 170 candidates on a corpus of similar
+    files and dropped the file cosine ranked 2nd, where the caller had asked for 20."""
+
+    def test_the_engine_returns_the_whole_scored_order_uncut_when_asked(self):
+        query, chunks = _topic_corpus()
+        engine = _seeded(CUT_BEACON, chunks)
+        cut = engine.search(query, [("owner-A", "col-1")], req())
+        whole = engine.search(query, [("owner-A", "col-1")], req(), cut=False)
+        assert len(cut) < len(whole) == len(chunks)
+        scores = [h.score for h in whole]
+        assert scores == sorted(scores, reverse=True), "cosine order"
+        assert [h.artifact_id for h in cut] == [h.artifact_id for h in whole
+                                                if h.artifact_id in {c.artifact_id for c in cut}]
+
+    def test_a_recall_that_names_its_size_or_page_is_not_cut(self):
+        from mantle.routers.artifacts_router import ArtifactRecallRequest, _cut_of
+        assert _cut_of(ArtifactRecallRequest(query_text="x")) is True
+        assert _cut_of(ArtifactRecallRequest(query_text="x", size=20)) is False
+        assert _cut_of(ArtifactRecallRequest(query_text="x", size=5)) is False
+        assert _cut_of(ArtifactRecallRequest(**{"query_text": "x", "from": 20})) is False
 
 
 class TestTheCutIsSelectable:

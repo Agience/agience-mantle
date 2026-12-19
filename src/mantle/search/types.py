@@ -46,11 +46,11 @@ ORDER_COVERAGE = "coverage"
 #: it.
 ORDER_REACH = "reach"
 
-#: Reciprocal rank fusion of the two rankings, asked for with ``sort="fused"``: the query's
-#: coverage order over what its terms matched, and the cosine order over everything the caller
-#: can read. Each hit's score is ``1/(k + lexical rank) + 1/(k + vector rank)``, a list it is
-#: absent from adding nothing. It needs no calibration between a count and a cosine, and it is
-#: comparable across the hits of one response and nothing else, like every other ordering.
+#: Both halves of a recall with terms and a vector: when the terms match anything the caller can
+#: read, the cosine order over everything the caller can read, then what only the terms matched,
+#: in coverage order; when they match nothing, nothing. A recall that sends both gets
+#: it, and ``sort="fused"`` asks for it by name. Each hit keeps its own arm's score (a cosine, or
+#: a coverage count for a hit only the terms matched) and says its place in each order.
 ORDER_FUSED = "fused"
 
 #: What ordered a result. Four values, because there are four things that can: a cosine, measured
@@ -90,6 +90,10 @@ class SearchQuery:
     # Pagination
     from_: int = 0
     size: int = 20
+    #: Whether the vector arm cuts its hits off their own spectrum (the beacon cut). A recall that
+    #: names its size or page turns it off: the caller asked for that many, and gets the top of
+    #: the cosine order (B-9035).
+    cut: bool = True
 
     # No `use_hybrid`: there is nothing for it to switch. The lexical arm NARROWS on every
     # recall and the semantic arm RANKS what survives, so neither is optional and neither is

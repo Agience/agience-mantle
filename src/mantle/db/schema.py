@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from datetime import datetime, timezone
 from typing import Callable, List, Tuple
 
@@ -110,7 +111,8 @@ VERTEX_DDL: List[str] = [
          _origin      TEXT,
          _seq         INTEGER,
          _leaf        INTEGER,
-         doc          TEXT
+         doc          TEXT,
+         cause        TEXT
        )""",
     "CREATE INDEX IF NOT EXISTS ix_v_ct     ON vertex(ct)",
     # A typed listing paged by cursor in id order seeks this from the cursor (`vertex.typed_page`).
@@ -240,7 +242,8 @@ EDGE_DDL: List[str] = [
          _origin    TEXT,
          _seq       INTEGER,
          _leaf      INTEGER,
-         props      TEXT
+         props      TEXT,
+         cause      TEXT
        )""",
     "CREATE INDEX IF NOT EXISTS ix_e_src    ON edge(src, label)",
     "CREATE INDEX IF NOT EXISTS ix_e_dst    ON edge(dst, label)",
@@ -250,14 +253,47 @@ EDGE_DDL: List[str] = [
     "CREATE INDEX IF NOT EXISTS ix_e_leaf   ON edge(_leaf)",
 ]
 
+# ── tombstones ───────────────────────────────────────────────────────────────
+# What an accounted delete leaves: the deleted row's identity at a fresh (_origin, _seq), as an
+# update leaves its new version, so a reader of the change feed by (_origin, _seq) sees which row
+# went. Held apart from `vertex` and `edge`, so no read of artifacts, edges, search or reach can
+# return one. One row per deleted vertex id or edge key; a second delete of the same id replaces it
+# (`seq.tombstone`). `kind` is 'vertex' or 'edge'; an edge's `id` is its `edge_key` in hex, with
+# its `src`, `dst` and `label`, and `is_origin` 1 for a creation edge: the member it made is deleted
+# at Origin, and the reach digest reads it so (`authority_ledger._gone_nodes`). A tombstone holds a
+# seq, so it counts as a live row in `live_rows + vacated == last_seq`. No content and no content
+# address.
+TOMBSTONE_DDL: List[str] = [
+    """CREATE TABLE IF NOT EXISTS tombstone (
+         kind       TEXT NOT NULL,
+         id         TEXT NOT NULL,
+         root_id    TEXT,
+         container  TEXT,
+         src        TEXT,
+         dst        TEXT,
+         label      TEXT,
+         _origin    TEXT NOT NULL,
+         _seq       INTEGER NOT NULL,
+         deleted_at REAL NOT NULL,
+         cause      TEXT,
+         is_origin  INTEGER NOT NULL DEFAULT 0,
+         parent_origin TEXT,
+         parent_seq    INTEGER,
+         PRIMARY KEY (kind, id)
+       )""",
+    "CREATE INDEX IF NOT EXISTS ix_t_origin ON tombstone(_origin, _seq)",
+]
+
 # ── bookkeeping ──────────────────────────────────────────────────────────────
 SUPPORT_DDL: List[str] = [
-    # Proper time. One row per observer.
-    #
+    # Proper time. One row per observer, and one per authority ledger cursor (`ledger:head`,
+    # `ledger:applied`, `ledger:catchup-*`; `reach_journal.cursor`), whose `head` is the hash of
+    # the entry it stands on, so the feed's chain is verified on from there.
     """CREATE TABLE IF NOT EXISTS seq_counter (
          origin   TEXT PRIMARY KEY,
          last_seq INTEGER NOT NULL,
-         is_local INTEGER NOT NULL DEFAULT 0
+         is_local INTEGER NOT NULL DEFAULT 0,
+         head     TEXT
        )""",
 
     # Every count this store can answer. Maintained incrementally, in the write
@@ -297,34 +333,9 @@ SUPPORT_DDL: List[str] = [
     # the counter-drift audit. `merkle.leaves` lives here: the store's operating
     # Merkle resolution (the derived `natural_leaves(corpus)`), recorded so every
     # `open_lattice` resolves the same value and `reshard()` can move it in one place.
-    # The authority's co-signature for each grant and containment edge it co-signed
-    # (`reach_journal`), keyed by the row: `grant:<id>`, `edge:<src> <dst>`. Local, never
-    # replicated, and not part of the merkle: it is evidence about a row, not a row.
-    """CREATE TABLE IF NOT EXISTS authority_receipt (
-         subject    TEXT PRIMARY KEY,
-         kind       TEXT NOT NULL,
-         seq        INTEGER,
-         entry_hash TEXT,
-         signature  TEXT,
-         kid        TEXT
-       )""",
 
     # A widening of reach that arrived from a peer under threshold custody, held unwritten until a
     # person here accepts it (`services.held_reach`). Local, never replicated.
-    # A withdrawal of a co-signed entry the authority did not take (`reach_journal.compensate`),
-    # retried before the next change to reach and at startup. Local, never replicated.
-    """CREATE TABLE IF NOT EXISTS authority_compensation_due (
-         seq       INTEGER PRIMARY KEY,
-         entry     TEXT NOT NULL,
-         failed_at TEXT DEFAULT CURRENT_TIMESTAMP
-       )""",
-
-    # Co-signed entries whose writes committed and that the authority has not yet heard so
-    # (`reach_journal.confirm`). Local, never replicated.
-    """CREATE TABLE IF NOT EXISTS authority_confirm_due (
-         seq INTEGER PRIMARY KEY
-       )""",
-
     """CREATE TABLE IF NOT EXISTS held_reach_change (
          id            INTEGER PRIMARY KEY AUTOINCREMENT,
          kind          TEXT NOT NULL,
@@ -598,6 +609,30 @@ def build_grant_reach(conn: sqlite3.Connection) -> int:
     return int(cur.rowcount or 0)
 
 
+#: The table older stores kept the authority's receipts in, before each rode on the row it signs
+#: (`reach_journal.put_receipt`); the schema steps read it once and the last drops it.
+AUTHORITY_RECEIPT_DDL = """CREATE TABLE IF NOT EXISTS authority_receipt (
+         subject    TEXT PRIMARY KEY,
+         kind       TEXT NOT NULL,
+         seq        INTEGER,
+         entry_hash TEXT,
+         signature  TEXT,
+         kid        TEXT
+       )"""
+
+
+def _has_table(cur, name: str) -> bool:
+    return cur.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                       (name,)).fetchone() is not None
+
+
+def _drop_authority_due(conn: sqlite3.Connection) -> None:
+    """Drop the tables that held owed confirmations and withdrawals: `reach_journal.reconcile` reads
+    them back from Origin's list of this service's unconfirmed entries, so nothing in them is lost."""
+    conn.execute("DROP TABLE IF EXISTS authority_compensation_due")
+    conn.execute("DROP TABLE IF EXISTS authority_confirm_due")
+
+
 def _ensure_grant_reach_built(conn: sqlite3.Connection) -> None:
     """A store that held grants before `grant_reach` existed gets its rows once; from then on the
     triggers keep them."""
@@ -605,7 +640,20 @@ def _ensure_grant_reach_built(conn: sqlite3.Connection) -> None:
         return
     build_grant_reach(conn)
 
-ALL_DDL: List[str] = VERTEX_DDL + EDGE_DDL + SUPPORT_DDL + GRANT_REACH_DDL
+def _ensure_tombstone_parent(conn: sqlite3.Connection) -> None:
+    """A tombstone names the version it deleted (`parent_origin`, `parent_seq`), so a peer that
+    reads it removes its copy only while it holds that version. A store whose tombstone table
+    predates the two columns gets them, empty on the tombstones it already holds."""
+    have = {r[1] for r in conn.execute("PRAGMA table_info(tombstone)")}
+    for col, kind in (("parent_origin", "TEXT"), ("parent_seq", "INTEGER")):
+        if col not in have:
+            conn.execute("ALTER TABLE tombstone ADD COLUMN %s %s" % (col, kind))
+
+
+from mantle.db.read_receipts import DDL as READ_RECEIPT_DDL  # noqa: E402
+
+ALL_DDL: List[str] = (VERTEX_DDL + EDGE_DDL + TOMBSTONE_DDL + SUPPORT_DDL + GRANT_REACH_DDL
+                      + READ_RECEIPT_DDL)
 
 #: The `meta` key naming the release that applied the store's last schema step.
 SCHEMA_RELEASE = "schema.release"
@@ -613,8 +661,126 @@ SCHEMA_RELEASE = "schema.release"
 #: The schema steps, in order, each a change a store made before it needs: ``(step, name, run)``.
 #: A step is added at the end and never renumbered or removed, since stores in the field record
 #: the number. Release 0.3.3 recorded none, so its stores start at 0.
+def _move_receipts_into_rows(conn: sqlite3.Connection) -> None:
+    """Each receipt `authority_receipt` held for a grant or a containment edge, written into that
+    row (`reach_journal.put_receipt`) and taken from the table; one whose row is gone goes with it.
+    The table keeps the rest (`_move_cursors_into_seq_counter`)."""
+    from mantle.db import reach_journal
+    cur = conn.cursor() if isinstance(conn, sqlite3.Connection) else conn   # a cursor too
+    if not _has_table(cur, "authority_receipt"):
+        return
+    rows = cur.execute(
+        "SELECT subject, seq, entry_hash, signature, kid FROM authority_receipt "
+        "WHERE subject LIKE 'grant:%' OR subject LIKE 'edge:%'").fetchall()
+    for subject, seq, entry_hash, signature, kid in rows:
+        if seq is not None:
+            reach_journal.put_receipt(cur, subject, {"seq": seq, "entry_hash": entry_hash,
+                                                     "signature": signature, "kid": kid})
+    cur.execute("DELETE FROM authority_receipt WHERE subject LIKE 'grant:%' "
+                "OR subject LIKE 'edge:%'")
+
+
+def _move_cursors_into_seq_counter(conn: sqlite3.Connection) -> None:
+    """The authority ledger's head and feed cursors (`ledger:*` in `authority_receipt`), each moved
+    into its `seq_counter` row with the hash it stood on."""
+    cur = conn.cursor() if isinstance(conn, sqlite3.Connection) else conn   # a cursor too
+    if not _has_table(cur, "authority_receipt"):
+        return
+    for subject, seq, entry_hash in cur.execute(
+            "SELECT subject, seq, entry_hash FROM authority_receipt "
+            "WHERE subject LIKE 'ledger:%' AND seq IS NOT NULL").fetchall():
+        cur.execute("INSERT INTO seq_counter(origin, last_seq, head) VALUES(?, ?, ?) "
+                    "ON CONFLICT(origin) DO UPDATE SET last_seq = excluded.last_seq, "
+                    "head = excluded.head", (subject, int(seq), entry_hash))
+    cur.execute("DELETE FROM authority_receipt WHERE subject LIKE 'ledger:%'")
+
+
+def _gone_into_tombstones(conn: sqlite3.Connection) -> None:
+    """A removed creation edge is read from its tombstone (`is_origin`), not from a `gone:<dst>`
+    receipt: the column is added to an older store, each `gone:` row marks the tombstone of the
+    creation edge it names, and is dropped once one does. A `gone:` row with no such tombstone (a
+    removal from before tombstones) is kept for `_receipts_table_dropped`."""
+    cur = conn.cursor() if isinstance(conn, sqlite3.Connection) else conn   # a cursor too
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(tombstone)").fetchall()}
+    if "is_origin" not in cols:
+        cur.execute("ALTER TABLE tombstone ADD COLUMN is_origin INTEGER NOT NULL DEFAULT 0")
+    if not _has_table(cur, "authority_receipt"):
+        return
+    for (subject,) in cur.execute(
+            "SELECT subject FROM authority_receipt WHERE kind = 'gone'").fetchall():
+        cur.execute("UPDATE tombstone SET is_origin = 1 WHERE kind = 'edge' AND dst = ? "
+                    "AND label = 'contains'", (subject[len("gone:"):],))
+        if cur.rowcount:
+            cur.execute("DELETE FROM authority_receipt WHERE subject = ?", (subject,))
+
+
+#: The origin of a tombstone `_receipts_table_dropped` writes for a removal from before tombstones:
+#: reserved and local (`mesh.sync._LOCAL_ORIGIN`), one per tombstone, so it never replicates.
+GONE_ORIGIN = "_local:gone:"
+
+
+def _receipts_table_dropped(conn: sqlite3.Connection) -> None:
+    """`authority_receipt` dropped, with what it still held moved out first: each key principal's
+    origin-root receipt (`root:<id>`) into its key artifact's document (`reach_journal.put_receipt`),
+    dropped with no such artifact, as nothing co-signs it again; and each `gone:<dst>` with no
+    tombstone (a removal from before tombstones) as the tombstone of a removed creation edge
+    (`is_origin`), on its own local origin (`GONE_ORIGIN`), so the digest reads it from tombstones
+    alone."""
+    from mantle.db import reach_journal
+    from mantle.db import seq as _seq
+    cur = conn.cursor() if isinstance(conn, sqlite3.Connection) else conn   # a cursor too
+    if not _has_table(cur, "authority_receipt"):
+        return
+    for subject, seq, entry_hash, signature, kid in cur.execute(
+            "SELECT subject, seq, entry_hash, signature, kid FROM authority_receipt "
+            "WHERE subject LIKE 'root:%' AND seq IS NOT NULL").fetchall():
+        reach_journal.put_receipt(cur, subject, {"seq": seq, "entry_hash": entry_hash,
+                                                 "signature": signature, "kid": kid})
+    for (subject,) in cur.execute(
+            "SELECT subject FROM authority_receipt WHERE kind = 'gone'").fetchall():
+        dst = subject[len("gone:"):]
+        if cur.execute("SELECT 1 FROM tombstone WHERE kind = 'edge' AND dst = ? AND is_origin = 1",
+                       (dst,)).fetchone():
+            continue
+        origin = GONE_ORIGIN + dst
+        cur.execute("INSERT OR IGNORE INTO tombstone(kind, id, dst, label, _origin, _seq, "
+                    "deleted_at, is_origin) VALUES('edge', ?, ?, 'contains', ?, 1, ?, 1)",
+                    (subject, dst, origin, time.time()))
+        if cur.rowcount:
+            _seq.bump(cur, c_rows(origin), 1)
+    cur.execute("DROP TABLE authority_receipt")
+
+
+def _event_log_into_kept_event(conn: sqlite3.Connection) -> None:
+    """The core writes' events `event_log` kept (origin `core`) copied into the row feed's
+    `kept_event`, and `event_log` dropped: the feed reads every other event from the rows."""
+    from mantle.events.row_feed import CORE_ORIGIN, KEPT_DDL
+    cur = conn.cursor() if isinstance(conn, sqlite3.Connection) else conn   # a cursor too
+    if not cur.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'event_log'"
+                       ).fetchone():
+        return
+    cur.execute(KEPT_DDL)
+    cur.execute("INSERT OR IGNORE INTO kept_event(_origin, _seq, event_id, name, ts, container_id, "
+                "artifact_id, content_type, actor_id, containers, payload) "
+                "SELECT _origin, _seq, event_id, name, ts, container_id, artifact_id, "
+                "content_type, actor_id, containers, payload FROM event_log WHERE _origin = ?",
+                (CORE_ORIGIN,))
+    cur.execute("DROP TABLE event_log")
+
+
 SCHEMA_STEPS: Tuple[Tuple[int, str, Callable[[sqlite3.Connection], None]], ...] = (
     (1, "grant_reach rows for the grants a store held before the index", _ensure_grant_reach_built),
+    (2, "each grant's and containment edge's receipt moved into its row", _move_receipts_into_rows),
+    (3, "the ledger head and feed cursors moved into seq_counter", _move_cursors_into_seq_counter),
+    (4, "owed confirms and withdrawals reconcile against Origin, with no due tables",
+     _drop_authority_due),
+    (5, "a removed creation edge is read from its tombstone, not a gone: receipt",
+     _gone_into_tombstones),
+    (6, "core writes' events kept in kept_event, and event_log dropped",
+     _event_log_into_kept_event),
+    (7, "origin-root receipts on their key artifacts, and authority_receipt dropped",
+     _receipts_table_dropped),
+    (8, "each tombstone names the version it deleted", _ensure_tombstone_parent),
 )
 #: The last step this release knows.
 SCHEMA_STEP = SCHEMA_STEPS[-1][0]
@@ -760,6 +926,9 @@ _VERTEX_ADDED_COLUMNS = (
     ("created_time", "TEXT"),
     ("origin_root", "TEXT"),
     ("root_id", "TEXT"),
+    # The named event the write was made for (`seq.caused`), NULL for a plain create or update:
+    # the change feed reads its event name from it (`events.row_feed`).
+    ("cause", "TEXT"),
 )
 
 
@@ -794,6 +963,7 @@ def _migrate_vertex_columns(conn: sqlite3.Connection) -> None:
 # default, and a NULL value means "not yet backfilled" — never a silently-computed one.
 _EDGE_ADDED_COLUMNS = (
     ("_leaf", "INTEGER"),
+    ("cause", "TEXT"),
 )
 
 
@@ -807,6 +977,9 @@ def _migrate_edge_columns(conn: sqlite3.Connection) -> None:
     for name, decl in _EDGE_ADDED_COLUMNS:
         if name not in cols:
             conn.execute("ALTER TABLE edge ADD COLUMN %s %s" % (name, decl))
+    tomb = {r[1] for r in conn.execute("PRAGMA table_info(tombstone)")}
+    if tomb and "cause" not in tomb:
+        conn.execute("ALTER TABLE tombstone ADD COLUMN cause TEXT")
 
 
 def _mark_empty_store_indexed(conn: sqlite3.Connection) -> None:
@@ -870,6 +1043,8 @@ def _migrate_next_seq(conn: sqlite3.Connection) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(seq_counter)")}
     if "next_seq" in cols and "last_seq" not in cols:
         conn.execute("ALTER TABLE seq_counter RENAME COLUMN next_seq TO last_seq")
+    if cols and "head" not in cols:
+        conn.execute("ALTER TABLE seq_counter ADD COLUMN head TEXT")
 
 
 # ── counter names — the only sanctioned way to answer "how many" ─────────────

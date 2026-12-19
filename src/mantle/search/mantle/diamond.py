@@ -25,10 +25,33 @@ calls on the same `Reach` reuse them.
 
 from __future__ import annotations
 
-from typing import Dict, FrozenSet, Iterable, List, Set, Tuple
+from collections.abc import MutableSet, Set as AbstractSet
+from typing import Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
 from mantle.db import backend as db_store
 from mantle.db.edge import EdgesTruncated
+
+
+class _Grown:
+    """A set read as *base* and what a walk adds to it, with no copy of *base*."""
+
+    __slots__ = ("base", "_more")
+
+    def __init__(self, base) -> None:
+        self.base, self._more = base, set()
+
+    def __contains__(self, x) -> bool:
+        return x in self._more or x in self.base
+
+    def add(self, x: str) -> None:
+        self._more.add(x)
+
+    def update(self, xs: Iterable[str]) -> None:
+        self._more.update(xs)
+
+    def __iter__(self):
+        yield from (x for x in self.base if x)
+        yield from (x for x in self._more if x not in self.base)
 
 
 class Reach:
@@ -43,11 +66,15 @@ class Reach:
         self._action = action
         self._deny = deny
         self._known: Dict[str, bool] = {}
-        self._down: Set[str] = {s for s in seeds if s}
-        # Ordered only when a down step reads it: a principal's seeds run to tens of thousands,
-        # and most answers close on the up walk without one.
-        self._front: List[str] = list(self._down)
-        self._closed = not self._front
+        # Seeds that cannot change (a frozenset, or a read-only view such as the collapse pass's
+        # seeds less one node) are read in place: a principal's seeds run to tens of thousands,
+        # and a `Reach` made once per decision must not copy them each time (B-8098).
+        if not (isinstance(seeds, AbstractSet) and not isinstance(seeds, MutableSet)):
+            seeds = {s for s in seeds if s}
+        self._down = _Grown(seeds)
+        # Listed only when a down step reads it: most answers close on the up walk without one.
+        self._front: Optional[List[str]] = None
+        self._closed = not len(seeds)
         self._stuck = False
 
     def of(self, targets: Iterable[str]) -> Set[str]:
@@ -66,7 +93,7 @@ class Reach:
         parents: Dict[str, List[str]] = {}
         front = sorted(pending)
         while True:
-            if not self._closed and not self._stuck and len(self._front) < len(front):
+            if not self._closed and not self._stuck and self._front_len() < len(front):
                 self._step_down()
                 hit = {t for t in pending if t in self._down}
                 if hit:
@@ -92,17 +119,25 @@ class Reach:
         would not be the graph's."""
         if not self._closed:
             kw = {"deny": True} if self._deny else {}
-            self._down.update(db_store.list_cone_descendants(self._db, self._front, self._action,
+            self._down.update(db_store.list_cone_descendants(self._db, self._frontier(), self._action,
                                                              **kw))
             self._front, self._closed = [], True
         return frozenset(self._down)
+
+    def _frontier(self) -> List[str]:
+        if self._front is None:
+            self._front = [s for s in self._down.base if s]
+        return self._front
+
+    def _front_len(self) -> int:
+        return len(self._down.base) if self._front is None else len(self._front)
 
     def _memo_kw(self) -> dict:
         return {"edge_memo": self._edge_memo} if self._edge_memo is not None else {}
 
     def _step_down(self) -> None:
         try:
-            level = db_store.cone_neighbours(self._db, sorted(self._front), self._action,
+            level = db_store.cone_neighbours(self._db, sorted(self._frontier()), self._action,
                                              direction="out", deny=self._deny, **self._memo_kw())
         except EdgesTruncated:
             self._stuck = True

@@ -51,7 +51,7 @@ here reads would suggest they matter.
 
 ## Then
 
-    KEYS_DIR=./.data/keys MANTLE_LATTICE_PATH=./mantle.db mantle-serve --port 8081
+    AGIENCE_BASE_DIR=$PWD KEYS_DIR=./.data/keys MANTLE_LATTICE_PATH=./.data/mantle.db mantle-serve --port 8081
     mantle-token --keys-dir ./.data/keys
 
 The second command is not optional on a standalone node. The keyset above is ALREADY the whole
@@ -101,6 +101,9 @@ _KEYSET = (
 #: losing a signing key costs a restart, but losing `encryption.key` makes every secret and
 #: platform setting sealed under it unreadable. There is no recovery, only a re-key of the store.
 _COMPONENT = "mantle"
+#: The command that starts the node on the keys just written, as the README gives it: the store under the
+#: working directory, which AGIENCE_BASE_DIR names so a start from elsewhere finds the same store.
+START = "AGIENCE_BASE_DIR=$PWD KEYS_DIR=%s MANTLE_LATTICE_PATH=./.data/mantle.db mantle-serve --port 8081"
 
 #: Names the install that owns this directory, and fingerprints the files that carry no component
 #: in their name. Fingerprints rather than the material: this file is written beside the keys, so
@@ -328,7 +331,7 @@ def main(argv: list | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="mantle-init-keys",
         description="Write a throwaway development keyset into KEYS_DIR. Development only.",
-        epilog="Then: KEYS_DIR=<dir> MANTLE_LATTICE_PATH=./mantle.db mantle-serve --port 8081, "
+        epilog="Then: " + START % "<dir>" + ", "
                "and `mantle-token --keys-dir <dir>` for a credential the node accepts.",
     )
     parser.add_argument(
@@ -366,7 +369,8 @@ def main(argv: list | None = None) -> int:
     if not args.keys_dir:
         parser.error("no keys directory: pass --keys-dir or set KEYS_DIR")
 
-    keys_dir = Path(args.keys_dir).expanduser().resolve()
+    given = args.keys_dir
+    keys_dir = Path(given).expanduser().resolve()
 
     if args.verify:
         problems = verify_keyset(keys_dir)
@@ -382,6 +386,12 @@ def main(argv: list | None = None) -> int:
     # this install's own keys is a decision an operator can make about their own data; replacing
     # another install's `encryption.key` destroys secrets belonging to a component that is not
     # even running, and no flag on this command line is informed consent for that.
+    from mantle import key_provider
+    try:
+        key_provider.check_usable()
+    except key_provider.KeyProviderError as e:
+        print(str(e), file=sys.stderr)
+        return 1
     conflict = _owner_conflict(keys_dir)
     if conflict and not (conflict[1] and args.force):
         message, forceable = conflict
@@ -459,24 +469,21 @@ def main(argv: list | None = None) -> int:
               " under two keys.", file=sys.stderr)
         return 1
 
-    from mantle import key_provider
-    try:
-        key_provider.check_usable()
-    except key_provider.KeyProviderError as e:
-        print(str(e), file=sys.stderr)
-        return 1
-
     from mantle.key_files import private_dir
     private_dir(keys_dir)
     files = build_keyset(issuer=args.issuer, node_uri=node_uri)
 
     # The set is generated before the first write, so a failure part-way through generation cannot
     # leave a half-keyset on disk.
-    for name, (text, private) in files.items():
-        if private:
-            key_provider.write_key(keys_dir, name, text.encode("utf-8"))
-        else:
-            _write(keys_dir / name, text, private=False)
+    try:
+        for name, (text, private) in files.items():
+            if private:
+                key_provider.write_key(keys_dir, name, text.encode("utf-8"))
+            else:
+                _write(keys_dir / name, text, private=False)
+    except key_provider.KeyProviderError as e:
+        print("%s. No keyset was marked as written in %s." % (e, keys_dir), file=sys.stderr)
+        return 1
 
     # Written last, so it can fingerprint what actually landed rather than what was intended, and
     # so a run that dies mid-write leaves no marker claiming a keyset that is not there.
@@ -497,9 +504,9 @@ def main(argv: list | None = None) -> int:
     # and has no way to know it.
     print(
         "\nDEVELOPMENT ONLY - these keys have no custody. Start the node with:\n"
-        "    KEYS_DIR=%s MANTLE_LATTICE_PATH=./mantle.db mantle-serve --port 8081\n"
+        "    %s\n"
         "\nThen mint a token it accepts (this keyset is already the credential):\n"
-        "    mantle-token --keys-dir %s" % (keys_dir, keys_dir)
+        "    mantle-token --keys-dir %s" % (START % given, given)
     )
     return 0
 

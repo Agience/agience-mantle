@@ -132,6 +132,9 @@ MINT_KEYS = frozenset({
 BOOKKEEPING_KEYS = frozenset({
     "content_key", "content_cas_ref", "content_sha256", "content_bytes", "upload", "processing",
     "storage", "access", "content_source", "uri",
+    # Who wrote the latest change over MCP: its session (Mcp-Session-Id) and client, set by the
+    # server on each create and update there, never by the model (B-9221).
+    "writer",
 })
 SERVER_OWNED_KEYS = MINT_KEYS | BOOKKEEPING_KEYS
 #: The one server-owned key a client may SEND on a create: `provenance` there is the claim
@@ -351,7 +354,7 @@ def _acting() -> Dict[str, Any]:
     if p is None:
         return {}
     out: Dict[str, Any] = {}
-    for attr in ("principal_id", "principal_type", "actor", "scope", "authority", "source"):
+    for attr in ("principal_id", "principal_type", "actor", "scope", "authority", "source", "slip"):
         v = getattr(p, attr, None)
         if v:
             out[attr] = str(v)

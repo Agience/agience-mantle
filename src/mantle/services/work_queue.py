@@ -40,10 +40,19 @@ collection's queue is claimed where the collection is written.
 
 A lease lasts `lease_seconds()` (the renew interval times the lease factor) from its last
 renewal. `sweep` runs on every claim and on its own loop (`run_sweep_loop`), every renew interval.
+
+**A collection the core holds** is claimed there, by the same calls (`_on_core`): an item is a
+member whose context records `status` (and, as above, `operator`, `priority`), and each move is one
+versioned update of the item (`Session.update` with `if_match`), so of concurrent claimers exactly
+one wins. A claim whose lease has run out is taken by the next claimer as a pending item is, so the
+core's queue needs no sweep. Roles are the names of the caller's grants on the collection that
+allow update, as above.
 """
 from __future__ import annotations
 
 import logging
+
+from mantle.db import seq as _seq
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set
@@ -99,14 +108,9 @@ def roles_held(db: Any, auth: Any, collection_id: str) -> Set[str]:
     and a user who does not reach the collection for update in its cone (a deny on it or above it)
     holds no role. A grant's name is read from its own row, for the few grants on the collection."""
     from mantle.db import lattice_api
-    from mantle.entities.grant import grant_is_allow, grant_is_deny, mask_of
+    from mantle.entities.grant import mask_of
     if getattr(auth, "principal_type", None) == "grant_key":
-        grants = [g for g in (getattr(auth, "grants", None) or [])
-                  if getattr(g, "resource_id", None) == collection_id]
-        if any(grant_is_deny(g) and getattr(g, "can_update", False) for g in grants):
-            return set()
-        return {str(g.name) for g in grants
-                if grant_is_allow(g) and getattr(g, "can_update", False) and getattr(g, "name", None)}
+        return _key_roles(auth, collection_id)
     user = getattr(auth, "user_id", None)
     if not user:
         return set()
@@ -122,6 +126,17 @@ def roles_held(db: Any, auth: Any, collection_id: str) -> Set[str]:
         if row is not None and getattr(row, "name", None):
             names.add(str(row.name))
     return names
+
+
+def _key_roles(auth: Any, collection_id: str) -> Set[str]:
+    """A grant key's roles on `collection_id`: its grants there were resolved at authentication."""
+    from mantle.entities.grant import grant_is_allow, grant_is_deny
+    grants = [g for g in (getattr(auth, "grants", None) or [])
+              if getattr(g, "resource_id", None) == collection_id]
+    if any(grant_is_deny(g) and getattr(g, "can_update", False) for g in grants):
+        return set()
+    return {str(g.name) for g in grants
+            if grant_is_allow(g) and getattr(g, "can_update", False) and getattr(g, "name", None)}
 
 
 def _is_member(db: Any, collection_id: str, artifact_id: str) -> bool:
@@ -206,6 +221,9 @@ def claim(db: Any, auth: Any, collection_id: str, runtime: str = "") -> Optional
     read before that. 409, naming the items held, when the caller (`holder_of`) already holds as
     many live leases in the collection as the item type's queue allows (`per_holder`)."""
     from mantle.db.vertex import HoldsTooMany
+    core = _core_holding(collection_id)
+    if core is not None:
+        return _CoreQueue(db, auth, core, runtime).claim(collection_id)
     _check(auth, collection_id, "update", db)
     sweep(db)
     operators: List[Optional[str]] = sorted(roles_held(db, auth, collection_id))
@@ -233,6 +251,9 @@ def claim_item(db: Any, auth: Any, collection_id: str, artifact_id: str,
     Of concurrent claimers of one item exactly one wins. 409, naming the items held, when the
     caller already holds as many live leases in the collection as the queue allows, as `claim`."""
     from mantle.db.vertex import HoldsTooMany
+    core = _core_holding(collection_id)
+    if core is not None:
+        return _CoreQueue(db, auth, core, runtime).claim(collection_id, artifact_id)
     _check(auth, collection_id, "update", db)
     sweep(db)
     if not _is_member(db, collection_id, artifact_id):
@@ -293,6 +314,9 @@ def _held(db: Any, auth: Any, artifact_id: str, runtime: str = "") -> Dict[str, 
 def renew(db: Any, auth: Any, artifact_id: str, runtime: str = "") -> Dict[str, Any]:
     """Move the caller's lease on `artifact_id` forward; its lease as it now stands. 409 when the
     caller does not hold the claim (it lapsed, or was never its). Not versioned, not announced."""
+    core = _core_holding(artifact_id)
+    if core is not None:
+        return _CoreQueue(db, auth, core, runtime).renew(artifact_id)
     _held(db, auth, artifact_id, runtime)
     if not db.artifacts.renew_lease(artifact_id, now_iso=_now().isoformat(),
                                     worker_id=holder_of(auth, runtime)):
@@ -303,6 +327,9 @@ def renew(db: Any, auth: Any, artifact_id: str, runtime: str = "") -> Dict[str, 
 def release(db: Any, auth: Any, artifact_id: str, runtime: str = "") -> Dict[str, Any]:
     """Give the caller's claim on `artifact_id` back to the queue (`pending`); the item as
     written. 409 when the caller does not hold the claim."""
+    core = _core_holding(artifact_id)
+    if core is not None:
+        return _CoreQueue(db, auth, core, runtime).move(artifact_id, {"status": "pending"})
     _held(db, auth, artifact_id, runtime)
     holder = holder_of(auth, runtime)
 
@@ -332,6 +359,16 @@ def settle(db: Any, auth: Any, artifact_id: str, outcome: str, *, result: Any = 
     if retry_after_s is not None and (outcome != "failed" or retry_after_s < 0):
         raise HTTPException(status_code=422,
                             detail="retry_after_s is for a failed outcome, and not negative")
+    core = _core_holding(artifact_id)
+    if core is not None:
+        now = _now()
+        if outcome == "done":
+            fields = {"status": "done", "completed_at": now.isoformat(), "result": result}
+        else:
+            later = (now + timedelta(seconds=retry_after_s)).isoformat() if retry_after_s else None
+            fields = {"status": "pending", "next_retry_at": later, "last_error": result}
+        return _CoreQueue(db, auth, core, runtime).move(
+            artifact_id, {k: v for k, v in fields.items() if v is not None or k == "next_retry_at"})
     sweep(db)
     doc = _held(db, auth, artifact_id, runtime)
     if outcome == "done":
@@ -357,6 +394,115 @@ def settle(db: Any, auth: Any, artifact_id: str, outcome: str, *, result: Any = 
     if doc is None:
         raise HTTPException(status_code=409, detail="this caller holds no claim on the artifact")
     return {"artifact": _view(doc)}
+
+
+def _core_holding(node_id: str) -> Any:
+    """The core, when it holds `node_id`; else None, and the lattice store answers."""
+    from mantle.core.router import open_core
+    core = open_core()
+    return core if core is not None and core.store.node(str(node_id)) is not None else None
+
+
+class _CoreQueue:
+    """The queue calls for a collection the core holds, as `auth`'s session there."""
+
+    def __init__(self, db: Any, auth: Any, core: Any, runtime: str) -> None:
+        from mantle.core.router import session_of
+        self.db, self.auth, self.core = db, auth, core
+        self.session = session_of(auth, core)
+        self.holder = holder_of(auth, runtime)
+
+    def roles(self, collection_id: str) -> Set[str]:
+        """The names of the caller's grants on the collection that allow update."""
+        from mantle.attenuation import Mask
+        from mantle.db import lattice_api
+        if getattr(self.auth, "principal_type", None) == "grant_key":
+            return _key_roles(self.auth, collection_id)
+        names = set()
+        for g in self.core.store.grants_of_on(self.session.principal, [str(collection_id)]):
+            row = lattice_api.get_grant_by_id(self.db, g.id) if Mask(g.mask).allows("update") else None
+            if row is not None and getattr(row, "name", None):
+                names.add(str(row.name))
+        return names
+
+    @staticmethod
+    def _open(ctx: Dict[str, Any], operators: List[Optional[str]], now: str) -> bool:
+        """Whether an item may be taken now by a holder of `operators`: pending and past its retry,
+        or claimed under a lease that has run out."""
+        if ctx.get("operator") not in operators:
+            return False
+        if ctx.get("status") == "pending":
+            return not (ctx.get("next_retry_at") and str(ctx["next_retry_at"]) > now)
+        return ctx.get("status") == "claimed" and str(_lease(ctx).get("lease_ends") or now) < now
+
+    def claim(self, collection_id: str, item_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """The top item the caller may take (or `item_id` alone), claimed; None when none is open.
+        404 unless the caller may update the collection; 409 when `item_id` may not be taken."""
+        from mantle.core.service import NotFound, Stale
+        if not self.session.reach.can(str(collection_id), "update"):
+            raise HTTPException(status_code=404, detail="Not found")
+        operators: List[Optional[str]] = sorted(self.roles(collection_id))
+        operators.append(None)
+        now = _now().isoformat()
+        items, after = [], ""
+        while True:
+            page = self.session.list(str(collection_id), after=after or "", limit=1000)
+            items += [i for i in page["items"] if isinstance(i.get("context"), dict)
+                      and "status" in i["context"] and (item_id is None or i["id"] == item_id)]
+            if not page.get("next"):
+                break
+            after = page["next"]
+        if item_id is not None and not items:
+            raise HTTPException(status_code=404, detail="Not found")
+        open_ = sorted((i for i in items if self._open(i["context"], operators, now)),
+                       key=lambda i: (-int(i["context"].get("priority") or 0),
+                                      str(i.get("created_at") or ""), i["id"]))
+        for item in open_:
+            ctx = {**item["context"], "status": "claimed", "claimed_by": self.holder,
+                   "claimed_at": now, "claimed_in": str(collection_id)}
+            try:
+                got = self.session.update(item["id"], context=ctx, if_match=item["version"])
+            except (Stale, NotFound):
+                continue                                # another claimer won it
+            return {"artifact": got, "lease": _lease(got["context"])}
+        if item_id is not None:
+            raise HTTPException(status_code=409, detail=_why_not(items[0]["context"], operators, now))
+        return None
+
+    def _held(self, artifact_id: str) -> Dict[str, Any]:
+        """The item the caller holds a live claim on; 409 otherwise, 404 when it may not read it."""
+        from mantle.core.service import NotFound
+        try:
+            item = self.session.read(str(artifact_id))
+        except NotFound:
+            raise HTTPException(status_code=404, detail="Not found") from None
+        ctx = item.get("context") or {}
+        if (ctx.get("status") != "claimed" or ctx.get("claimed_by") != self.holder
+                or str(_lease(ctx).get("lease_ends") or "") < _now().isoformat()):
+            raise HTTPException(status_code=409, detail="this caller holds no claim on the artifact")
+        return item
+
+    def renew(self, artifact_id: str) -> Dict[str, Any]:
+        got = self.move(artifact_id, {"status": "claimed", "claimed_at": _now().isoformat()},
+                        keep_claim=True)["artifact"]
+        return {"artifact_id": artifact_id, "lease": _lease(got["context"])}
+
+    def move(self, artifact_id: str, fields: Dict[str, Any], keep_claim: bool = False) -> Dict[str, Any]:
+        """The caller's claim on the item moved to `fields`, the claim cleared unless kept; 409 when
+        another write came first or the caller holds no claim."""
+        from mantle.core.service import NotFound, Stale
+        item = self._held(artifact_id)
+        ctx = {**item["context"], **fields}
+        if not keep_claim:
+            for k in ("claimed_by", "claimed_at", "claimed_in"):
+                ctx.pop(k, None)
+        ctx = {k: v for k, v in ctx.items() if v is not None}
+        try:
+            return {"artifact": self.session.update(str(artifact_id), context=ctx,
+                                                    if_match=item["version"])}
+        except (Stale, NotFound):
+            raise HTTPException(status_code=409,
+                                detail="this caller holds no claim on the artifact") from None
 
 
 def sweep(db: Any, *, content_type: Optional[str] = None,
@@ -394,8 +540,9 @@ def sweep(db: Any, *, content_type: Optional[str] = None,
         except Exception:
             logger.warning("the workflow rule sweep could not run", exc_info=True)
     try:
-        return db.artifacts.sweep_lapsed(lease_s=lease_s, content_type=content_type,
-                                         announce=announce)
+        with _seq.caused(LEASE_LAPSED):                 # a sweep writes only the lapsed claims
+            return db.artifacts.sweep_lapsed(lease_s=lease_s, content_type=content_type,
+                                             announce=announce)
     except Exception:
         logger.warning("the lease sweep could not run", exc_info=True)
         return []

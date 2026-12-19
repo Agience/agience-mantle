@@ -26,6 +26,7 @@ if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
 from mantle.events import event_bus                                            # noqa: E402
+from mantle.events.row_feed import KeptLog                               # noqa: E402
 from mantle.db import lattice_api                                       # noqa: E402
 from mantle.entities.subscription import (                              # noqa: E402
     SUBSCRIPTION_CONTENT_TYPE, Subscription, advance_cursor, is_subscription,
@@ -40,7 +41,7 @@ def store(tmp_path):
 
 @pytest.fixture
 def log(store):
-    made = event_bus.open_event_log(store)
+    made = KeptLog(store.conn, getattr(store, "origin", None) or "mantle")
     yield made
     event_bus.set_event_log(None)
 
@@ -185,7 +186,7 @@ def test_events_from_two_origins_keep_separate_proper_time(store, log):
     A single global position would make a replicated peer event either starve a reader or skip past
     unread local ones, depending only on which integer happened to be larger.
     """
-    peer = event_bus.EventLog(store.conn, "node-b", ensure=False)
+    peer = KeptLog(store.conn, "node-b", ensure=False)
     log.append(_event("artifact.created", payload={"who": "a1"}))
     peer.append(_event("artifact.created", payload={"who": "b1"}))
     log.append(_event("artifact.created", payload={"who": "a2"}))

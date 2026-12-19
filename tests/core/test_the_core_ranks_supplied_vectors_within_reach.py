@@ -1,6 +1,7 @@
-"""The core keeps each node's supplied vectors sealed, one cell per space, and ranks a query
-vector against its own space only, nearest first, among the nodes the person reaches: a node out
-of reach is never opened or scored, and each hit names the model and dimension it was ranked by."""
+"""The core keeps each node's supplied vectors sealed, one cell per part in each space, and ranks a
+query vector against its own space only, nearest first, among the nodes the person reaches: a node
+ranks by its nearest part and its whole (its first part) together, a node out of reach is never opened or scored, and each hit names the
+model and dimension it was ranked by."""
 from __future__ import annotations
 
 import os
@@ -86,3 +87,58 @@ def test_a_vector_with_no_space_or_no_norm_is_refused(world):
                    vectors=[{"values": [1.0], "space_id": ""}])
     with pytest.raises(VectorIngressError):
         ann.search(vector=[0.0, 0.0, 0.0], space_id=TEXT)
+
+
+def test_a_node_with_several_vectors_in_a_space_ranks_at_its_nearest(world):
+    core, ann, ids = world
+    parts = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.6, 0.0, 0.8]]
+    long = ann.create(content_type="text/plain", context={"title": "Long"},
+                      vectors=[{"values": v, "space_id": TEXT} for v in parts])["id"]
+    hits = ann.search(vector=[0.0, 1.0, 0.0], space_id=TEXT)
+    assert [h["id"] for h in hits][:1] == [long] and hits[0]["distance"] == 0.0
+    ann.update(long, vectors=[{"values": [0.0, -1.0, 0.0], "space_id": TEXT}])
+    after = {h["id"]: h["distance"] for h in ann.search(vector=[0.0, 1.0, 0.0], space_id=TEXT)}
+    assert after[long] == pytest.approx(2.0), "an update replaces every part"
+    assert core.store.connect().execute(
+        "SELECT count(*) FROM vectors WHERE node_id = ?", (long,)).fetchone()[0] == 1
+
+
+def test_a_node_ranks_by_its_nearest_part_and_its_whole_together(world):
+    """A file whose whole answers the question comes before one with a single close passage and a
+    whole about something else: the distance is the root mean square of the two, unweighted (Pharos
+    retrieval.md section 5, B-9138)."""
+    import math
+    core, ann, ids = world
+
+    def file(title, whole, passage):
+        return ann.create(content_type="text/plain", context={"title": title},
+                          vectors=[{"values": v, "space_id": TEXT} for v in (whole, passage)])["id"]
+
+    about = file("About it", [0.8, 0.6, 0.0], [0.8, 0.0, 0.6])
+    mentions = file("Mentions it", [0.0, 0.6, 0.8], [0.95, 0.3122, 0.0])
+    hits = [h for h in ann.search(vector=[1.0, 0.0, 0.0], space_id=TEXT)
+            if h["id"] in (about, mentions)]
+    assert [h["id"] for h in hits] == [about, mentions], "its nearest passage alone would put it first"
+    near, whole = math.dist([1, 0, 0], [0.95, 0.3122, 0]), math.dist([1, 0, 0], [0, 0.6, 0.8])
+    assert hits[1]["distance"] == pytest.approx(math.sqrt((near ** 2 + whole ** 2) / 2), rel=1e-6)
+
+
+def test_a_store_kept_with_one_cell_per_space_opens_with_each_cell_as_its_first_part(tmp_path):
+    secret = os.urandom(32)
+    path = str(tmp_path / "core.db")
+    core = Core(Store(path), lambda: secret)
+    nid = core.session("ann").create(content_type="text/plain", context={"title": "Old"},
+                                     vectors=[{"values": [1.0, 0.0, 0.0], "space_id": TEXT}])["id"]
+    cx = core.store.connect()
+    cx.executescript("""
+        CREATE TABLE old AS SELECT node_id, space_id, root_id, model_id, dim, sealed FROM vectors;
+        DROP TABLE vectors;
+        CREATE TABLE vectors (node_id TEXT NOT NULL, space_id TEXT NOT NULL, root_id TEXT NOT NULL,
+            model_id TEXT NOT NULL, dim INTEGER NOT NULL, sealed BLOB NOT NULL,
+            PRIMARY KEY (node_id, space_id)) WITHOUT ROWID;
+        INSERT INTO vectors SELECT * FROM old; DROP TABLE old;""")
+    core.store.close()
+    again = Core(Store(path), lambda: secret)
+    hits = again.session("ann").search(vector=[1.0, 0.0, 0.0], space_id=TEXT)
+    assert [(h["id"], h["distance"]) for h in hits] == [(nid, 0.0)]
+    again.store.close()

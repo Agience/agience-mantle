@@ -773,14 +773,41 @@ class LightConeGrantVerifier:
         # the same collection for every member walks the cone once, not once per member.
         scope = _ONE_READ.get()
         if scope is None:
-            return self._resolve_visible(requester_id, requester_type, wanted, action)
+            return self._unless_denied(requester_id, requester_type, wanted, action)
         seen = scope.setdefault((id(self), requester_id, requester_type, "\x00seen", action), {})
         todo = [t for t in wanted if t not in seen]
         if todo:
-            got = self._resolve_visible(requester_id, requester_type, todo, action)
+            got = self._unless_denied(requester_id, requester_type, todo, action)
             for t in todo:
                 seen[t] = t in got
         return {t for t in wanted if seen[t]}
+
+    def _unless_denied(self, requester_id: str, requester_type: str, wanted: list,
+                       action: str) -> set:
+        """`_resolve_visible`, with each target it found NOT visible remembered for the memo's TTL,
+        so a target asked about again is answered without another walk of the cone.
+
+        Only denials are kept. A remembered denial can only withhold access, never give it, so
+        holding one past a change that would open the target (a new grant, which `invalidate`
+        clears; a new link, which waits out the TTL) delays a read and widens nothing. A visible
+        answer is not kept here: an unlink or a deny must take effect at once. Measured on prod
+        (B-9063): every Board listing re-walked the cone for the same four bodies its principal
+        cannot open, three candidates each, about 150 listings a minute."""
+        ttl = getattr(self, "_ttl_s", 0.0)
+        if ttl <= 0:
+            return self._resolve_visible(requester_id, requester_type, wanted, action)
+        now = self._clock()
+        with self._lock:
+            denied = {t for t in wanted
+                      if (hit := self._cache.get((requester_id, requester_type, "\x00denied", action, t)))
+                      is not None and hit[0] > now}
+        ask = [t for t in wanted if t not in denied]
+        got = self._resolve_visible(requester_id, requester_type, ask, action) if ask else set()
+        for t in ask:
+            if t not in got:
+                self._memo((requester_id, requester_type, "\x00denied", action, t),
+                           now + ttl, True, now)
+        return got
 
     def _resolve_visible(self, requester_id: str, requester_type: str, wanted: list,
                          action: str) -> set:
@@ -1170,7 +1197,6 @@ class OracleService:
         would otherwise seal to someone else."""
         import base64 as _b64
 
-        from mantle.services.content_crypto import drop_public_key
 
         derived = _drop_public(collection_key)
         mac = self._seal_mac(collection_key, collection_id, derived)

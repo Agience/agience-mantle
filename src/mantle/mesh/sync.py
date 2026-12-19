@@ -25,7 +25,7 @@ import json
 import logging
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from prism.canonical import canonical_string as _jcs_string
 
 _OP_EXCLUDE = {                # operational state is per-box, never replicated (would pollute the mesh)
@@ -268,57 +268,51 @@ _S3_MERKLE_CURSOR = "s3.merkle.cursor"
 # refresh_leaves had already recomputed looks unchanged, so no leaf file is ever written even
 # though the root advertises it — peers then fetch a key that 404s and stay divergent, silently.
 _MERKLE_LIVE = "digests"
+#: This node's acknowledgements of its peers and its tombstone compaction floor, an operational row:
+#: {"acked": {peer node id: that peer's pub_seq whose differing leaves this node applied in full},
+#:  "floor": this store's seq at or below which its tombstones may be compacted away}.
+_MESH_ACKS = "s3.merkle.acks"
+#: Days a peer's summary may go unwritten and the peer still be enrolled: its acknowledgement holds
+#: compaction back only while it is this recent (`mesh_acknowledgements`).
+TOMBSTONE_HORIZON_DAYS = "MANTLE_TOMBSTONE_HORIZON_DAYS"
 _MERKLE_PUBLISHED = "published"
 _S3SYNC_CT = "application/vnd.agience.s3sync-cursor+json"
 
 
-#: A directory to use as the mesh plane instead of S3, decomposed as trust -> plane -> sweep: the
-#: mesh plane is for peering, and durability is a separate concern from it.
-#:
-#: The mesh plane still requires S3 today: `mantle_common.sh` states that the mesh plane IS the
-#: durable content tier — there is no separate mesh bucket — and `CONTENT_DURABLE_BUCKET` is
-#: refused-if-absent. "Peering, not backup" has not escaped S3; it only changes what the S3 is for.
-#:
-#: `mesh/carrier.SpoolPlane` — a directory that is a mesh plane — is exported with no caller:
-#: measured 2026-08-26, `grep SpoolPlane` finds only its definition and its `__all__` entry.
-#: `MESH_SPOOL_DIR` is that caller.
+#: A directory an operator names as the mesh plane (a shared folder, a carrier's spool), in place of
+#: the node's own folder beside its store.
 MESH_SPOOL_DIR = "MANTLE_MESH_SPOOL_DIR"
 
 
 def _mesh_s3(store):
-    """The mesh plane: a spool directory if one is configured, else the authoritative OVH S3 client.
+    """The mesh plane: the spool directory an operator names, else Mantle's own content bucket when the
+    node has one, else a folder in the node's own data directory. Every node has a plane,
+    so peering needs no store two nodes share: a home node reaches its origin's over HTTPS
+    (`home_lane.HttpPlane`). Pharos, peering a local shard with a hosted shard.
 
-    A plane is three verbs — `put` / `get` / `exists` — plus a boto-shaped `_s3` for listing. That is
-    the whole contract, which is why a directory can stand in for a bucket and *"the mesh cannot tell
-    the difference"*. Returns None when neither is available, and the caller treats that as "no
-    plane" exactly as before.
-
-    The spool is checked first, deliberately: it is an explicit operator choice — the variable is
-    unset everywhere today — and a node that names a spool has said which plane it means. Falling
-    through to S3 after that would silently prefer the bucket over the instruction.
-
-    It is a plane, not a backup, and the difference is durability. A spool directory is exactly as
-    durable as the directory: on a local disk it is a single-box plane, useful for a loopback mesh, a
-    test, or a carrier that spools frames off the air. Pointed at shared storage it is a real
-    multi-node plane. It is not a second copy of anything — nothing here replicates the spool
-    itself, and treating it as durable because peering runs over it is the confusion "peering, not
-    backup" exists to end.
+    A plane is three verbs — `put` / `get` / `exists` — plus a boto-shaped `_s3` for listing, which is
+    why a directory stands in for a bucket. A plane is not a backup: a folder is as durable as its disk.
     """
     import os
+    from pathlib import Path
+
+    from mantle import config
+    from mantle.mesh.carrier import SpoolPlane
 
     spool = (os.getenv(MESH_SPOOL_DIR) or "").strip()
-    if spool:
-        from mantle.mesh.carrier import SpoolPlane
-        return SpoolPlane(spool)
-
-    remote = getattr(getattr(store, "content", None), "remote", None)
-    if remote is None:
-        try:
-            from mantle.shard.content_tier import open_ovh_store
-            remote = open_ovh_store(store.keys_dir)
-        except Exception:
-            return None
-    return remote if _own_bucket(remote) else None
+    if not spool:
+        remote = getattr(getattr(store, "content", None), "remote", None)
+        if remote is None:
+            try:
+                from mantle.shard.content_tier import open_ovh_store
+                remote = open_ovh_store(store.keys_dir)
+            except Exception:
+                remote = None
+        if remote is not None and _own_bucket(remote):
+            return remote
+        # The node's own plane: `mesh-plane` beside its store, in its data directory.
+        spool = str(Path(os.getenv("MANTLE_LATTICE_PATH") or config.DEFAULT_LATTICE_PATH).parent / "mesh-plane")
+    return SpoolPlane(spool)
 
 
 def _own_bucket(plane) -> bool:
@@ -339,7 +333,7 @@ def _own_bucket(plane) -> bool:
     mine = (os.getenv("CONTENT_DURABLE_BUCKET") or "").strip()
     if bucket in forbidden or (mine and bucket != mine):
         logging.getLogger(__name__).error(
-            "the mesh plane %r is not Mantle's own content bucket; no plane is used", bucket)
+            "the mesh plane %r is not Mantle's own content bucket; the node's own plane is used", bucket)
         return False
     return True
 
@@ -378,8 +372,6 @@ def mesh_lag(store) -> Dict[str, Any]:
     import json
     from . import merkle
     s3 = _mesh_s3(store)
-    if s3 is None:
-        return {"reason": "no-s3"}
     me = _node_id()
     skip = _ignored_nodes()
     local = (store.artifacts.get_artifact(_S3_MERKLE_CURSOR) or {}).get(_MERKLE_LIVE)
@@ -499,15 +491,17 @@ def _withhold_unverified_authority(batch, *, stats=None):
     if not batch:
         return batch, 0
     from mantle.mesh import authority
-    pub = None
+    ring = None
+    roots = {d.get("id"): d.get("root_id") for d in batch if d.get("id")}
     kept, refused, verified = [], [], 0
     for d in batch:
         if not _confers_authority(d.get("content_type")):
             kept.append(d)
             continue
-        if pub is None:
-            pub = authority.verify_key()
-        if authority.verifies(d, pub):
+        if ring is None:
+            ring = authority.keyring()
+        resource = d.get("resource_id") or d.get("resource")
+        if authority.verifies_under(d, ring, roots.get(resource) or d.get("root_id")):
             kept.append(d)
             verified += 1
         else:
@@ -521,7 +515,7 @@ def _withhold_unverified_authority(batch, *, stats=None):
         log.warning(
             "mesh apply refused %d inbound authority row(s) without a valid origin signature "
             "(%s). First: id=%r type=%r", len(refused),
-            "no authority key configured" if pub is None else "unsigned or not the origin's",
+            "no authority key configured" if not ring else "unsigned or not its unit's",
             refused[0].get("id"), refused[0].get("content_type"))
     return kept, len(refused)
 
@@ -650,6 +644,10 @@ def _apply_artifacts(store, items: List[Dict[str, Any]], *, stats: Optional[Dict
              and not str(d.get("id")).startswith(_KEY_ROW_PREFIX)]
     batch, refused_authority = _withhold_unverified_authority(batch, stats=stats)
     batch, refused_writes = _withhold_unauthorised_writes(store, batch, stats=stats)
+    batch, deleted = _withhold_deleted(store, "vertex", batch,
+                                       lambda d: (str(d["id"]), d.get("_origin"), d.get("_seq")),
+                                       stats=stats)
+    refused_writes += deleted
     if not batch:
         return refused_authority + refused_writes
     nd = None
@@ -1056,8 +1054,12 @@ def _apply_edges(store, items: List[Dict[str, Any]]) -> int:
     `page_by_origin(origin=me)` and cannot echo back onto the mesh. See `_CONSUMED_EDGE_NS`."""
     edges = [(e["f"], e["t"], e.get("label") or "link", e.get("props") or {})
              for e in items if e.get("f") and e.get("t")]
+    from mantle.db import constants as K
+    edges, deleted = _withhold_deleted(
+        store, "edge", edges,
+        lambda e: (K.edge_key(e[0], e[1], e[2]).hex(), e[3].get("_origin"), e[3].get("_seq")))
     if not edges:
-        return 0
+        return deleted
     # A write failure must not be swallowed: returning 0 on exception would be indistinguishable
     # from "nothing to apply", so the caller would see no exception, record no failed_key, and
     # advance the cursor past an edge segment that never landed — a failed edge segment lost
@@ -1090,7 +1092,151 @@ def _apply_edges(store, items: List[Dict[str, Any]]) -> int:
         raise RuntimeError(
             "edge segment partially applied: %d of %d edges handled. Holding the consume cursor "
             "so this segment is retried rather than silently skipped." % (handled, len(stamped)))
-    return len(stamped)
+    return len(stamped) + deleted
+
+
+def _tombstones_by_leaf(v, n: int, priv_set) -> Dict[int, List[Dict[str, Any]]]:
+    """This node's tombstones that name the version they deleted, by the leaf their row was in
+    (`merkle.leaf_of` of the tombstone's id, as the row's), as `_apply_tombstones` reads them. A
+    tombstone of a withheld row, or of an edge with a withheld end, is not published, as the row
+    was not."""
+    from . import merkle
+    out: Dict[int, List[Dict[str, Any]]] = {}
+    rows = v.db.read().execute(
+        "SELECT kind, id, root_id, container, src, dst, label, _origin, _seq, is_origin,"
+        " parent_origin, parent_seq FROM tombstone WHERE parent_origin IS NOT NULL").fetchall()
+    for r in rows:
+        t = {k: r[k] for k in r.keys() if r[k] is not None}
+        if t["kind"] == "vertex" and (t["id"] in priv_set or t.get("container") in priv_set
+                                       or t.get("root_id") in priv_set):
+            continue
+        if t["kind"] == "edge" and (t.get("src") in priv_set or t.get("dst") in priv_set):
+            continue
+        out.setdefault(merkle.leaf_of(str(t["id"]), n), []).append(t)
+    return out
+
+
+def _withhold_deleted(store, kind: str, rows: List[Any], ident, *,
+                      stats: Optional[Dict[str, int]] = None) -> Tuple[List[Any], int]:
+    """Drop the incoming rows of ``kind`` that this node has deleted: a row whose id has a
+    tombstone here, and which is the version that tombstone deleted or an earlier one of the same
+    origin, or which carries no version at all (an edge on the wire, as a rule). Without this, a
+    node that deletes a row and then pulls a peer's leaf that still holds it writes the row back
+    before its delete ever reaches the peer. A row of another origin, or a later one, is a version
+    the delete did not see, and applies. Answers the rows kept and how many were dropped, each
+    counted into ``stats['withheld_deleted']``. ``ident(row)`` gives ``(id, _origin, _seq)``."""
+    if not rows:  # an empty batch reads nothing from the store
+        return rows, 0
+    v = _vertices(store)
+    if v is None:
+        return rows, 0
+    keyed = [(r, ident(r)) for r in rows]
+    ids = sorted({str(i[0]) for _, i in keyed})
+    tombs: Dict[str, Tuple[Any, Any]] = {}
+    cx = v.db.read()
+    for at in range(0, len(ids), 500):
+        part = ids[at:at + 500]
+        for r in cx.execute(
+                "SELECT id, parent_origin, parent_seq FROM tombstone WHERE kind = ? AND id IN (%s)"
+                % ",".join("?" * len(part)), [kind] + part):
+            tombs[str(r[0])] = (r[1], r[2])
+    if not tombs:
+        return rows, 0
+    kept: List[Any] = []
+    for row, (rid, origin, seq) in keyed:
+        parent = tombs.get(str(rid))
+        if parent is not None and (
+                not isinstance(seq, int) or not isinstance(origin, str)
+                or (origin == parent[0] and isinstance(parent[1], int) and seq <= parent[1])):
+            continue
+        kept.append(row)
+    dropped = len(rows) - len(kept)
+    if stats is not None and dropped:
+        stats["withheld_deleted"] = stats.get("withheld_deleted", 0) + dropped
+    return kept, dropped
+
+
+def _apply_tombstones(store, items: List[Dict[str, Any]], *,
+                      stats: Optional[Dict[str, int]] = None) -> int:
+    """Apply a peer's tombstones (`{"tomb": ...}` lines of a leaf object). Answers how many were
+    handled.
+
+    Versions from two origins have no order (Pharos design/local-first-shard.md, conflicts on
+    catch-up), so a tombstone removes this node's copy only while that copy is the version it
+    deleted (``parent_origin``, ``parent_seq``), and the tombstone is kept here at the deleting
+    node's ``(_origin, _seq)``. A copy this node changed since is a later version, and is kept. An
+    edge arrives with no origin of its own (`_apply_edges` stamps `_consumed_edge_origin`), so a
+    mesh copy of the edge is the version deleted, and one this node made is kept. A row this node
+    no longer holds gets the tombstone alone. Authority rows (grants, keys) are never removed by a
+    tombstone: they change by their own signed rows. A removed artifact is erased as a local
+    delete erases it (`artifact_erasure.erase_artifact`). Each removal is counted into
+    ``stats["deleted"]``, each kept version into ``stats["kept_over_delete"]``."""
+    tombs = [d["tomb"] for d in items if isinstance(d.get("tomb"), dict)]
+    v, g = _vertices(store), _edges(store)
+    if not tombs or v is None:
+        return 0
+    from mantle.db import seq as _seq
+    me = _origin_of(store)
+    handled = erased = 0
+    for t in tombs:
+        kind, rid = t.get("kind"), str(t.get("id") or "")
+        origin, seq = t.get("_origin"), t.get("_seq")
+        parent = (t.get("parent_origin"), t.get("parent_seq"))
+        if not rid or not isinstance(origin, str) or not isinstance(seq, int) or origin == me \
+                or parent[0] is None:
+            continue
+        at = (origin, seq)
+        held = v.db.read().execute("SELECT _origin, _seq FROM tombstone WHERE kind = ? AND id = ?",
+                                   (kind, rid)).fetchone()
+        if held is not None and (held[0], held[1]) == at:
+            handled += 1                                  # applied on an earlier round
+            continue
+        if kind == "vertex":
+            doc = v.get_artifact(rid)
+            if doc is not None:
+                if (rid.startswith(_KEY_ROW_PREFIX) or _confers_authority(doc.get("content_type"))
+                        or not _is_replicated(doc.get("content_type"))):
+                    continue
+                if tuple(v.version_of(rid) or ()) != parent:
+                    if stats is not None:
+                        stats["kept_over_delete"] = stats.get("kept_over_delete", 0) + 1
+                    continue
+                # The same erase as a local delete: the row, its blobs no row still names, its
+                # search entries and its kept events' payloads (`artifact_erasure.erase_artifact`).
+                from mantle.services import artifact_erasure
+                artifact_erasure.erase_artifact(store, rid, settle=False, tomb_at=at)
+                erased += 1
+                if stats is not None:
+                    stats["deleted"] = stats.get("deleted", 0) + 1
+                handled += 1
+                continue
+        elif kind == "edge" and g is not None and t.get("src") and t.get("dst"):
+            src, dst, label = str(t["src"]), str(t["dst"]), str(t.get("label") or "link")
+            row = g.db.read().execute("SELECT _origin, _seq FROM edge WHERE edge_key = ?",
+                                      (bytes.fromhex(rid),)).fetchone()
+            if row is not None:
+                if (row[0], row[1]) != parent and row[0] != _consumed_edge_origin(src, dst, label):
+                    if stats is not None:
+                        stats["kept_over_delete"] = stats.get("kept_over_delete", 0) + 1
+                    continue
+                g.delete_edge(src, dst, label, tomb_at=at)
+                if stats is not None:
+                    stats["deleted"] = stats.get("deleted", 0) + 1
+                handled += 1
+                continue
+        else:
+            continue
+        if held is None:                                  # not held here: the tombstone alone
+            with v.db.write() as cur:
+                _seq.tombstone(cur, None, kind, rid, root_id=t.get("root_id"),
+                               container=t.get("container"), src=t.get("src"), dst=t.get("dst"),
+                               label=t.get("label"), is_origin=bool(t.get("is_origin")),
+                               parent=parent, at=at)
+        handled += 1
+    if erased:
+        from mantle.services import artifact_erasure
+        artifact_erasure.settle_store(store)
+    return handled
 
 
 def _withheld_endpoints(v, erecs, priv_set, *, cap: int = 200000):
@@ -1359,8 +1505,6 @@ def publish_merkle_incremental(store, *, leaves: int = 0,
                 "note": "publish_merkle_incremental needs the incremental leaf tree; use "
                         "publish_merkle for the Arcade rescan path"}
     s3 = _mesh_s3(store)
-    if s3 is None:
-        return {"published": 0, "reason": "no-s3"}
     if not leaves:
         # Keep the operating resolution equal to `natural_leaves(corpus)`. Cheap every cycle (a
         # counter compare); pays the O(N) re-stamp only on a rare sqrt boundary. Done before reading
@@ -1373,6 +1517,9 @@ def publish_merkle_incremental(store, *, leaves: int = 0,
     n = int(leaves or _store_leaves(store))
     node, f = _node_id(), _fernet(store)
     t0 = time.time()
+    # Read before the tree, so every row and tombstone the summary covers is at or below it.
+    from mantle.db import seq as _seq
+    pub_seq = _seq.high_water(v.db, _origin_of(store))
     # 1) Recompute live from the store's incremental tree, minus operational rows (M7). This writes
     #    _MERKLE_LIVE and preserves _MERKLE_PUBLISHED — refresh uploads nothing.
     rl = refresh_leaves(store, range(n), leaves=n)
@@ -1401,6 +1548,7 @@ def publish_merkle_incremental(store, *, leaves: int = 0,
                 "note": "refusing to build leaf objects that could leak withheld rows"}
     from mantle.mesh.authority import signing_key
     akey = signing_key()
+    tombs = _tombstones_by_leaf(v, n, priv_set) if changed else {}
     uploaded, truncated, incomplete = 0, False, False
     for li in changed:
         docs, v_exh = v.list_by_leaf(li)
@@ -1422,6 +1570,9 @@ def publish_merkle_incremental(store, *, leaves: int = 0,
             continue
         lines += [json.dumps(er, separators=(",", ":")) for er in erecs
                   if er.get("f") not in held and er.get("t") not in held]
+        # And the leaf's tombstones, so a peer removes what this node deleted (`_apply_tombstones`).
+        # They are not in the digest: a delete XORs its row out of the leaf, which is what moves it.
+        lines += [json.dumps({"tomb": t}, separators=(",", ":")) for t in tombs.get(li, ())]
         # An empty leaf is still uploaded as an empty object (contract M6): a missing file is an
         # unresolvable 404 diff that keeps a genuinely-empty range "differing" forever.
         s3.put("%s%s/%05d.ndjson.enc" % (_MESH_LEAF_PREFIX, node, li),
@@ -1441,8 +1592,12 @@ def publish_merkle_incremental(store, *, leaves: int = 0,
                 "reason": "upload-truncated" if truncated else "leaf-enumeration-truncated",
                 "changed": len(changed), "uploaded": uploaded, "node": node}
     # 4) Summary last (M6); then, and only here, published is equated to live.
+    # With this store's seq when the tree was read (`pub_seq`), what it has acknowledged of each
+    # peer (`acked`, `reconcile_merkle`) and when it was written (`at`, `mesh_acknowledgements`).
+    head = {**merkle.summary(live), "pub_seq": pub_seq, "acked": _acks(store)["acked"],
+            "at": int(time.time())}
     s3.put("%s%s.json" % (_MESH_MERKLE_PREFIX, node),
-           json.dumps(merkle.summary(live)).encode("utf-8"), "application/json")
+           json.dumps(head).encode("utf-8"), "application/json")
     _put_op(store, {"id": _S3_MERKLE_CURSOR, "content_type": _S3SYNC_CT, "state": "live",
                     _MERKLE_LIVE: live, _MERKLE_PUBLISHED: list(live), "root": merkle.root(live)})
     return {"leaves": n, "changed": len(changed), "uploaded": uploaded,
@@ -1542,6 +1697,70 @@ def merkle_coverage(store) -> Dict[str, Any]:
             "pct": round(100.0 * have / tot, 2) if tot else 0.0}
 
 
+def _acks(store) -> Dict[str, Any]:
+    """This node's `_MESH_ACKS` row: ``{"acked": {...}, "floor": int}``."""
+    doc = store.artifacts.get_artifact(_MESH_ACKS) or {}
+    acked = doc.get("acked") if isinstance(doc.get("acked"), dict) else {}
+    floor = doc.get("floor")
+    return {"acked": {str(k): int(v) for k, v in acked.items() if isinstance(v, int)},
+            "floor": floor if isinstance(floor, int) and not isinstance(floor, bool) else 0}
+
+
+def _put_acks(store, acked: Dict[str, int], floor: int) -> None:
+    _put_op(store, {"id": _MESH_ACKS, "content_type": _S3SYNC_CT, "state": "live",
+                    "acked": dict(acked), "floor": int(floor)})
+
+
+def set_tombstone_floor(store, seq: int) -> None:
+    """Record that this store's tombstones at or below ``seq`` (its own origin's) may be gone. From
+    then on a peer that has not acknowledged this node past ``seq`` may still hold a row one of
+    them deleted, so its rows are refused (`reconcile_merkle`) until it rejoins empty."""
+    a = _acks(store)
+    _put_acks(store, a["acked"], max(a["floor"], int(seq)))
+
+
+def _their_ack(doc: Dict[str, Any], me: str) -> int:
+    """A peer summary's acknowledgement of node ``me``: its ``acked[me]``, else 0."""
+    acked = doc.get("acked") if isinstance(doc.get("acked"), dict) else {}
+    got = acked.get(me)
+    return got if isinstance(got, int) and not isinstance(got, bool) else 0
+
+
+def mesh_acknowledgements(store, *, now: Optional[float] = None) -> Dict[str, int]:
+    """{peer node id: its acknowledgement of this node} for each enrolled mesh peer: every node
+    with a summary under `mesh/merkle/`, less `EMBER_MESH_IGNORE`, whose summary was written within
+    the tombstone horizon (`MANTLE_TOMBSTONE_HORIZON_DAYS`, default 30). A peer's acknowledgement
+    is the ``acked`` entry for this node in its summary: this node's ``pub_seq`` whose differing
+    leaves the peer has applied in full. Compaction keeps every tombstone above the least of them."""
+    import json
+    s3 = _mesh_s3(store)
+    if s3 is None:
+        return {}
+    me, skip = _node_id(), _ignored_nodes()
+    try:
+        days = float(os.getenv(TOMBSTONE_HORIZON_DAYS) or 30)
+    except ValueError:
+        days = 30.0
+    oldest = (time.time() if now is None else now) - days * 86400
+    out: Dict[str, int] = {}
+    for key in _s3_keys_after(s3, _MESH_MERKLE_PREFIX):
+        node = key[len(_MESH_MERKLE_PREFIX):].strip("/")
+        if not node.endswith(".json") or "/" in node:
+            continue
+        node = node[:-len(".json")]
+        if not node or node == me or node in skip:
+            continue
+        try:
+            doc = json.loads(s3.get(key).decode("utf-8"))
+        except Exception:
+            continue
+        at = doc.get("at")
+        if not isinstance(at, (int, float)) or at < oldest:
+            continue
+        out[node] = _their_ack(doc, me)
+    return out
+
+
 def reconcile_merkle(store, *, max_leaves: int = 64, max_seconds: float = 0.0) -> Dict[str, Any]:
     """Pull only the leaves that differ from each peer. This is the O(diff) replacement for reading
     every peer's whole log.
@@ -1557,12 +1776,16 @@ def reconcile_merkle(store, *, max_leaves: int = 64, max_seconds: float = 0.0) -
     pull the entire corpus from every peer at once.
 
     Applying a leaf is idempotent and order-independent (upsert by id), so a partial or repeated
-    transfer is always safe — there is no cursor to corrupt and nothing to roll back."""
+    transfer is always safe — there is no cursor to corrupt and nothing to roll back.
+
+    Each peer whose differing leaves this round fetched and applied in full, none truncated or
+    refused, or that has none, is acknowledged at the ``pub_seq`` of the summary read: this node's
+    next summary says so (`publish_merkle_incremental`). A peer that has not acknowledged this node
+    up to its tombstone floor (`set_tombstone_floor`) may hold a row a compacted tombstone deleted,
+    so its rows are refused and it is reported as having to rejoin empty."""
     import json
     from . import merkle
     s3 = _mesh_s3(store)
-    if s3 is None:
-        return {"applied": 0, "reason": "no-s3"}
     local = (store.artifacts.get_artifact(_S3_MERKLE_CURSOR) or {}).get(_MERKLE_LIVE)
     if not local:
         return {"applied": 0, "reason": "no-local-tree"}
@@ -1571,6 +1794,8 @@ def reconcile_merkle(store, *, max_leaves: int = 64, max_seconds: float = 0.0) -
     skip = _ignored_nodes()
     t0 = time.time()
     applied, peers, fetched = 0, {}, 0
+    acks = _acks(store)
+    acked, floor = dict(acks["acked"]), acks["floor"]
     stats = {"new": 0, "reapplied": 0}      # the genuinely-new split (#3), accumulated across peers/leaves
     # Lists keys, not prefixes. `mesh/merkle/<node>.json` is a flat object — there is no `/` after
     # the prefix, so a delimited list returns it under Contents and CommonPrefixes is always empty.
@@ -1584,11 +1809,17 @@ def reconcile_merkle(store, *, max_leaves: int = 64, max_seconds: float = 0.0) -
         if not node or node == me or node in skip:
             continue
         try:
-            theirs = merkle.load(json.loads(s3.get("%s%s.json" % (_MESH_MERKLE_PREFIX, node)).decode("utf-8")))
+            doc = json.loads(s3.get("%s%s.json" % (_MESH_MERKLE_PREFIX, node)).decode("utf-8"))
+            theirs = merkle.load(doc)
         except Exception:
             continue
         if not theirs:
             continue                        # unreadable/empty peer tree: not comparable, skip
+        their_pub = doc.get("pub_seq") if isinstance(doc.get("pub_seq"), int) else None
+        if floor and _their_ack(doc, me) < floor:
+            peers[node] = {"refused": "%s has acknowledged this node only to %d, below its tombstone "
+                                      "floor %d: it must rejoin empty" % (node, _their_ack(doc, me), floor)}
+            continue
         # `diff` compares at the common resolution t = min(len(local), len(theirs)) — a node never
         # re-shards just to talk to a peer; it compares at the coarser of the two. A differing coarse
         # index `li` maps to the peer's native leaves {li, li+t, li+2t, …} (the peer published its
@@ -1596,10 +1827,14 @@ def reconcile_merkle(store, *, max_leaves: int = 64, max_seconds: float = 0.0) -
         d = merkle.diff(local, theirs)
         if not d:
             peers[node] = 0                 # converged with this peer — the common case, costs 1 fetch
+            if their_pub is not None:
+                acked[node] = max(acked.get(node, 0), their_pub)
             continue
         t = min(len(local), len(theirs))
         span = max(1, len(theirs) // t)     # peer-native leaves folded into one coarse index
-        got = 0
+        got, done, failed = 0, 0, False
+        refused_before = (stats.get("refused_unauthorised_writes", 0),
+                          stats.get("refused_unverified_authority", 0))
         stop = False
         for li in d[:max_leaves]:
             for m in range(span):
@@ -1610,8 +1845,11 @@ def reconcile_merkle(store, *, max_leaves: int = 64, max_seconds: float = 0.0) -
                     # Mixed object: each applier takes its own lines (id vs f/t).
                     got += _apply_artifacts(store, items, stats=stats)
                     got += _apply_edges(store, items)
+                    got += _apply_tombstones(store, items, stats=stats)
                     fetched += 1
+                    done += 1
                 except Exception:
+                    failed = True
                     continue                # a missing/bad leaf just stays divergent for next round
                 if max_seconds and time.time() - t0 >= max_seconds:
                     stop = True
@@ -1620,6 +1858,11 @@ def reconcile_merkle(store, *, max_leaves: int = 64, max_seconds: float = 0.0) -
                 break
         applied += got
         peers[node] = {"differing": len(d), "pulled": min(len(d), max_leaves), "applied": got}
+        refused = (stats.get("refused_unauthorised_writes", 0),
+                   stats.get("refused_unverified_authority", 0)) != refused_before
+        if (their_pub is not None and not failed and not refused and len(d) <= max_leaves
+                and done == len(d) * span):
+            acked[node] = max(acked.get(node, 0), their_pub)
         if stop:
             break
     # The local tree is re-hashed before returning. Without this the local tree still describes the
@@ -1631,6 +1874,8 @@ def reconcile_merkle(store, *, max_leaves: int = 64, max_seconds: float = 0.0) -
     # from the incremental `merkle_leaves` in one pass anyway.
     refreshed = (refresh_leaves(store, range(len(local)), leaves=len(local))["refreshed"]
                  if fetched else 0)
+    if acked != acks["acked"]:
+        _put_acks(store, acked, floor)
     out_r = {"applied": applied, "peers": peers, "leaves_fetched": fetched, "refreshed": refreshed,
              "secs": round(time.time() - t0, 1), "node": me}
     # A leaf that keeps differing round after round with `applied` making no progress is the
@@ -1695,8 +1940,6 @@ def reach_index(store, missing_id: str, *, max_publishers: int = 4) -> Dict[str,
         _demand_touch(store, missing_id)          # re-reaching a held row is still demand
         return {"reached": True, "already_held": True}
     s3 = _mesh_s3(store)
-    if s3 is None:
-        return {"reached": False, "reason": "no-s3"}
     me, f = _node_id(), _fernet(store)
     skip = _ignored_nodes()
     # Which peers to try, measured-best first. Peers this ember knows (peer-artifacts, each carrying a

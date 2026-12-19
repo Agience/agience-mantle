@@ -11,6 +11,12 @@ passed. `hold` is what the start-up awaits before the node takes traffic: the se
 only once the start-up ends, so no request reaches a cold resolver. `ready` is what `/health` asks:
 True once the warm-up is done or its bound is reached, whether or not it finished, so a slow warm-up
 never keeps a node out of service. A node that started none is ready.
+
+`start` also asks the kernel to read the search index files ahead (`read_ahead`). A search probes
+the posting store at one page per blind token, and on a node whose index file sat mostly out of
+the page cache (1.26 GB, 11% resident on prod, 12-17) a first query read each page from disk: 6 s
+of probes that take 0.3 s cached. The kernel reads the files in the background, so it costs the
+process nothing and holds no request.
 """
 from __future__ import annotations
 
@@ -118,11 +124,44 @@ def run(db: Any, principals: List[str], until: float, now: Callable[[], float] =
     return n
 
 
+def index_files() -> List[str]:
+    """The local search index's files: each segment's database and its write-ahead log."""
+    import glob
+    from mantle.search.mantle.wiring import local_sse_root
+    root = local_sse_root()
+    return sorted(glob.glob(os.path.join(root, "*.db")) + glob.glob(os.path.join(root, "*.db-wal")))
+
+
+def read_ahead(paths: List[str]) -> int:
+    """Ask the kernel to read each of paths into the page cache in the background; how many it was
+    asked for. A platform with no `posix_fadvise` reads nothing ahead, and a file that cannot be
+    opened is passed over."""
+    advise = getattr(os, "posix_fadvise", None)
+    if advise is None:
+        return 0
+    asked = 0
+    for path in paths:
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            advise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+            asked += 1
+        except OSError:
+            logger.debug("warm-up: %s was not read ahead", path, exc_info=True)
+        finally:
+            os.close(fd)
+    return asked
+
+
 def start(db: Any, bound: Optional[float] = None, now: Callable[[], float] = time.monotonic,
           principals: Optional[List[str]] = None, warm: Callable[[Any, str], None] = warm_one,
-          thread: Callable[..., Any] = threading.Thread) -> Any:
-    """Start the warm-up of the people who hold grants on a thread of its own; `ready` is False until it is
-    done or bound seconds have passed. Returns the thread, or None when there is no one to warm."""
+          thread: Callable[..., Any] = threading.Thread, files: Optional[List[str]] = None) -> Any:
+    """Read the search index ahead, and start the warm-up of the people who hold grants on a thread of
+    its own; `ready` is False until it is done or bound seconds have passed. Returns the thread, or
+    None when there is no one to warm."""
+    read_ahead(index_files() if files is None else files)
     bound = bound_s() if bound is None else bound
     who = (grant_holders(db, most()) if principals is None else principals)[:most()]
     until = now() + bound

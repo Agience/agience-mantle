@@ -95,14 +95,10 @@ logger = logging.getLogger(__name__)
 SORT_RECENCY = "recency"
 #: The request for :data:`~mantle.search.types.ORDER_FUSED`.
 SORT_FUSED = "fused"
-#: The reciprocal rank fusion constant: a hit's share from one list is ``1/(FUSION_K + rank)``.
-#: 60 is the value the method was published with; it keeps the top few places of one list from
-#: outweighing a hit both lists agree on.
-FUSION_K = 60
 
 
 class FusedNeedsBoth(ValueError):
-    """A fused order asked of a recall that lacks query terms or a query vector."""
+    """A joined order asked of a recall that lacks query terms or a query vector."""
 
 
 #: Has this process already said that no AnchorSet is provisioned? Once per process, because
@@ -205,7 +201,7 @@ def _narrowing_text(plan: "RecallPlan") -> str:
 class _Ranked(NamedTuple):
     """One artifact that survived narrowing, in the position the result presents it.
 
-    The unit between ordering and hydration. Only a fused order (``sort="fused"``) carries
+    The unit between ordering and hydration. Only a joined order (terms and a vector) carries
     per-arm provenance: ``rank_lexical`` and ``rank_vector``, its place in each order.
 
     ``score`` is whatever put it here: the cosine on the semantic path, the integer count of
@@ -223,6 +219,8 @@ class _Ranked(NamedTuple):
     coverage: Optional[Coverage] = None
     rank_lexical: Optional[int] = None
     rank_vector: Optional[int] = None
+    #: ``(start, end)`` of the passage whose vector placed it, on the semantic path.
+    passage: Optional[tuple] = None
 
 
 class RecallPlan(NamedTuple):
@@ -446,7 +444,11 @@ class MantleSseSearchAccessor:
         # for it here would turn that correct empty answer into a raise.
         token_lookup, coverage = self._narrowing(query, plan)
 
-        if getattr(query, "sort", None) == SORT_FUSED:
+        # Terms and a vector together are ranked by both halves, vector first; `sort="fused"`
+        # asks for that order by name, and is refused when either half is missing.
+        sort = getattr(query, "sort", None)
+        if sort == SORT_FUSED or (sort in (None, "relevance") and provided_embedding
+                                  and parsed.has_topics()):
             return self._fused(query, plan, token_lookup, coverage, provided_embedding,
                                _nothing, applied_filters)
 
@@ -537,20 +539,23 @@ class MantleSseSearchAccessor:
     # ------------------------------------------------------------------
 
     def _fused(self, query, plan, token_lookup, coverage, embedding, nothing, applied_filters):
-        """Reciprocal rank fusion of the coverage order and the cosine order.
+        """The cosine order, then what only the query's terms matched, in coverage order.
 
-        The two lists rank different sets on purpose. The coverage order is what the query's terms
-        matched, as every text recall narrows. The cosine order is over everything the caller can
-        read, within the filters and the scope, so a hit near the vector that carries none of the
-        terms is still found; that is what asking for a fused order means, and why it is opt-in.
-        Both sets come from the light cone, so neither can name an artifact the caller may not
-        read.
+        The terms gate: when they match nothing the caller can read, the recall is empty. Past
+        the gate the two halves rank different sets on purpose. The cosine order is over
+        everything the caller can read, within the filters and the scope, so a hit near the
+        vector that carries none of the terms is found. The coverage order is what the terms
+        matched; a hit there that the vector did not rank follows the vector's hits. Measured on 40 questions asked
+        as a person asks (bench_recall), the vector alone finds more answers than the terms, and
+        a blend of the two (reciprocal rank fusion) finds fewer than the vector alone, so the
+        vector leads and the terms only add. Both sets come from the light cone, so neither can
+        name an artifact the caller may not read.
         """
         from mantle.search.types import SearchResult
 
         if not embedding or not plan.parsed.has_topics():
             raise FusedNeedsBoth(
-                "sort=fused fuses the query's terms with its vector, so it needs both: send "
+                "sort=fused joins the query's terms with its vector, so it needs both: send "
                 "`query_text` with at least one search term and `vector` with its `space_id`")
         def _resolve(lookup):
             return resolve_authorized_scope(
@@ -568,29 +573,28 @@ class MantleSseSearchAccessor:
         matched = _resolve(token_lookup) if token_lookup is not None else None
         lexical = (self._by_coverage(matched, coverage)
                    if matched is not None and matched.artifact_ids and coverage else [])
+        if not lexical:
+            # The quiet gate (pharos design/retrieval.md): nearest neighbours always exist, so
+            # only the terms can say "nothing here". A turn whose terms match nothing the caller
+            # can read gets nothing, whatever its vector is near.
+            return nothing(ORDER_FUSED)
 
         contexts = list(readable.contexts)
         vector = self._by_cosine(query, contexts, list(embedding), readable) if contexts else []
         if vector is None:
             # The router refused a vector this node cannot place, so the arm failing here is a
-            # fault, and a fused order with no vector half would not be one.
+            # fault, and a joined order with no vector half would not be one.
             raise RuntimeError("the vector arm could not rank this recall")
 
         rank_lex = {r.artifact_id: i + 1 for i, r in enumerate(lexical)}
         rank_vec = {r.artifact_id: i + 1 for i, r in enumerate(vector)}
-        by_id = {r.artifact_id: r for r in lexical}
-        by_id.update({r.artifact_id: r._replace(coverage=by_id[r.artifact_id].coverage)
-                      if r.artifact_id in by_id else r for r in vector})
-
-        def _fused_score(a):
-            return sum(1.0 / (FUSION_K + r) for r in (rank_lex.get(a), rank_vec.get(a)) if r)
-
-        order = sorted(by_id, key=lambda a: (
-            -_fused_score(a),
-            min(r for r in (rank_lex.get(a), rank_vec.get(a)) if r),
-            a))
-        ranked = [by_id[a]._replace(score=_fused_score(a), rank_lexical=rank_lex.get(a),
-                                    rank_vector=rank_vec.get(a)) for a in order]
+        lexical_by_id = {r.artifact_id: r for r in lexical}
+        ranked = [r._replace(coverage=lexical_by_id[r.artifact_id].coverage
+                             if r.artifact_id in lexical_by_id else r.coverage)
+                  for r in vector]
+        ranked += [r for r in lexical if r.artifact_id not in rank_vec]
+        ranked = [r._replace(rank_lexical=rank_lex.get(r.artifact_id),
+                             rank_vector=rank_vec.get(r.artifact_id)) for r in ranked]
 
         _from = max(0, int(getattr(query, "from_", 0) or 0))
         return SearchResult(
@@ -1024,6 +1028,8 @@ class MantleSseSearchAccessor:
                 authorized_artifacts=authorized.artifact_ids,
                 # Only when named, so a ranker that serves one space keeps its signature.
                 **({"space_id": space} if space else {}),
+                # The same for a caller that named its count: the ranker returns hits uncut.
+                **({} if getattr(query, "cut", True) else {"cut": False}),
             )
         except (KeyCustodyDenied, SystemicKeyFailure):
             # A custody refusal and a wholesale key fault are answers, not absences. Neither
@@ -1058,7 +1064,8 @@ class MantleSseSearchAccessor:
             if current is None or hit.score > current.score:
                 best[hit.artifact_id] = hit
         return [
-            _Ranked(h.artifact_id, h.score, h.collection_id, h.principal_id)
+            _Ranked(h.artifact_id, h.score, h.collection_id, h.principal_id,
+                    passage=getattr(h, "passage", None))
             for h in sorted(best.values(), key=lambda h: h.score, reverse=True)
         ]
 
@@ -1068,21 +1075,24 @@ class MantleSseSearchAccessor:
     ) -> List[_Ranked]:
         """The narrowed set, most of the query first, with the stem count as the score.
 
-        The key is ``(stems, bigrams, updated_at, artifact_id)``, all descending. Every part of
-        it is a number or a string the recall already holds:
+        The key is ``(weight, stems, bigrams, updated_at, artifact_id)``, all descending:
 
-        - ``stems`` — how many DISTINCT query stems the narrowing found this artifact under.
-          A count of lookups that hit, not a score. There is no document frequency in it, no
-          term frequency, no field length and no weighting of any kind: a stem found in the
-          title and a stem found in a 40 000-word body each contribute exactly 1, and a stem
-          found four times in one field contributes exactly 1. That is what makes it an
-          ordinal on the query rather than a metric on the data.
+        - ``weight`` — the matched stems, each weighted by how rare it is among the artifacts
+          that survived the meet: ``log(N / n)``, with ``N`` the survivors and ``n`` the survivors
+          found under that stem. A stem nearly every survivor carries (`how`, `do`, `what`)
+          weighs nearly nothing, so a question's subject decides the order and its function words
+          do not. Both counts are taken over ``authorized.artifact_ids`` alone, from the
+          narrowing's own ``matched``: an artifact the light cone refused is never counted, so the
+          weight says nothing about whether one exists (see :class:`.narrowing.Coverage`).
+        - ``stems`` — how many DISTINCT query stems the narrowing found this artifact under, a
+          count of lookups that hit. It breaks ties of weight and is the hit's score: an integer
+          that says exactly what it is.
         - ``bigrams`` — how many of a quoted phrase's bigrams it matched. Uniform across the
           survivors of a phrase query and zero for every unquoted one, so it breaks no tie
           today; see :mod:`.narrowing` for what making it discriminate would cost.
-        - ``updated_at`` then ``artifact_id`` — the existing recency tiebreak, unchanged. A
-          one-stem query is therefore byte-identical to :meth:`_by_recency`: every survivor
-          scores 1, so the whole order is the tiebreak.
+        - ``updated_at`` then ``artifact_id`` — the recency tiebreak. A one-stem query is
+          therefore byte-identical to :meth:`_by_recency`: every survivor carries the one stem,
+          so every weight and count is equal and the whole order is the tiebreak.
 
         Iteration is over ``authorized.artifact_ids`` and never over ``coverage``. The coverage
         map is the narrowing's own answer and is a superset of the surviving set — it can name
@@ -1095,9 +1105,18 @@ class MantleSseSearchAccessor:
         """
         stamps = authorized.updated_at
         zero = Coverage()
+        survivors = list(authorized.artifact_ids)
+        carried: Dict[str, int] = {}
+        for a in survivors:
+            for stem in coverage.get(a, zero).matched:
+                carried[stem] = carried.get(stem, 0) + 1
+        rarity = {stem: math.log(len(survivors) / n) for stem, n in carried.items()}
+        weight = {a: round(sum(rarity[stem] for stem in coverage.get(a, zero).matched), 9)
+                  for a in survivors}
         ordered = sorted(
-            authorized.artifact_ids,
+            survivors,
             key=lambda a: (
+                weight[a],
                 coverage.get(a, zero).stems,
                 coverage.get(a, zero).bigrams,
                 stamps.get(a) or "",
@@ -1829,7 +1848,9 @@ class MantleSseSearchAccessor:
                          "matched_bigrams": hit.coverage.bigrams,
                          "matched": list(hit.coverage.matched)}
                         if hit.coverage is not None
-                        else {"vector_score": hit.score}
+                        else {"vector_score": hit.score,
+                              **({"passage": {"start": hit.passage[0], "end": hit.passage[1]}}
+                                 if hit.passage else {})}
                     ),
                     # The ranker knows which collection it read this out of; the recency path
                     # was never in a collection-shaped conversation, so the doc answers for it.

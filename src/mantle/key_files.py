@@ -40,6 +40,7 @@ SECRET_NAMES = (
     "setup.token",
     "origin.private.pem",
     "licensing_private.pem",
+    "push.private.pem",
 )
 #: Earlier content keys kept for decryption (`content.key.<n>`).
 SECRET_PREFIXES = ("content.key.",)

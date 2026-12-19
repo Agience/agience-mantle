@@ -21,16 +21,21 @@ written. If an entry was co-signed and the transaction then fails (a later entry
 commit itself failing), each co-signed widening entry is withdrawn by a compensating narrowing
 entry (`compensate`), so the authority never holds reach the store does not.
 
-Each receipt (the authority's co-signature) is written in the same transaction to the
-`authority_receipt` table, keyed by the row it belongs to (`grant:<id>`, `edge:<src> <dst>`).
-The highest ledger head a receipt has named is kept there too (`ledger:head`): a receipt naming a
-lower head means the authority's ledger went backwards (truncated, or restored from an older
-copy), and the change is refused.
+Each receipt (the authority's co-signature: `seq`, `entry_hash`, `signature`, `kid`) is written in
+the same transaction into the row it co-signs (`put_receipt`): the `authority` field of a grant's
+document, and of a containment edge's props. It travels with the row, and any node verifies it
+against the authority's public keys. A row deleted takes its receipt with it. A receipt is named
+by its row's key (`grant:<id>`, `edge:<src> <dst>`), and read with `receipt_of_row`.
+The highest ledger head a receipt has named is kept as a cursor in `seq_counter`
+(`ledger:head`, `cursor`): a receipt naming a lower head means the authority's ledger went backwards
+(truncated, or restored from an older copy), and the change is refused.
 
-A withdrawal the authority did not take leaves it holding reach the store does not. That is not
-only logged: it is recorded (`authority_compensation_due`), retried before the next change and at
-startup (the inverse is a narrowing, which the system principal may make), and under threshold
-custody no further change to reach is written until it clears.
+A withdrawal the authority did not take leaves it holding reach the store does not, and a
+confirmation it did not hear leaves an entry withdrawable. Neither is kept in a table here: each is
+held in this process and retried before the next change (the inverse is a narrowing, which the
+system principal may make), and `reconcile` finds them again from Origin's own list of this
+service's unconfirmed entries, judged by the row here, at startup and on the feed interval. Under
+threshold custody no further change to reach is written while a withdrawal is owed.
 
 Under threshold custody (`MANTLE_MASTER_KEY_CUSTODY=threshold`) a change to reach with no authority
 installed is refused here, at the store, whatever wrote it. Elsewhere, with none installed, nothing
@@ -49,14 +54,16 @@ import logging
 import os
 import threading
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator, List, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 from mantle.attenuation import ACTIONS, TOP, Mask
+from mantle.db.backoff import Backoff
 
 __all__ = [
     "ReachChangeRefused", "install", "uninstall", "installed", "submit", "suspended", "proof",
     "record", "begin", "flush", "end", "abort", "compensate", "receipt_of_row", "due",
-    "retry_due",
+    "retry_due", "reconcile",
     "grant_entry", "edge_entry", "unedge_entry", "root_entry", "propagate_of", "target_digest",
     "GRANT_CT", "CONTAINS",
 ]
@@ -103,13 +110,23 @@ def batch() -> Iterator[dict]:
 
 
 def install(fn: Callable[..., Optional[dict]]) -> None:
+    """Install the authority changes to reach go to; what was owed to another is dropped."""
     global _authority
     _authority = fn
+    _forget_owed()
 
 
 def uninstall() -> None:
     global _authority
     _authority = None
+    _forget_owed()
+
+
+def _forget_owed() -> None:
+    with _owed_lock:
+        _owed.clear()
+        _owed_withdrawals.clear()
+        _retrying.clear()
 
 
 def installed() -> bool:
@@ -171,28 +188,23 @@ def submit(entry: dict) -> Optional[dict]:
 def confirm_submitted(entry: dict, receipt: Optional[dict], db=None) -> None:
     """Tell the authority the write a `submit`ted entry was made for landed. No store transaction
     carries it, so no commit confirms it: without this it stays withdrawable and on the
-    operator's unconfirmed list. One the authority does not hear is recorded in `db`'s
-    `authority_confirm_due` and told again; with no store at hand it is held in this process
-    (`_owed`) until the next retry writes it there."""
-    if not receipt:
-        return
-    confirm([(entry, receipt)])              # Origin is asked with no store lock held
-    lattice = getattr(getattr(db, "artifacts", None), "db", None)
-    if lattice is None:
-        return
-    seq = receipt.get("seq")
-    with _owed_lock:
-        if seq is None or int(seq) not in _owed:
-            return
-        _owed.discard(int(seq))
-    with lattice.write() as cur:
-        cur.execute("INSERT OR IGNORE INTO authority_confirm_due(seq) VALUES(?)", (int(seq),))
+    operator's unconfirmed list. One the authority does not hear is held as owed and told again
+    (`confirm`); after a restart `reconcile` finds it on Origin's list."""
+    if receipt:
+        confirm([(entry, receipt)])          # Origin is asked with no store lock held
 
 
-#: Seqs whose confirmation failed with no store connection at hand; written to
-#: `authority_confirm_due` by the next `retry_due`.
+#: Owed to the authority, held in this process and retried before the next change: seqs whose
+#: confirmation it did not hear, and withdrawals it did not take (`{seq: inverse entry}`). A
+#: restart loses neither: `reconcile` reads them back from Origin's list of unconfirmed entries.
 _owed: set = set()
+_owed_withdrawals: dict = {}
 _owed_lock = threading.Lock()
+#: Owed withdrawals whose retry failed, by seq: the background reconcile tries each again after its
+#: wait (`Backoff`), and its failure is said once each time what stops it changes, so a withdrawal
+#: that cannot be co-signed (no key for background work, Origin down) costs one line, not one per
+#: feed interval. A retry before a change, or at startup, is made at once.
+_retrying = Backoff()
 
 
 # -- the transaction --------------------------------------------------------------------------
@@ -268,16 +280,7 @@ def write_receipts(cur, done: List[tuple]) -> None:
     Raises `ReachChangeRefused` when a receipt names a ledger head lower than one seen."""
     for entry, receipt, key in done:
         _check_head(cur, receipt)
-        gone = entry["kind"] == "edge.remove" or (entry["kind"] == "grant"
-                                                  and entry["state"] == "deleted")
-        if gone:
-            cur.execute("DELETE FROM authority_receipt WHERE subject = ?", (key,))
-        elif receipt:
-            cur.execute(
-                "INSERT OR REPLACE INTO authority_receipt(subject, kind, seq, entry_hash, "
-                "signature, kid) VALUES(?,?,?,?,?,?)",
-                (key, entry["kind"], receipt.get("seq"), receipt.get("entry_hash"),
-                 receipt.get("signature"), receipt.get("kid")))
+        _keep_receipt(cur, entry, receipt, key)
 
 
 def flush(cur) -> List[tuple]:
@@ -299,16 +302,7 @@ def flush(cur) -> List[tuple]:
             receipt = _call(entry)
             done.append((entry, receipt))   # co-signed: withdrawn if anything below refuses
             _check_head(cur, receipt)
-            gone = entry["kind"] == "edge.remove" or (entry["kind"] == "grant"
-                                                      and entry["state"] == "deleted")
-            if gone:
-                cur.execute("DELETE FROM authority_receipt WHERE subject = ?", (key,))
-            elif receipt:
-                cur.execute(
-                    "INSERT OR REPLACE INTO authority_receipt(subject, kind, seq, entry_hash, "
-                    "signature, kid) VALUES(?,?,?,?,?,?)",
-                    (key, entry["kind"], receipt.get("seq"), receipt.get("entry_hash"),
-                     receipt.get("signature"), receipt.get("kid")))
+            _keep_receipt(cur, entry, receipt, key)
     except BaseException:
         # The transaction rolls back; `abort(conn)` then withdraws what was co-signed, and records
         # any withdrawal Origin does not take.
@@ -318,7 +312,126 @@ def flush(cur) -> List[tuple]:
     return list(done)
 
 
+def _keep_receipt(cur, entry: dict, receipt: Optional[dict], key: str) -> None:
+    """Keep a co-signed change's receipt in its row. A delete's row is gone, and its receipt with
+    it."""
+    gone = entry["kind"] == "edge.remove" or (entry["kind"] == "grant"
+                                              and entry["state"] == "deleted")
+    if not gone and receipt:
+        put_receipt(cur, key, receipt, kind=entry["kind"])
+
+
+#: The field of a grant's document, a containment edge's props, and a key principal's key
+#: artifact's document, that holds its receipt.
+RECEIPT_FIELD = "authority"
+#: The key artifact whose document carries a key principal's origin-root receipt (`root:<id>`): the
+#: artifact that makes it a key principal (`cosign_authority._key_principals`).
+KEY_PREFIX = "master-key:"
+_RECEIPT_KEYS = ("seq", "entry_hash", "signature", "kid")
+
+
+def _receipt_value(receipt: dict) -> dict:
+    return {k: receipt.get(k) for k in _RECEIPT_KEYS}
+
+
+def _edge_of(cur, key: str):
+    src, _, dst = key[len("edge:"):].partition(" ")
+    return cur.execute(
+        "SELECT edge_key, force, propagate, is_origin, order_key, props, _leaf FROM edge "
+        "WHERE src = ? AND dst = ? AND label = ?", (src, dst, CONTAINS)).fetchone()
+
+
+def put_receipt(cur, key: str, receipt: dict, kind: Optional[str] = None) -> bool:
+    """Write ``receipt`` into the row ``key`` names, with ``cur``, in the open transaction: a
+    grant's document, a key principal's key artifact's document (`root:<id>`, `KEY_PREFIX`), or a
+    containment edge's props, whose share of its merkle leaf is moved to match
+    (`edge._edge_row_content`); a vertex's leaf keys on its id and seq alone. Says whether it was
+    written."""
+    value = _receipt_value(receipt)
+    vertex = _vertex_of(key)
+    if vertex is not None:
+        cur.execute("UPDATE vertex SET doc = json_set(doc, '$.%s', json(?)) WHERE id = ?"
+                    % RECEIPT_FIELD, (json.dumps(value), vertex))
+        return cur.rowcount > 0
+    if not key.startswith("edge:"):
+        return False
+    row = _edge_of(cur, key)
+    if row is None:
+        return False
+    from mantle.db import constants as K
+    from mantle.db import seq as _seq
+    from mantle.db.edge import _edge_row_content
+    names = ("edge_key", "force", "propagate", "is_origin", "order_key", "props", "_leaf")
+    old = dict(zip(names, row))
+    blob = json.loads(old["props"]) if old["props"] else {}
+    if blob.get(RECEIPT_FIELD) == value:
+        return True
+    blob[RECEIPT_FIELD] = value
+    new = {**old, "props": json.dumps(blob)}
+    edge_key = bytes(old["edge_key"])
+    _seq.xor_leaf(cur, old["_leaf"], K.edge_hash(edge_key, _edge_row_content(old)))
+    _seq.xor_leaf(cur, old["_leaf"], K.edge_hash(edge_key, _edge_row_content(new)))
+    cur.execute("UPDATE edge SET props = ? WHERE edge_key = ?", (new["props"], old["edge_key"]))
+    return True
+
+
+def _vertex_of(key: str) -> Optional[str]:
+    """The id of the vertex whose document carries the receipt ``key`` names, or None for an edge."""
+    if key.startswith("grant:"):
+        return key[len("grant:"):]
+    if key.startswith("root:"):
+        return KEY_PREFIX + key[len("root:"):]
+    return None
+
+
+def receipt_of_row(conn, key: str) -> Optional[dict]:
+    """The receipt the row ``key`` names carries, or None."""
+    vertex = _vertex_of(key)
+    if vertex is not None:
+        r = conn.execute("SELECT json_extract(doc, '$.%s') FROM vertex WHERE id = ?"
+                         % RECEIPT_FIELD, (vertex,)).fetchone()
+    elif key.startswith("edge:"):
+        src, _, dst = key[len("edge:"):].partition(" ")
+        r = conn.execute("SELECT json_extract(props, '$.%s') FROM edge WHERE src = ? AND dst = ? "
+                         "AND label = ?" % RECEIPT_FIELD, (src, dst, CONTAINS)).fetchone()
+    else:
+        return None
+    if r is None or not r[0]:
+        return None
+    got = json.loads(r[0]) if isinstance(r[0], str) else r[0]
+    return got if isinstance(got, dict) and got.get("seq") is not None else None
+
+
+def receipt_keys(conn) -> set:
+    """The keys of every row that carries a receipt: what the authority has co-signed already."""
+    grants = conn.execute(
+        "SELECT id FROM vertex WHERE ct = ? AND json_extract(doc, '$.%s.seq') IS NOT NULL"
+        % RECEIPT_FIELD, (GRANT_CT,)).fetchall()
+    edges = conn.execute(
+        "SELECT src, dst FROM edge WHERE label = ? AND json_extract(props, '$.%s.seq') IS NOT NULL"
+        % RECEIPT_FIELD, (CONTAINS,)).fetchall()
+    roots = conn.execute(
+        "SELECT id FROM vertex WHERE id >= ? AND id < ? AND json_extract(doc, '$.%s.seq') IS NOT NULL"
+        % RECEIPT_FIELD, (KEY_PREFIX, KEY_PREFIX[:-1] + chr(ord(KEY_PREFIX[-1]) + 1))).fetchall()
+    return ({"grant:%s" % r[0] for r in grants} | {"edge:%s %s" % (r[0], r[1]) for r in edges}
+            | {"root:%s" % r[0][len(KEY_PREFIX):] for r in roots})
+
+
 _HEAD = "ledger:head"
+
+
+def cursor(c, name: str) -> Optional[Tuple[int, Optional[str]]]:
+    """A ledger cursor kept in `seq_counter` (the row named ``name``): its seq and the hash of the
+    entry it stands on, or None before the first."""
+    r = c.execute("SELECT last_seq, head FROM seq_counter WHERE origin = ?", (name,)).fetchone()
+    return (int(r[0]), r[1]) if r is not None else None
+
+
+def put_cursor(cur, name: str, seq: int, head: Optional[str] = None) -> None:
+    """Move the ledger cursor ``name`` to ``seq``, standing on the entry hashed ``head``."""
+    cur.execute("INSERT INTO seq_counter(origin, last_seq, head) VALUES(?, ?, ?) "
+                "ON CONFLICT(origin) DO UPDATE SET last_seq = excluded.last_seq, "
+                "head = excluded.head", (name, int(seq), head))
 
 
 def _check_head(cur, receipt: Optional[dict]) -> None:
@@ -326,15 +439,14 @@ def _check_head(cur, receipt: Optional[dict]) -> None:
     head = (receipt or {}).get("head_seq")
     if head is None:
         return
-    r = cur.execute("SELECT seq FROM authority_receipt WHERE subject = ?", (_HEAD,)).fetchone()
+    r = cursor(cur, _HEAD)
     seen = r[0] if r is not None else None
     if seen is not None and int(head) < int(seen):
         raise ReachChangeRefused(
             f"the authority's ledger head went backwards, from {seen} to {head}: its ledger may "
             f"have been truncated or restored from an older copy; nothing is written")
     if seen is None or int(head) > int(seen):
-        cur.execute("INSERT OR REPLACE INTO authority_receipt(subject, kind, seq) "
-                    "VALUES(?, 'head', ?)", (_HEAD, int(head)))
+        put_cursor(cur, _HEAD, int(head))
 
 
 def _inverse(entry: dict) -> Optional[dict]:
@@ -348,8 +460,8 @@ def _inverse(entry: dict) -> Optional[dict]:
 def compensate(done: List[tuple], conn=None) -> None:
     """Withdraw co-signed widening entries whose write did not commit: an added edge is removed,
     a put grant is retired. Narrowing entries need nothing: the authority is then narrower than
-    the store, which refuses rather than grants. A withdrawal the authority does not take is
-    recorded with `conn` (`authority_compensation_due`) to be retried."""
+    the store, which refuses rather than grants. A withdrawal the authority does not take is held
+    as owed (`due`) and retried; `conn` reads this store's receipts to tell a superseded one."""
     if _authority is None:
         return
     for entry, receipt in reversed(done):
@@ -366,15 +478,10 @@ def compensate(done: List[tuple], conn=None) -> None:
             if _superseded(exc, inverse, conn):
                 continue                 # our own later change stands; nothing to withdraw
             _log.error("could not withdraw authority entry %s for a write that did not commit; "
-                       "Origin holds reach this store does not (%s); recorded to retry",
+                       "Origin holds reach this store does not (%s); held to retry",
                        receipt.get("seq"), entry.get("kind"), exc_info=True)
-            if conn is not None:
-                try:
-                    conn.execute("INSERT OR REPLACE INTO authority_compensation_due(seq, entry) "
-                                 "VALUES(?, ?)", (int(receipt["seq"]), json.dumps(inverse)))
-                except Exception:  # noqa: BLE001 — the log above is then the only record
-                    _log.critical("could not record the outstanding withdrawal of authority "
-                                  "entry %s", receipt.get("seq"), exc_info=True)
+            with _owed_lock:
+                _owed_withdrawals[int(receipt["seq"])] = inverse
 
 
 _LATEST = re.compile(r"latest entry (\d+)")
@@ -401,15 +508,14 @@ def _superseded(exc: BaseException, inverse: dict, conn) -> bool:
             key = _subject_of(inverse)
             if not m or not key or conn is None:
                 return False
-            r = conn.execute("SELECT seq FROM authority_receipt WHERE subject = ?",
-                             (key,)).fetchone()
-            return r is not None and r[0] == int(m.group(1))
+            r = receipt_of_row(conn, key)
+            return r is not None and int(r["seq"]) == int(m.group(1))
     return False
 
 
 def confirm(done: List[tuple], conn=None) -> None:
     """Tell the authority these co-signed entries' writes committed, so none can be withdrawn
-    later. One it does not hear is recorded (`authority_confirm_due`) and told again."""
+    later. One it does not hear is held as owed and told again by the next `retry_due`."""
     seqs = [int(r["seq"]) for _e, r, *_k in done
             if r and r.get("seq") is not None and r.get("outcome") != "unchanged"]
     tell = getattr(_authority, "confirm", None)
@@ -418,70 +524,134 @@ def confirm(done: List[tuple], conn=None) -> None:
     try:
         tell(seqs)
     except Exception:  # noqa: BLE001 — recorded, and told again
-        _log.warning("authority entries %s committed and not yet confirmed; recorded", seqs,
-                     exc_info=True)
-        if conn is not None:
-            for s in seqs:
-                conn.execute("INSERT OR IGNORE INTO authority_confirm_due(seq) VALUES(?)", (s,))
-        else:
-            with _owed_lock:
-                _owed.update(seqs)
+        _log.warning("authority entries %s committed and not yet confirmed; held to retry",
+                     seqs, exc_info=True)
+        with _owed_lock:
+            _owed.update(seqs)
 
 
-def due(conn) -> List[tuple]:
-    """Withdrawals the authority has not taken: `[(seq, inverse entry)]`."""
-    return [(r[0], json.loads(r[1])) for r in conn.execute(
-        "SELECT seq, entry FROM authority_compensation_due ORDER BY seq").fetchall()]
+def due(conn=None) -> List[tuple]:
+    """Withdrawals the authority has not taken: `[(seq, inverse entry)]`, oldest first."""
+    with _owed_lock:
+        return sorted(_owed_withdrawals.items())
 
 
-def retry_due(conn) -> int:
-    """Submit each outstanding withdrawal again; returns how many cleared. It goes as the system
-    principal (`retry` on the installed authority), still naming the entry it withdraws, so the
-    authority takes it only while that entry is the latest change to its row."""
+def retry_due(conn, now: Optional[float] = None, *, patient: bool = False) -> int:
+    """Submit each owed withdrawal again and tell each owed confirmation again; returns how many
+    withdrawals cleared. A withdrawal goes as the system principal (`retry` on the installed
+    authority), still naming the entry it withdraws, so the authority takes it only while that
+    entry is the latest change to its row. `patient` (the background reconcile) skips each one
+    whose wait has not passed (`_retrying`); `now` is a `time.monotonic` reading."""
     if _authority is None:
         return 0
     retry = getattr(_authority, "retry", None)
     cleared = 0
-    for seq, inverse in due(conn):
+    for seq, inverse in due():
+        if patient and _retrying.waiting(seq, now) is not None:
+            continue
         try:
             if retry is not None:
                 retry(inverse, seq)
             else:
                 _authority(inverse, proof=None, compensates=seq)
         except Exception as exc:  # noqa: BLE001 — still outstanding
-            if _superseded(exc, inverse, conn):
-                conn.execute("DELETE FROM authority_compensation_due WHERE seq = ?", (seq,))
-                cleared += 1
+            if not _superseded(exc, inverse, conn):
+                why = f"{type(exc).__name__}: {exc}"
+                if _retrying.failed(seq, why, now):
+                    _log.warning("outstanding withdrawal of authority entry %s not taken yet: %s;"
+                                 " retried with back-off, up to every %.0f s",
+                                 seq, why, _retrying.most)
                 continue
-            _log.warning("outstanding withdrawal of authority entry %s not taken yet: %s",
-                         seq, exc)
-            continue
-        conn.execute("DELETE FROM authority_compensation_due WHERE seq = ?", (seq,))
+        _retrying.cleared(seq)
+        with _owed_lock:
+            _owed_withdrawals.pop(seq, None)
         cleared += 1
     tell = getattr(_authority, "confirm", None)
     with _owed_lock:
-        held = sorted(_owed)
-        _owed.clear()
-    for s in held:
-        conn.execute("INSERT OR IGNORE INTO authority_confirm_due(seq) VALUES(?)", (s,))
-    owed = [r[0] for r in conn.execute("SELECT seq FROM authority_confirm_due").fetchall()]
+        owed = sorted(_owed)
     if owed and tell is not None:
         try:
             tell(owed)
-            for s in owed:
-                conn.execute("DELETE FROM authority_confirm_due WHERE seq = ?", (s,))
         except Exception as exc:  # noqa: BLE001 — still owed
             _log.warning("authority entries %s still not confirmed: %s", owed, exc)
+        else:
+            with _owed_lock:
+                _owed.difference_update(owed)
     return cleared
 
 
-def receipt_of_row(conn, key: str) -> Optional[dict]:
-    """The receipt kept for a row, or None."""
-    r = conn.execute("SELECT seq, entry_hash, signature, kid FROM authority_receipt "
-                     "WHERE subject = ?", (key,)).fetchone()
-    if r is None:
+#: An unconfirmed entry younger than this is left to the write it was made for, which may still be
+#: landing: `reconcile` judges only older ones, so it never withdraws a change in flight.
+RECONCILE_GRACE_S = 120.0
+
+
+def _subject_of_row(row_key: Optional[str]) -> Optional[str]:
+    """This store's receipt subject for Origin's `row_key`, whose parts are newline-separated:
+    `grant ID` is `grant:ID`, `edge SRC DST` is `edge:SRC DST`."""
+    parts = (row_key or "").split("\n")
+    if parts[0] in ("grant", "key") and len(parts) == 2:
+        return f"{parts[0]}:{parts[1]}"
+    if parts[0] == "edge" and len(parts) == 3:
+        return f"edge:{parts[1]} {parts[2]}"
+    return None
+
+
+def _removes(entry: dict) -> bool:
+    return entry.get("kind") == "edge.remove" or (entry.get("kind") == "grant"
+                                                  and entry.get("state") == "deleted")
+
+
+def _when(text: Optional[str]) -> Optional[datetime]:
+    try:
+        t = datetime.fromisoformat(str(text))
+    except ValueError:
         return None
-    return {"seq": r[0], "entry_hash": r[1], "signature": r[2], "kid": r[3]}
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def reconcile(conn, *, grace_s: float = RECONCILE_GRACE_S, now: Optional[datetime] = None,
+              patient: bool = False) -> int:
+    """Settle this service's unconfirmed entries at Origin against the rows here, then retry what
+    is owed; returns how many withdrawals are still owed.
+
+    Each entry older than `grace_s` is judged by this store's receipt for its row: one naming the
+    entry, or a later entry of ours, means its write landed (or was overtaken by ours), and it is
+    confirmed. A removal whose row is gone here landed too. A widening whose row here names no such
+    receipt never landed, and is withdrawn. A narrowing that did not land leaves Origin narrower
+    than this store, which refuses rather than grants; it is left for the operator. Each entry's
+    body comes with Origin's list, so a pass reads no ledger page however many entries stay
+    unsettled. With no authority installed, or one that cannot list its entries, only what is
+    owed is retried."""
+    ask = getattr(_authority, "unconfirmed", None)
+    if ask is not None:
+        cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=grace_s)
+        landed = []
+        for e in ask():
+            seq, when = int(e["seq"]), _when(e.get("created_time"))
+            subject = _subject_of_row(e.get("row_key"))
+            if subject is None or when is None or when > cutoff:
+                continue
+            got = receipt_of_row(conn, subject)
+            if got is not None and int(got["seq"]) >= seq:
+                landed.append(seq)
+                continue
+            if not isinstance(e.get("body"), dict):
+                continue                    # an Origin that lists no bodies settles nothing here
+            body = {"kind": e.get("kind"), **e["body"]}
+            if _removes(body):
+                if got is None:
+                    landed.append(seq)
+                continue
+            inverse = _inverse(body)
+            if inverse is not None:
+                with _owed_lock:
+                    _owed_withdrawals.setdefault(seq, inverse)
+        with _owed_lock:
+            _owed.update(landed)
+    retry_due(conn, patient=patient)
+    return len(due())
+
+
 
 
 # -- entries -------------------------------------------------------------------------------------

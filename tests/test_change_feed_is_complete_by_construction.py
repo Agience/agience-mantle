@@ -222,7 +222,10 @@ WRITE_SITES: dict[tuple[str, str], tuple[str, str]] = {
                   "are superseded versions of that root, as `vertex._snapshot_prior` writes them, "
                   "and the bulk relabel of `committed` to `live` changes no value any reader "
                   "returns."),
-    ("services/schedules.py", "_fire"): (
+    ("services/workflow.py", "notify"): (
+        BOUNDARY, "a workflow notify rule's notice, made in the Inbox of the person it tells on "
+                  "the store path. Emits artifact.created for the notice."),
+    ("services/schedules.py", "record"): (
         BOUNDARY, "a schedule's firing: the work item it creates in the schedule's collection and "
                   "the schedule's own last_fired_at and count. Emits artifact.created for the item "
                   "and artifact.updated for the schedule."),

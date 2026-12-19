@@ -4,8 +4,8 @@ The store journals every grant and containment change, and each key principal's 
 it writes (`db.reach_journal`). Installed here, each entry is sent to Origin
 (`POST /internal/authority/entries`) on the acting person's own credential. Origin verifies the
 credential, checks against its own replica that this person may make the change, co-signs and
-appends it, and Origin's receipt (`seq`, `entry_hash`, `signature`, `kid`) is kept beside the row:
-in the store's `authority_receipt` table, written in the same transaction as the row.
+appends it, and Origin's receipt (`seq`, `entry_hash`, `signature`, `kid`) is kept in the row it
+co-signs (`reach_journal.put_receipt`), written in the same transaction as the row.
 
 The credential is the one a key release would show (`threshold_custody.acting_credential`): a
 person's own bearer, or for background work and the platform system principal, a delegation Origin
@@ -27,6 +27,8 @@ What happens when Origin refuses, or cannot be asked, depends on the custody mod
 from __future__ import annotations
 
 import logging
+
+from mantle.db import seq as _seq
 import os
 import threading
 from typing import Optional
@@ -168,6 +170,13 @@ class Submitter:
         if tell is not None:
             tell(list(seqs))
 
+    def unconfirmed(self) -> list:
+        """This service's entries Origin holds unconfirmed and unresolved, oldest first, each with
+        its body (`/internal/authority/entries/unconfirmed`); empty from a custodian that cannot
+        list them."""
+        ask = getattr(self.custodian, "unconfirmed_entries", None)
+        return list(ask()) if ask is not None else []
+
     def retry(self, entry: dict, seq: int) -> Optional[dict]:
         """An outstanding withdrawal of entry `seq`, submitted again by the system principal.
         Origin takes it past its compensation window, and only while that entry is still the
@@ -215,7 +224,10 @@ class Submitter:
         except reach_journal.ReachChangeRefused:
             raise
         except Exception as exc:  # noqa: BLE001 — no credential, or Origin unreachable
-            if self.mode == "enforce":
+            if self.mode == "enforce" or compensates is not None:
+                # A withdrawal has nothing of its own to write here, so one Origin was not asked
+                # about is still owed: it is raised for the caller to hold and retry, not written
+                # on as record mode writes a change on.
                 raise reach_journal.ReachChangeRefused(
                     f"the {entry.get('kind')} change could not be co-signed by Origin, and under "
                     f"threshold custody it is not written without: {exc}") from exc
@@ -279,18 +291,22 @@ def install(custodian=None) -> str:
     return m
 
 
-def retry_outstanding(db) -> int:
-    """At startup: submit again every withdrawal Origin did not take (`reach_journal.retry_due`).
-    Returns how many are still outstanding; under threshold custody, changes to reach are refused
-    while any is."""
-    conn = db.graph.db
-    with conn.write() as cur:
-        reach_journal.retry_due(cur)
-        left = len(reach_journal.due(cur))
-    if left:
+def retry_outstanding(db, patient: bool = False) -> int:
+    """At startup, and on the feed interval: settle this service's unconfirmed entries at Origin
+    against the rows here (`reach_journal.reconcile`), so a confirmation or withdrawal owed when the
+    process stopped is made after it starts. Returns how many withdrawals are still outstanding;
+    under threshold custody, changes to reach are refused while any is."""
+    global _outstanding
+    left = reach_journal.reconcile(db.graph.db.read(), patient=patient)
+    if left and left != _outstanding:            # said once per change, not each interval
         logger.error("authority ledger: %d withdrawal(s) Origin has not taken are outstanding; "
                      "changes to reach are refused under threshold custody until they clear", left)
+    _outstanding = left
     return left
+
+
+#: The outstanding withdrawals `retry_outstanding` last found.
+_outstanding = 0
 
 
 # -- what Mantle did not submit: people's changes at Origin, and the operator's -------------------
@@ -528,8 +544,7 @@ def apply_remote(db, custodian=None) -> int:
                      "the next pass, and the feed is applied meanwhile", exc_info=True)
         caught = 0
     conn = db.graph.db
-    row = conn.read().execute("SELECT seq, entry_hash FROM authority_receipt WHERE subject = ?",
-                              (_APPLIED,)).fetchone()
+    row = reach_journal.cursor(conn.read(), _APPLIED)
     after = int(row[0]) if row else 0
     # The chain continues from the last entry applied here. A cursor kept by an earlier Mantle
     # recorded no hash: its next entry starts the chain this store checks from.
@@ -550,7 +565,11 @@ def apply_remote(db, custodian=None) -> int:
             logger.error("ALARM authority ledger: %s; nothing from it on is applied", exc)
             break
         try:
-            changed = _apply_one(db, e)
+            if (e.get("body") or {}).get("kind") == "grant":
+                with _seq.caused(ACCESS_CHANGED):
+                    changed = _apply_one(db, e)
+            else:
+                changed = _apply_one(db, e)
         except Exception:  # noqa: BLE001 — not applied: the cursor stays before it
             logger.error("authority ledger: entry %s from Origin could not be applied; the feed "
                          "resumes from it", seq, exc_info=True)
@@ -562,8 +581,7 @@ def apply_remote(db, custodian=None) -> int:
         last, prev, chain_known = seq, digest, True
     if last != after:
         with conn.write() as cur:
-            cur.execute("INSERT OR REPLACE INTO authority_receipt(subject, kind, seq, entry_hash) "
-                        "VALUES(?, 'applied', ?, ?)", (_APPLIED, last, prev))
+            reach_journal.put_cursor(cur, _APPLIED, last, prev)
     if applied or caught:
         logger.warning("authority ledger: applied %d change(s) from Origin", applied + caught)
         # A grant made at Origin (an accepted invite, a revocation) holds from the moment it is
@@ -604,8 +622,7 @@ def feed_at_head(db, custodian) -> tuple:
     so it runs only once every entry Origin holds has been applied here. No answer from Origin,
     or none naming its head, is not at the head."""
     try:
-        row = db.graph.db.read().execute(
-            "SELECT seq FROM authority_receipt WHERE subject = ?", (_APPLIED,)).fetchone()
+        row = reach_journal.cursor(db.graph.db.read(), _APPLIED)
     except Exception:  # noqa: BLE001 — no receipt table: nothing applied yet
         row = None
     cursor = int(row[0]) if row else 0
@@ -685,12 +702,10 @@ def catch_up_skipped(db, custodian=None) -> int:
     leaves it undone for the next pass. A store with no cursor yet has nothing to catch up.
     Returns how many rows it wrote."""
     conn = db.graph.db
-    done = conn.read().execute("SELECT seq FROM authority_receipt WHERE subject = ?",
-                               (_CATCHUP,)).fetchone()
+    done = reach_journal.cursor(conn.read(), _CATCHUP)
     if done is not None:
         return 0
-    row = conn.read().execute("SELECT seq FROM authority_receipt WHERE subject = ?",
-                              (_APPLIED,)).fetchone()
+    row = reach_journal.cursor(conn.read(), _APPLIED)
     upto = int(row[0]) if row else 0
     feed = getattr(custodian or getattr(reach_journal._authority, "custodian", None),
                    "ledger_feed", None)
@@ -719,8 +734,7 @@ def catch_up_skipped(db, custodian=None) -> int:
             logger.warning("authority ledger: caught up %d row(s) a person's session changed",
                            applied)
     with conn.write() as cur:
-        cur.execute("INSERT OR REPLACE INTO authority_receipt(subject, kind, seq, entry_hash) "
-                    "VALUES(?, 'catchup', ?, NULL)", (_CATCHUP, upto))
+        reach_journal.put_cursor(cur, _CATCHUP, upto)
     return applied
 
 
@@ -740,9 +754,11 @@ def canonical_reach(grants: list, edges: list) -> str:
 
 def _gone_nodes(db, edges) -> set:
     """Every node deleted at Origin as this store knows it: one whose creation edge this store
-    removed (`gone:<id>`), and every member under one, by the creation edges that remain."""
-    marked = {r[0][len("gone:"):] for r in db.graph.db.read().execute(
-        "SELECT subject FROM authority_receipt WHERE kind = 'gone'").fetchall()}
+    removed (its tombstone's `is_origin`), and every member under one, by the creation edges that
+    remain."""
+    read = db.graph.db.read()
+    marked = {r[0] for r in read.execute(
+        "SELECT dst FROM tombstone WHERE kind = 'edge' AND is_origin = 1").fetchall() if r[0]}
     if not marked:
         return set()
     parent = {dst: src for src, dst, origin, _p in edges if origin}
@@ -758,11 +774,9 @@ def _gone_nodes(db, edges) -> set:
     return gone
 
 
-def reach_digest(db) -> dict:
-    """`{"digest", "grants", "edges"}`: the SHA-256 of `canonical_reach` over this store's active
-    grants and its containment edges."""
-    import hashlib
-
+def _reach(db) -> tuple:
+    """`(grants, edges, left_out)`: this store's active grants and containment edges as the digest
+    of reach takes them, and what it leaves out, by reason, as `{"reason": [ids]}`."""
     from mantle.db import lattice_api as la
 
     grants = [reach_journal.grant_entry(d) for d in la._grant_docs(db, state="active")]
@@ -771,18 +785,40 @@ def reach_digest(db) -> dict:
         "SELECT src, dst, is_origin, propagate FROM edge WHERE label = ?",
         (reach_journal.CONTAINS,)).fetchall()
     edges = [(r[0], r[1], bool(r[2]), reach_journal.propagate_of(r[3])) for r in rows]
+    left: dict = {"deny_on_gone": [], "grant_on_core_only": [], "edge_on_core_only": []}
     # A deny on a node deleted at Origin is left out, as Origin's digest leaves it out (review 15
     # and 19): it holds nothing open, since the node opens for no one.
     gone = _gone_nodes(db, edges)
-    grants = [g for g in grants if not (g["effect"] == "deny" and g["resource_id"] in gone)]
+    dead = [g for g in grants if g["effect"] == "deny" and g["resource_id"] in gone]
+    left["deny_on_gone"] = [g["grant_id"] for g in dead]
+    grants = [g for g in grants if g not in dead]
     # Reach on a node only the core holds is the core's alone, and never reaches Origin.
     only = core_only_of(grants + [{"kind": "edge.add", "src": e[0], "dst": e[1]} for e in edges], db)
     if only:
+        left["grant_on_core_only"] = [g["grant_id"] for g in grants if any(i in only for i in reach_ids(g))]
+        left["edge_on_core_only"] = ["%s>%s" % (e[0], e[1]) for e in edges
+                                     if str(e[0]) in only or str(e[1]) in only]
         grants = [g for g in grants if not any(i in only for i in reach_ids(g))]
         edges = [e for e in edges if str(e[0]) not in only and str(e[1]) not in only]
+    return grants, edges, left
+
+
+def reach_digest(db) -> dict:
+    """`{"digest", "grants", "edges"}`: the SHA-256 of `canonical_reach` over this store's active
+    grants and its containment edges."""
+    import hashlib
+
+    grants, edges, _left = _reach(db)
     text = canonical_reach(grants, edges)
     return {"digest": hashlib.sha256(text.encode("utf-8")).hexdigest(),
             "grants": len(grants), "edges": len(edges)}
+
+
+def reach_left_out(db) -> dict:
+    """What the digest of reach leaves out of this store's active grants and containment edges, by
+    reason, as `{"reason": [ids]}`: read only. Origin's replica holds what it co-signed, so a row
+    left out here and still held there reads as Origin holding more."""
+    return _reach(db)[2]
 
 
 #: The first entry the feed had still to apply when a comparison was last put off. The same one
@@ -795,8 +831,7 @@ def _feed_pending(db, custodian) -> tuple:
     applies here (`MANTLE_APPLIES`), or None. No feed, or no answer from it, is nothing pending:
     the comparison is made as it was."""
     try:
-        row = db.graph.db.read().execute(
-            "SELECT seq FROM authority_receipt WHERE subject = ?", (_APPLIED,)).fetchone()
+        row = reach_journal.cursor(db.graph.db.read(), _APPLIED)
     except Exception:  # noqa: BLE001 — no receipt table: nothing applied yet
         row = None
     cursor = int(row[0]) if row else 0
@@ -860,7 +895,8 @@ def verify_with_origin(db, custodian=None) -> Optional[bool]:
 
 def start_feed(db_factory, interval_s: float = FEED_INTERVAL_S,
                verify_interval_s: float = VERIFY_INTERVAL_S):
-    """Read the ledger every `interval_s` seconds and apply what this node did not submit, and
+    """Read the ledger every `interval_s` seconds and apply what this node did not submit, settle
+    what this node submitted and Origin holds unconfirmed (`retry_outstanding`), and
     every `verify_interval_s` compare this store's reach with Origin's replica. The comparison
     digests every grant and containment edge, so it runs on a thread of its own: a grant made at
     Origin (an accepted invite) is applied within one feed interval however long a digest takes."""
@@ -878,6 +914,8 @@ def start_feed(db_factory, interval_s: float = FEED_INTERVAL_S,
 
     for work, every, what, name in (
             (apply_remote, interval_s, "authority ledger feed", "authority-ledger-feed"),
+            (lambda db: retry_outstanding(db, patient=True), interval_s,
+             "authority ledger reconcile", "authority-ledger-reconcile"),
             (verify_with_origin, verify_interval_s, "authority ledger check of reach",
              "authority-ledger-verify")):
         threading.Thread(target=loop, args=(work, every, what), name=name, daemon=True).start()

@@ -17,9 +17,10 @@ import os
 
 import pytest
 
+from mantle.attenuation import Mask
 from mantle.core import router as core_router
 from mantle.core.service import Core
-from mantle.core.store import Store
+from mantle.core.store import GrantRow, Store
 from mantle.main import app
 from mantle.services.dependencies import AuthContext, get_auth
 
@@ -277,6 +278,62 @@ class TestAnMcpClientDoesNotWidenTheLightCone:
         """A subject that is the client id names no person with a grant, so it reaches nothing."""
         _as_mcp_client(MCP_CLIENT_ID)
         assert (await _search(client, TERM))["results"] == []
+
+
+# ── own plus shared, less what is denied ──────────────────────────────────────────────────────
+#: A word in Alice's own note and in two notes of a collection Bob shares with her.
+SHARED_TERM = "cobaltheron"
+
+
+@pytest.fixture
+def shared_world(world):
+    """`world`, plus Bob's collection shared with Alice for reading: one note in it she reads,
+    and one she is denied by a grant of its own."""
+    core, ids = world
+    alice, bob = core.session(ALICE), core.session(BOB)
+    own = alice.create(content_type=NOTE, context={"title": f"{SHARED_TERM} plan"},
+                       parent=ids["board"])["id"]
+    shelf = bob.create(content_type=NOTE, context={"title": "Shelf"})["id"]
+    shared = bob.create(content_type=NOTE, context={"title": f"{SHARED_TERM} agenda"},
+                        parent=shelf)["id"]
+    denied = bob.create(content_type=NOTE, context={"title": f"{SHARED_TERM} review"},
+                        parent=shelf)["id"]
+    core.store.put_grant(GrantRow("share-shelf", ALICE, shelf, Mask.of(("read",)).code, "active"))
+    core.store.put_grant(GrantRow("deny-review", ALICE, denied,
+                                  Mask.of(("read",), allow=False).code, "active"))
+    return core, {"own": own, "shared": shared, "denied": denied}
+
+
+@pytest.mark.anyio
+class TestASearchAnswersOwnPlusSharedLessDenied:
+    """The cone over MCP is the person's own work, plus what is shared with them, less what a
+    deny takes away: a collection shared for reading lifts its notes into the recall, and a deny
+    on one note keeps that note out even though its collection is shared."""
+
+    async def test_own_and_shared_are_found_and_the_denied_note_is_not(self, client, shared_world):
+        _, ids = shared_world
+        _as_user(ALICE)
+        out = await _search(client, SHARED_TERM)
+        assert {r["id"] for r in out["results"]} == {ids["own"], ids["shared"]}
+
+    async def test_an_mcp_client_reaches_the_same_set(self, client, shared_world):
+        _, ids = shared_world
+        _as_mcp_client(ALICE)
+        out = await _search(client, SHARED_TERM)
+        assert {r["id"] for r in out["results"]} == {ids["own"], ids["shared"]}
+
+    async def test_the_denied_note_is_indistinguishable_from_no_match(self, client, shared_world):
+        _as_user(ALICE)
+        denied = await _search(client, "review")
+        nothing = await _search(client, "nosuchwordanywhere")
+        assert denied["results"] == [] and _same_but_the_echo(denied, nothing)
+
+    async def test_the_owner_still_finds_both_shelf_notes(self, client, shared_world):
+        """The control: the deny is Alice's, so Bob's own recall is untouched."""
+        _, ids = shared_world
+        _as_user(BOB)
+        out = await _search(client, SHARED_TERM)
+        assert {r["id"] for r in out["results"]} == {ids["shared"], ids["denied"]}
 
 
 # ── an anonymous call is refused ──────────────────────────────────────────────────────────────

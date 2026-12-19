@@ -33,7 +33,7 @@ empty, it records no change for an authority and makes no call to one.
      first token the authority issued. It reads `ORIGIN_URI` (or `EMBER_ORIGIN_URI`) from the
      environment.
 
-   [ORIGIN.md](ORIGIN.md) covers adding Origin to a node later, and what it does while Origin cannot
+   [AUTHORITY.md](AUTHORITY.md) covers adding an authority to a node later, and what it does while it cannot
    be reached.
 
    A node may name an authority service (`MANTLE_AUTHORITY_SERVICE_URI`) in Origin's place for
@@ -86,6 +86,14 @@ empty, it records no change for an authority and makes no call to one.
    redirects, and only to public addresses unless `MANTLE_REFERENCE_FETCH_PRIVATE=1`. A plain
    content read fetches nothing. Off: `MANTLE_REFERENCE_FETCH=off`.
 
+10. **A home node's origin**, at the address it enrolled from (`python -m mantle.system.enrol_home
+    --source URL --node ID`), each mesh round: its lane is read from there, and its owner's writes
+    put back, over https at `/mesh/plane/`, on the sign-in `mantle-login` keeps for that address.
+    Only on a node enrolled with `--node`. Off: enrol without `--node`.
+11. **A web push service**, at the `endpoint` of each push subscription a person enrolled in their
+    Inbox, once per notice put there: one encrypted push naming the notice's title and the artifact
+    it is about. Only to devices a person enrolled. Off: enrol none, or delete the subscription.
+
 Signed CDN links (`CLOUDFRONT_*`) are made locally and open no connection. Mantle calls no
 embedding service: a vector comes from its writer.
 
@@ -108,11 +116,24 @@ that imports one and is not named here, and on a module named here that no longe
 - 7, a key-wrapping service: `src/mantle/search/mantle/key_provider.py`.
 - 8, an event broker: `src/mantle/events/event_backplane.py`.
 - 9, the source of an artifact held by reference: `src/mantle/services/content_reference.py`.
+- 10, a home node's origin: `src/mantle/mesh/home_lane.py`, and `src/mantle/mesh/core_plane.py` (its
+  core's round with that node, `/core/roots` and `/core/peer`, on the owner's sign-in).
+- 11, a web push service: `src/mantle/services/webpush.py`.
 
 These are commands a person runs. `mantle-serve` never runs them, and each connects only to what
 its own command line names:
 
 - `src/mantle/scripts/doctor.py`: the node's own port on this machine.
+- `src/mantle/scripts/import_sources.py`: the shard its `--url` names, 127.0.0.1:8081 by default;
+  with the `[embed]` extra, the Hugging Face hub once, for the model's weights if not cached.
+- `src/mantle/scripts/mcp_stdio.py`: with `--url`, the node it names, for each MCP message it
+  passes on; with the `[embed]` extra, the Hugging Face hub once at the first search, for the
+  model's weights if not cached.
+- `src/mantle/scripts/login.py`: the node its `--url` names, for the issuer it trusts, then that
+  issuer's discovery document and token endpoint; it listens on 127.0.0.1 at its callback port
+  for the issuer's answer, which the person's browser carries.
+- `src/mantle/scripts/service.py`: the node it runs, on 127.0.0.1 at its own port, to see it answer.
+- `src/mantle/scripts/follow.py`: the source node its `--source` names, to follow one root there.
 - `src/mantle/scripts/promote_collection.py`: the two nodes it promotes between.
 - `src/mantle/scripts/review_installation.py` and `src/mantle/scripts/report_usage_snapshot.py`:
   the licensing endpoint they are given.

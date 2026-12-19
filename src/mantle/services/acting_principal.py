@@ -42,7 +42,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Iterator, Optional
 
 __all__ = [
@@ -211,6 +211,11 @@ class ActingPrincipal:
     #: same self-asserted-operand defect this module exists to remove.
     source: str = "request"
 
+    #: The digest of the permission slip (`mantle.slip`) this work acts on, when it acts on one
+    #: (`acting_on_slip`): what it writes names it, so provenance runs back to the person's signed
+    #: approval.
+    slip: Optional[str] = None
+
     #: The caller's own credential, forwarded to Origin for a key-share release and never read
     #: here. See :class:`ForwardedCredential`. Excluded from repr and equality.
     credential: Optional[ForwardedCredential] = field(default=None, repr=False, compare=False)
@@ -356,12 +361,28 @@ def acting_as(
         scope=scope,
         narrowed=narrowed,
         source=source,
+        slip=outer.slip if outer is not None else None,
         credential=credential,
         key_credential=key_credential,
     )
     token = _acting.set(principal)
     try:
         yield principal
+    finally:
+        _acting.reset(token)
+
+
+@contextmanager
+def acting_on_slip(digest: str) -> Iterator[ActingPrincipal]:
+    """Run a block as the principal acting now, on the permission slip whose digest is ``digest``
+    (`mantle.slip.digest`, checked by the caller before it acts): everything the block writes, and
+    every principal it acts as, names the slip."""
+    outer = _acting.get()
+    if outer is None:
+        raise NoActingPrincipal("no acting principal to act on a slip")
+    token = _acting.set(replace(outer, slip=str(digest)))
+    try:
+        yield _acting.get()
     finally:
         _acting.reset(token)
 

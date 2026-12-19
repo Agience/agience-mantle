@@ -34,7 +34,7 @@ under its hostname and forks the mesh") — and never paste a literal origin in 
 """
 from __future__ import annotations
 
-from typing import Any, NamedTuple, Optional
+from typing import NamedTuple, Optional
 
 from .constants import (CAS_PREFIX, CRUDEASIO, DEFAULT_LEAVES, EDGE_FORCES,
                         LEGACY_LIVE_STATES, LIVE_STATES,
@@ -45,7 +45,7 @@ from .constants import (CAS_PREFIX, CRUDEASIO, DEFAULT_LEAVES, EDGE_FORCES,
 from .edge import LatticeGraphStore
 from .schema import ALL_DDL, ensure_schema
 from .seq import (LatticeConn, SeqAllocator, allocator_for, check_tail,
-                  counter_of, high_water, max_observed, seq_accounting)
+                  high_water, max_observed, seq_accounting)
 from .vertex import LatticeArtifactStore, ListIndexUnbuilt
 
 __all__ = [

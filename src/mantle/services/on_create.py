@@ -55,7 +55,14 @@ what the token is: ``acts`` (the agent it acts as; left out, it is the person's 
 naming any of them holds no token until the first update that names them issues it, under the
 same rules; once issued, none of them changes, an empty one included, and archiving the artifact
 ends the token (`services.artifact_tokens`). Only the person who created the artifact issues its
-token, and neither a create nor an update supplies the hash or the hint.
+token, and neither a create nor an update supplies the hash or the hint. A rule's ``seals_to``
+names the field that may name a persona (`credential_sealing.USING_PERSONAS`): the token is then
+also answered sealed to that persona's enrolled key, bound to the artifact's root id, under
+``issued["sealed"][field]``, so the person can hand it to that persona's host without it being
+readable on the way (architecture section 44, acting for a person in a channel). A rule's
+``sender`` names the field that keeps the address the person's issuer verified, from the session
+that issues the token, sealed to the person (`artifact_tokens.sender_of`): an invite sent with the
+token names its sender by it. A session with no verified address keeps none there.
 
 A field may also carry ``on_update: {"stamp": "caller" | "time", "when": <field>}``. An update that
 changes ``when`` sets the field to the caller (``modified_by``) or the time; any other write keeps
@@ -577,14 +584,32 @@ def _token(entity: Any, field: str, rule: dict, ctx: Dict[str, Any], auth: Any) 
         until = parse_time(ctx.get(ends))
         if until is None or until <= datetime.now(timezone.utc):
             raise CreateRefused(422, f"{ends} is a time in the future; nothing was created")
+    from mantle.services.credential_sealing import USING_PERSONAS, seal_for_personas
+    seals_to = rule.get("seals_to")
+    persona = ctx.get(seals_to) if seals_to else None
+    if persona not in (None, "") and persona not in USING_PERSONAS:
+        raise CreateRefused(422, f"{seals_to} names the persona the token is sealed to, one of "
+                                 f"{', '.join(USING_PERSONAS)}; nothing was created")
     root = str(getattr(entity, "root_id", None) or entity.id)
     raw = f"{rule['prefix']}{root}.{secrets.token_urlsafe(32)}"
+    sealed = seal_for_personas(root, raw, (persona,)) if persona else {}
+    if persona and not sealed:
+        raise CreateRefused(422, f"{persona} has no enrolled key to seal the token to; nothing "
+                                 "was created")
     ctx[field] = token_hash(raw)
     if rule.get("hint"):
         ctx[rule["hint"]] = raw[-4:]
+    if rule.get("sender"):
+        ctx.pop(rule["sender"], None)
+        address = (getattr(auth, "email", None) or "").strip()
+        if address and getattr(auth, "email_verified", False):
+            from mantle.services.artifact_tokens import seal_sender
+            ctx[rule["sender"]] = seal_sender(owner or str(getattr(auth, "user_id", "") or ""), address)
     issued = _issued.get()
     if issued is not None:
         issued[field] = raw
+        if sealed:
+            issued.setdefault("sealed", {})[field] = sealed
 
 
 def _token_says(rule: dict, ctx: Dict[str, Any]) -> bool:

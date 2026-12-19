@@ -1,11 +1,17 @@
-"""Sign each core node whose record was written before the core signed its versions.
+"""Sign each core record written before the core signed its versions, and link them into chains.
 
 WHY. Each write on the core makes a version signed by its writer and naming its parent's digest
-(`mantle.core.seal`, Pharos §24). A record written before that carries no signature, so its node
-has no version to verify and its next write would start the chain afresh. This signs each such
-record where it is, as its node's first version (no parent), by the core's custodian
-(`CUSTODIAN`): the record is what the core held, and the custodian is who vouches for it. Nothing
-else changes: the node keeps its content, its times and its History.
+(`mantle.core.seal`, Pharos §24), and History and Trash read that chain. A record written before
+carries no signature: a node's head, and each version the store folded into the chain from the
+`versions` table it kept then (`mantle.core.store`). This signs a node's unsigned versions in the
+order they were written, each naming the one before it, the oldest its node's first, and then its
+unsigned head, naming the newest of them and carrying the node's archive state, all by the core's
+custodian (`CUSTODIAN`): the records are what the core held, and the custodian vouches for them.
+Nothing else changes: each keeps its content, its version id and its time.
+
+A node whose head is already signed has its unsigned versions signed among themselves but not
+linked to it (`detached`): a signed record is never re-signed. A node it signs has each kept
+version held whole, so no delta is left against a record this changed.
 
 Idempotent: a signed record is left as it is. No reverse: a reader that does not know the
 signature fields ignores them.
@@ -27,32 +33,55 @@ BATCH = 500
 
 
 def sign_core_versions(core, *, dry_run: bool = False) -> dict:
-    from mantle.core.seal import Seal
+    from mantle.core import history
+    from mantle.core.seal import digest
     from mantle.core.store import Node
 
-    store, seal = core.store, Seal(core.secret)
-    counts = {"signed": 0, "kept": 0}
+    store, seal = core.store, core.seal()
+    counts = {"signed": 0, "versions": 0, "detached": 0, "kept": 0}
     after = ""
     while True:
         page = store.page(after=after, limit=BATCH)
         if not page:
             return counts
         after = page[-1].id
-        todo = []
         for n in page:
-            record = seal.open(n.root_id, n.id, n.sealed) if n.sealed else None
-            if record is None or record.get("sig"):
+            head = seal.open(n.root_id, n.id, n.sealed) if n.sealed else None
+            old = store.unsigned_versions(n.id)
+            if head is None or (head.get("sig") and not old):
                 counts["kept"] += 1
                 continue
-            counts["signed"] += 1
-            todo.append(Node(n.id, n.root_id, n.content_type, n.created_at, n.updated_at,
-                             seal.seal(n.root_id, n.id,
-                                       seal.sign(n.id, record, by=CUSTODIAN, parent=None)),
-                             n.content_ref))
-        if todo and not dry_run:
+            # Every kept version of the node is held whole from here, since a delta's base may be
+            # one this signs; a version already signed keeps its record and its digest.
+            unsigned = set(old)
+            records = {v: history.record(store, seal, n, v)[1] for v, _ in store.versions(n.id)}
+            writes, parent = [], None
+            for version in old:
+                record = seal.sign(n.id, records[version], by=CUSTODIAN, parent=parent)
+                parent = digest(record)
+                writes.append((version, record, parent))
+            writes += [(v, r, digest(r)) for v, r in records.items() if v not in unsigned and r]
+            counts["versions"] += len(old)
+            if head.get("sig"):
+                counts["detached"] += len(old)
+                signed_head = None
+            else:
+                archived = store.archived_state(n.id)
+                record = {k: v for k, v in head.items() if k != "archived"}
+                if archived:
+                    record["archived"] = archived
+                signed_head = Node(n.id, n.root_id, n.content_type, n.created_at, n.updated_at,
+                                   seal.seal(n.root_id, n.id,
+                                             seal.sign(n.id, record, by=CUSTODIAN, parent=parent)),
+                                   n.content_ref)
+                counts["signed"] += 1
+            if dry_run:
+                continue
             with store.write():
-                for n in todo:
-                    store.put_node(n)
+                for version, record, d in writes:
+                    store.rewrite_version(n.id, version, seal.seal(n.root_id, n.id, record), d)
+                if signed_head is not None:
+                    store.put_node(signed_head)
 
 
 def main() -> int:

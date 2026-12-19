@@ -1,4 +1,4 @@
-"""The durable event log records changes in the order they were committed.
+"""The durable feed records changes in the order they were committed.
 
 The log row is written inside the same transaction as the change it announces, so concurrent
 writers cannot interleave: whichever write commits first also holds the lower log seq. A write
@@ -32,7 +32,8 @@ def log(store):
     runner = threading.Thread(target=loop.run_forever, daemon=True)
     runner.start()
     event_bus.set_event_loop(loop)
-    log = event_bus.open_event_log(store)
+    from mantle.events.row_feed import RowFeed
+    log = RowFeed(store.conn)
     event_bus.set_event_log(log)
     yield log
     event_bus.set_event_log(None)

@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 from jose import jwt
 
-from prism.trust.identity import IdentityProvider, Principal, ProviderError, provider_for
+from prism.trust.identity import IdentityProvider, Principal, ProviderError, provider_for, user_id_for
 
 from mantle import config
 from mantle.services.jwk_thumbprint import names_key
@@ -207,6 +207,19 @@ class OidcVerifier:
         # The platform's own services + Origin-signed user tokens are verified the
         # SAME generic way — load the manifest's service anchors as issuers too.
         self._load_manifest_anchors()
+        self._load_upstreams()
+
+    def _load_upstreams(self) -> None:
+        """Trust the sign-in of each node this home node was enrolled from, for the owner who
+        enrolled it, who is then the same person here (`mesh.upstream_trust`). The manifest and
+        the configured issuers win an issuer they name."""
+        from mantle.mesh import upstream_trust
+
+        for e in upstream_trust.entries():
+            iss, jwks, owner = e.get("issuer"), e.get("jwks"), e.get("owner")
+            if iss and owner and isinstance(jwks, dict) and iss not in self._by_iss:
+                self._by_iss[iss] = {"issuer": iss, "jwks": jwks, "audience": None,
+                                     "subjects": [owner]}
 
     def refresh_from_db(self, db: Any) -> None:
         """Reload trusted-issuer artifacts from the store and rebuild trust maps."""
@@ -292,6 +305,11 @@ class OidcVerifier:
         p = self.provider(iss)
         return p.principal(claims) if p is not None else None
 
+    def is_upstream(self, iss: Optional[str]) -> bool:
+        """True for the sign-in of a node this home node was enrolled from (`_load_upstreams`):
+        an Origin, whose person's token is taken addressed to Mantle, as this node's own is."""
+        return "subjects" in (self._by_iss.get(iss or "") or {})
+
     def is_trusted(self, iss: Optional[str]) -> bool:
         """True only for configured EXTERNAL OIDC IdPs — not the platform's own
         manifest anchors. Drives tenant namespacing + the dependencies aud-skip."""
@@ -328,10 +346,28 @@ class OidcVerifier:
             return None
         if cfg.get("subject_claim", "sub") == "email":
             email = _verified_email(claims)
-            tenant = self.tenant_for(iss) or iss
-            return str(uuid.uuid5(_USER_NS, f"{tenant}\nemail:{email}")) if email else None
+            return self.person_id(iss, email) if email else None
         who = self.principal(claims)
-        return who.user_id if who is not None else None
+        return self.person_id(iss, who.subject) if who is not None else None
+
+    def person_id(self, iss: Optional[str], name: Optional[str]) -> Optional[str]:
+        """The user id a trusted external issuer's person has, from the name the issuer gives them:
+        their address when it names people by email (``"subject_claim": "email"``), else their
+        subject. The same id the person's own token derives at sign-in (`external_user_id`), so a
+        grant can name someone who has never signed in. None for an issuer not trusted, or a name
+        that is not one (an email issuer's name with no ``@``)."""
+        cfg = self._external.get(iss or "")
+        name = (name or "").strip()
+        if cfg is None or not name:
+            return None
+        if cfg.get("subject_claim", "sub") == "email":
+            email = name.lower()
+            if "@" not in email:
+                return None
+            tenant = self.tenant_for(iss) or iss
+            return str(uuid.uuid5(_USER_NS, f"{tenant}\nemail:{email}"))
+        p = self.provider(iss)
+        return user_id_for(p.tenant, name) if p is not None else None
 
     def verify(self, token: str, *, expected_audience: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Verify an external-IdP token. Returns claims, or None if not trusted /
@@ -343,6 +379,9 @@ class OidcVerifier:
         cfg = self._by_iss.get(iss)
         if cfg is None:
             return None
+        if cfg.get("subjects") is not None and (
+                jwt.get_unverified_claims(token).get("sub") not in cfg["subjects"]):
+            return None                       # an enrolled source's sign-in, for its owner only
         try:
             kid = jwt.get_unverified_header(token).get("kid", "")
         except Exception:

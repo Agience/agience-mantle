@@ -87,8 +87,10 @@ class ReachChangeConflict(_journal.ReachChangeRefused):
 
 
 def _receipt_seq(c, key: str):
-    r = c.execute("SELECT seq FROM authority_receipt WHERE subject = ?", (key,)).fetchone()
-    return r[0] if r is not None else None
+    """The seq of the co-signed change the row ``key`` names carries (`reach_journal.put_receipt`),
+    or None."""
+    r = _journal.receipt_of_row(c, key)
+    return r["seq"] if r is not None else None
 
 
 class _Reserved(BaseException):
@@ -588,11 +590,11 @@ def write_mark(db: LatticeConn) -> Tuple[Tuple[str, int], ...]:
 
 
 def max_observed(db: LatticeConn, origin: str) -> int:
-    """Highest `_seq` actually present in `vertex ∪ edge` for `origin`. Two
+    """Highest `_seq` actually present in `vertex ∪ edge ∪ tombstone` for `origin`. Three
     index-only seeks; never a scan, never a `count(*)`."""
     best = 0
     cur = db.read()
-    for table in ("vertex", "edge"):
+    for table in ("vertex", "edge", "tombstone"):
         r = cur.execute(
             "SELECT _seq FROM %s WHERE _origin = ? ORDER BY _origin DESC, _seq DESC LIMIT 1"
             % table, (origin,)).fetchone()
@@ -746,6 +748,64 @@ def reach_moved(cur: sqlite3.Cursor, kind: str, src: Optional[str] = None,
     request_scope.reach_moved()
 
 
+#: The named event the writes in this context are made for, stamped on each row they write.
+_CAUSE: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("write_cause",
+                                                                         default=None)
+
+
+@contextmanager
+def caused(name: str) -> Iterator[None]:
+    """Write the rows inside this block for the named event `name` (`workspace.binding.set`,
+    `access.changed`, ...): each vertex, edge and tombstone row they write records it in its
+    `cause`, so the change feed, which reads rows, names the event as the write did."""
+    token = _CAUSE.set(name)
+    try:
+        yield
+    finally:
+        _CAUSE.reset(token)
+
+
+def cause() -> Optional[str]:
+    """The named event the current write is made for, or None for a plain write."""
+    return _CAUSE.get()
+
+
+def tombstone(cur: sqlite3.Cursor, alloc: "SeqAllocator", kind: str, row_id: str, *,
+              root_id: Optional[str] = None, container: Optional[str] = None,
+              src: Optional[str] = None, dst: Optional[str] = None,
+              label: Optional[str] = None, is_origin: bool = False,
+              parent: Optional[Tuple[Any, Any]] = None,
+              at: Optional[Tuple[str, int]] = None) -> int:
+    """Leave the tombstone of an accounted delete, in the deleting transaction: the row's identity
+    at a fresh seq from `alloc`, as an update takes one, with no content (`schema.TOMBSTONE_DDL`),
+    and ``parent``, the ``(_origin, _seq)`` of the version it deleted. `is_origin` marks a creation
+    edge's. ``at`` is a peer's tombstone applied here: it keeps the deleting node's
+    ``(_origin, _seq)`` rather than taking a seq of this node's. The tombstone it replaces, from an
+    earlier delete of the same id, vacates its seq. Answers the tombstone's seq."""
+    prev = cur.execute("SELECT _origin FROM tombstone WHERE kind = ? AND id = ?",
+                       (kind, row_id)).fetchone()
+    if prev is not None:
+        vacate(cur, prev[0])
+    if at is None:
+        origin, seq = alloc.origin, alloc.allocate(cur)
+    else:
+        origin, seq = str(at[0]), int(at[1])
+        observe_seq(cur, origin, seq)
+    p_origin, p_seq = parent if parent is not None else (None, None)
+    cur.execute(
+        "INSERT INTO tombstone(kind, id, root_id, container, src, dst, label, _origin, _seq,"
+        " deleted_at, cause, is_origin, parent_origin, parent_seq)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(kind, id) DO"
+        " UPDATE SET root_id=excluded.root_id, container=excluded.container, src=excluded.src,"
+        " dst=excluded.dst, label=excluded.label, _origin=excluded._origin, _seq=excluded._seq,"
+        " deleted_at=excluded.deleted_at, cause=excluded.cause, is_origin=excluded.is_origin,"
+        " parent_origin=excluded.parent_origin, parent_seq=excluded.parent_seq",
+        (kind, row_id, root_id, container, src, dst, label, origin, seq, time.time(),
+         cause(), 1 if is_origin else 0, p_origin, p_seq))
+    bump(cur, _schema.c_rows(origin), 1)
+    return seq
+
+
 def vacate(cur: sqlite3.Cursor, origin: Any, *, rows_delta: int = -1) -> None:
     """Record that one seq belonging to `origin` has been vacated.
 
@@ -758,6 +818,27 @@ def vacate(cur: sqlite3.Cursor, origin: Any, *, rows_delta: int = -1) -> None:
         return
     bump(cur, _schema.c_rows(origin), rows_delta)
     bump(cur, _schema.c_vacated(origin), 1)
+
+
+def compact_tombstones(db: LatticeConn, acked: Optional[Dict[str, int]]) -> int:
+    """Remove the tombstones every reader of this store has acknowledged, each vacating its seq, so
+    `live_rows + vacated == last_seq` still balances. ``acked`` is the reader floor, per origin:
+    the seq every reader has taken, an origin it does not name at 0, so a tombstone at
+    ``(_origin, _seq)`` goes once ``acked[_origin] >= _seq``; ``None`` is no reader at all, and
+    every tombstone goes. A creation edge's tombstone (`is_origin`) is kept whatever the floor: the
+    reach digest reads it as a member deleted at Origin (`authority_ledger._gone_nodes`). Answers
+    how many went."""
+    gone = 0
+    with db.write() as cur:
+        rows = cur.execute(
+            "SELECT kind, id, _origin, _seq FROM tombstone WHERE is_origin = 0").fetchall()
+        for kind, row_id, origin, seq in rows:
+            if acked is not None and int(acked.get(str(origin), 0)) < int(seq):
+                continue
+            cur.execute("DELETE FROM tombstone WHERE kind = ? AND id = ?", (kind, row_id))
+            vacate(cur, origin)
+            gone += 1
+    return gone
 
 
 def seq_accounting(db: LatticeConn, origin: str, *, scan: bool = False) -> Dict[str, Any]:
@@ -818,7 +899,9 @@ def seq_accounting(db: LatticeConn, origin: str, *, scan: bool = False) -> Dict[
             "SELECT COUNT(_seq) FROM ("
             "  SELECT _seq FROM vertex WHERE _origin = ?"
             "  UNION"
-            "  SELECT _seq FROM edge   WHERE _origin = ?)", (origin, origin)).fetchone()
+            "  SELECT _seq FROM edge   WHERE _origin = ?"
+            "  UNION"
+            "  SELECT _seq FROM tombstone WHERE _origin = ?)", (origin, origin, origin)).fetchone()
         live = int(r[0]) if r else 0
         source = "scan"
     else:
@@ -857,14 +940,45 @@ def recorded_leaves(cur: sqlite3.Cursor, current: int) -> int:
     return int(row[0]) if row and row[0] is not None else int(current)
 
 
+#: The leaf of a row that never leaves this node (B-9120): a row of a collection this node keeps local, and an edge
+#: that touches one. `xor_leaf` adds nothing for it, so it is in no digest, and no leaf lists it, so it is in no leaf
+#: object and no resolve answer. Which collections are local is this box's own record (`LOCAL_KEY` in `meta`), never
+#: replicated: a node keeps local what it holds for itself, as home keeps Ember's curriculum.
+LOCAL_LEAF = -1
+LOCAL_KEY = "local.collections"
+
+
+def local_collections(cur: sqlite3.Cursor) -> frozenset:
+    """The ids of the collections this node keeps local: one key read."""
+    row = cur.execute("SELECT v FROM meta WHERE k = ?", (LOCAL_KEY,)).fetchone()
+    try:
+        return frozenset(json.loads(row[0])) if row and row[0] else frozenset()
+    except (TypeError, ValueError):
+        return frozenset()
+
+
+def is_local(cur: sqlite3.Cursor, doc: dict) -> bool:
+    """Whether a row stays on this node: its collection (`collection_id`, or one of `collections`) is kept local."""
+    return is_local_in(local_collections(cur), doc)
+
+
+def is_local_in(local, doc: dict) -> bool:
+    """Whether doc's collection (`collection_id`, or one of `collections`) is in the set local."""
+    if not local:
+        return False
+    named = [doc.get("collection_id")] + list(doc.get("collections") or [])
+    return any(str(c) in local for c in named if c)
+
+
 def xor_leaf(cur: sqlite3.Cursor, leaf: int, value: int) -> None:
     """XOR `value` into leaf `leaf`. XOR is its own inverse, so a row UPDATE is
     `xor_leaf(old_hash)` then `xor_leaf(new_hash)` and a DELETE is just
     `xor_leaf(old_hash)` — which is exactly why XOR-of-row-hashes was chosen over
     a sorted hash. Digests are stored as 8 RAW BYTES, never as INTEGER: row
     hashes are unsigned 64-bit and SQLite INTEGER is signed, so an integer column
-    wraps half the key space negative and breaks the XOR round-trip."""
-    if not value:
+    wraps half the key space negative and breaks the XOR round-trip. A local row's
+    leaf (`LOCAL_LEAF`) is in no tree."""
+    if not value or leaf == LOCAL_LEAF:
         return
     r = cur.execute("SELECT digest FROM leaf_digest WHERE leaf = ?", (leaf,)).fetchone()
     old = int.from_bytes(r[0], "big") if r else 0

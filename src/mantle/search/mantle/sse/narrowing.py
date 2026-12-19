@@ -564,8 +564,13 @@ class TokenNarrower:
         """Whether the owner still holds legacy whole-slot postings. A token with no entries is
         looked up in the legacy layout only then: nearly every token a query asks misses, so for
         an owner with none that second round read the store again for nothing."""
-        ask = getattr(self._postings, "has_legacy_postings", None)
-        return True if ask is None else bool(ask(principal_id))
+        return principal_id in self._legacy_owners([principal_id])
+
+    def _legacy_owners(self, principal_ids) -> set:
+        """Those of ``principal_ids`` that may hold legacy whole-slot postings, asked of the store
+        in one read; all of them for a store that cannot say."""
+        ask = getattr(self._postings, "legacy_owners", None)
+        return set(principal_ids) if ask is None else set(ask(principal_ids))
 
     def _query_terms(self, stems: Sequence[str], *, is_phrase: bool) -> list:
         terms = list(stems)
@@ -593,7 +598,7 @@ class TokenNarrower:
         entries = across(pairs)
         read = time.perf_counter()
         legacy_across = getattr(self._postings, "get_postings_across", None)
-        legacy_owners = ({p for p in opened if self._has_legacy(p)} if legacy_across else set())
+        legacy_owners = self._legacy_owners(opened) if legacy_across else set()
         missing = [pair for pair in pairs if pair[0] in legacy_owners and pair not in entries]
         legacy = legacy_across(missing) if missing else None
         if laps is not None:

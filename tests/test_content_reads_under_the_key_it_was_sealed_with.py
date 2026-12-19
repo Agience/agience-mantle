@@ -112,3 +112,19 @@ class TestTheReadFindsTheSealingPrincipal:
                    _opens_only_for("nobody-here")):
             doc_boundary.decrypt_artifact_content(doc, strict=False)
         assert doc["content"] == ""
+
+    def test_when_no_candidate_opens_it_the_first_candidate_s_failure_is_the_cause(self):
+        """The first candidate is the authoritative one; a later one's miss says only that it was
+        the wrong owner. A copy restored without the key the body is sealed under reports that key
+        missing, not the last candidate's mismatch (B-8991)."""
+        from mantle.search.mantle.custody import MasterKeyMissing
+
+        def fake(content_key, owner_id, *, cas_ref=None, collection_id=None, **kwargs):
+            if owner_id == "stage.1.grammar":
+                raise MasterKeyMissing("no master key here for %r" % owner_id)
+            raise ValueError("bad tag for %r" % owner_id)
+        doc = _doc()
+        with patch("mantle.services.content_service.get_bytes_decrypted", fake):
+            with pytest.raises(doc_boundary.ContentDecryptionError) as raised:
+                doc_boundary.decrypt_artifact_content(doc, strict=True)
+        assert isinstance(raised.value.__cause__, MasterKeyMissing)

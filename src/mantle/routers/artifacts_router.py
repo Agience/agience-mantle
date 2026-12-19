@@ -65,10 +65,13 @@ from mantle.entities.artifact import WORKSPACE_CONTENT_TYPE, Artifact as _Artifa
 from mantle.db.constants import LEGACY_LIVE_STATES as _LEGACY_LIVE_STATES
 from mantle.services.mint_context import client_part as _mc_client_part
 from mantle.services import new_titles
+from mantle.services import type_offers
 
 from mantle.db.store import Database
 from mantle.search.beacon.density import dense_excerpt, dense_windows
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, Response, status
+from mantle.core.generation import DESCRIPTION as GENERATION, Generation
+from mantle.core.generation import checked as generation_checked, writing as generation_writing
 from pydantic import (BaseModel, ConfigDict, Field, field_validator, model_serializer,
                       model_validator)
 from pydantic.functional_serializers import SerializerFunctionWrapHandler
@@ -178,6 +181,13 @@ def _refuse_oversize_inline(content, where: str) -> None:
          "PUT /artifacts/{artifact_id}/content instead." % n))
 
 
+class PassageVector(BaseModel):
+    """One passage of a write's content and the writer's vector for it."""
+    start: int = Field(..., ge=0, description="The passage's first character in `content`.")
+    end: int = Field(..., gt=0, description="One past the passage's last character.")
+    vector: List[float] = Field(..., description="The passage's vector, in `space_id`'s space.")
+
+
 class CreateArtifactRequest(BaseModel):
     """Create an artifact.
 
@@ -210,6 +220,7 @@ class CreateArtifactRequest(BaseModel):
         ),
     )
     source_artifact_id: Optional[str] = None  # link an existing artifact instead of creating one
+    generation: Optional[Generation] = Field(None, description=GENERATION)
     #: With `source_artifact_id`: the link's relationship — what the linked artifact IS to the
     #: container (`step1.collection_id`, `authorizer`), rather than plain membership. A typed link
     #: confers nothing: no grant travels along it, like every link this call makes.
@@ -294,6 +305,16 @@ class CreateArtifactRequest(BaseModel):
         ),
     )
     space_id: Optional[str] = None
+    passages: Optional[List[PassageVector]] = Field(
+        None,
+        description=(
+            "The vector arm's ingress for a long text: one vector per passage of `content`, each "
+            "with its `start` and `end` (character offsets), instead of one `vector` for the whole. "
+            "Each passage is indexed as its own chunk under the artifact's grants and encryption, "
+            "so recall matches the passage, and a vector hit names it (`passage`). "
+            "`space_id` comes with it; `vector` and `passages` are one or the other."
+        ),
+    )
 
     @model_validator(mode="after")
     def _create_key_stands_alone(self) -> "CreateArtifactRequest":
@@ -367,6 +388,7 @@ class UpdateArtifactRequest(CountsUnknownFields):
             "holds none of your keys."
         ),
     )
+    generation: Optional[Generation] = Field(None, description=GENERATION)
     content: Optional[str] = Field(
         None,
         description="Replace the artifact's stored content. A change re-stores the body and "
@@ -421,6 +443,17 @@ class UpdateArtifactRequest(CountsUnknownFields):
         description=(
             "Re-supply the vector when the content it describes changes. Same contract as on create:"
             "optional, but `space_id` comes with it when present."
+        ),
+    )
+    passages: Optional[List[PassageVector]] = Field(
+        None,
+        description=(
+            "The vector arm's ingress for a long text: one vector per passage of `content`, each "
+            "with its `start` and `end` (character offsets), instead of one `vector` for the whole, "
+            "sent again when the content changes. "
+            "Each passage is indexed as its own chunk under the artifact's grants and encryption, "
+            "so recall matches the passage, and a vector hit names it (`passage`). "
+            "`space_id` comes with it; `vector` and `passages` are one or the other."
         ),
     )
     space_id: Optional[str] = Field(
@@ -581,16 +614,17 @@ class ArtifactRecallRequest(BaseModel):
         None,
         description=(
             "Which ordering you want back.\n\n"
-            "`fused` asks for reciprocal rank fusion of the query's coverage order and its cosine "
-            "order, and needs both `query_text` terms and a `vector`. The cosine half ranks "
-            "everything you can read within the filters and scope, so a hit near the vector that "
-            "carries none of the terms can come back; that is the difference from `relevance`. "
-            "Each hit's `score` is the fused value, with `rank_lexical` and `rank_vector` beside "
-            "it.\n\n"
+            "`fused` asks for both halves of the query, and needs both `query_text` terms and a "
+            "`vector`: when the terms match anything you can read, the cosine order over "
+            "everything you can read within the filters and scope, then what only the terms "
+            "matched, in coverage order; when they match nothing, no hits. `relevance` gives the "
+            "same order when both are sent. Each hit keeps its own arm's `score`, with "
+            "`rank_lexical` and `rank_vector` beside it.\n\n"
             "`recency` asks for most-recently-updated first and gets it, vector or no vector — and gets"
             "it without decrypting a cell, since the ordering is decided before the ranker runs."
-            "`relevance` (the default when unset) asks for the best ordering this recall can produce: a"
-            "cosine when a query vector reaches the ranker, otherwise the query's own coverage — how many"
+            "`relevance` (the default when unset) asks for the best ordering this recall can produce: "
+            "the joined order when both terms and a vector are sent, a"
+            "cosine when only a query vector reaches the ranker, otherwise the query's own coverage — how many"
             "of its stems each hit carries. This is a REQUEST and cannot promise an outcome; read"
             "`ordering` on the response for what you got."
         ),
@@ -706,6 +740,9 @@ class RecallHitResponse(BaseModel):
     rank_vector: Optional[int] = Field(
         None, description="On `ordering: \"fused\"`: this hit's place in the cosine order"
                           " (1 is first), or null when the vector arm did not rank it.")
+    passage: Optional[Dict[str, int]] = Field(
+        None, description="The passage whose vector placed this hit, as `start` and `end` offsets"
+                          " into its content, when its writer sent `passages`.")
     source_uri: Optional[str] = Field(
         None, description="Where the content lives, for an artifact that holds it by reference.")
     source_sha256: Optional[str] = Field(
@@ -840,11 +877,15 @@ def _find_artifact(db: Database, artifact_id: str) -> Optional[dict]:
     """
     from mantle.db.backend import _decrypt_artifact_content as _decrypt_doc
     from mantle.db.backend import get_raw_artifact, find_newest_by_root
+    from mantle.db.doc_boundary import ContentDecryptionError
     try:
         doc = get_raw_artifact(db, artifact_id)
         if doc and doc.get("state") != "archived":
             _decrypt_doc(doc)  # this raw-doc path bypasses the entity converters — decrypt here
             return doc
+    except ContentDecryptionError as exc:
+        # The read already said why the body did not open, once per body and reason.
+        logger.info("_find_artifact: %r found, its content not opened: %s", artifact_id, exc)
     except Exception:
         logger.warning("_find_artifact: key lookup failed for %r", artifact_id, exc_info=True)
 
@@ -854,6 +895,8 @@ def _find_artifact(db: Database, artifact_id: str) -> Optional[dict]:
         if doc:
             _decrypt_doc(doc)
             return doc
+    except ContentDecryptionError as exc:
+        logger.info("_find_artifact: root %r found, its content not opened: %s", artifact_id, exc)
     except Exception:
         logger.warning("_find_artifact: root_id scan failed for %r", artifact_id, exc_info=True)
 
@@ -1747,6 +1790,30 @@ async def list_trash(
     return _page(await offload_sync(_named, items), total=len(items), has_more=len(docs) >= trash.LIST_LIMIT)
 
 
+async def _changed_page(store_db: Database, auth: AuthContext, cursor: Optional[str], limit: int,
+                        bodies: bool) -> Dict[str, Any]:
+    """`/visible?order=changed`: one page of the feed (`services.feed.page`), opened by the batch
+    reader and named as every list is, merged across origins newest first by `modified_time`. The
+    cursor is the feed's `{origin: seq}`, as urlsafe base64 JSON."""
+    from mantle.services import feed
+
+    if not auth.user_id:
+        raise HTTPException(status_code=400, detail="order=changed lists a person's own light cone")
+    try:
+        after = json.loads(base64.urlsafe_b64decode(cursor.encode())) if cursor else None
+        after = {str(k): int(v) for k, v in (after or {}).items()} or None
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=400, detail="cursor is not a feed cursor")
+    got = await offload_sync(feed.page, store_db, auth.user_id, cursor=after, limit=limit)
+    why = {i["id"]: i["why"] for i in got["items"]}
+    docs = await offload_sync(_hydrate_batch, store_db, list(why), bodies=bodies)
+    items = [dict(docs[i], why=w) for i, w in why.items() if i in docs]
+    items.sort(key=lambda d: str(d.get("modified_time") or d.get("created_time") or ""), reverse=True)
+    await offload_sync(_attach_allowed_actions, store_db, auth, items)
+    nxt = base64.urlsafe_b64encode(json.dumps(got["cursor"]).encode()).decode() if got["more"] else None
+    return _page(await offload_sync(_named, items), total=None, has_more=got["more"], next_cursor=nxt)
+
+
 @router.get(
     "/visible",
     summary="List artifacts the caller may act on",
@@ -1781,11 +1848,14 @@ async def list_visible(
         ),
         json_schema_extra={"enum": list(ACTIONS)},
     ),
-    order: Literal["id", "created"] = Query(
+    order: Literal["id", "created", "changed"] = Query(
         "id",
         description="`id` pages in id order. `created` pages oldest first, and needs "
                     "`content_type`: the typed index carries the time, so nothing is hydrated "
-                    "to sort.",
+                    "to sort. `changed` is the feed: what changed in the signed-in person's light "
+                    "cone, newest first, across every collection they reach, each item with `why`, "
+                    "the collection that brings it in; page on with `cursor` (the `next_cursor` "
+                    "before), with no `content_type` needed (Pharos design/feed.md).",
     ),
     sort: Optional[str] = Query(
         None,
@@ -1815,6 +1885,8 @@ async def list_visible(
     if not auth.user_id and not auth.bearer_grant:
         raise HTTPException(status_code=401, detail="Missing authorization")
     cursor = cursor if isinstance(cursor, str) else None  # a direct call passes the Query default
+    if order == "changed":
+        return await _changed_page(store_db, auth, cursor, limit, bodies)
     named = [content_type] if isinstance(content_type, str) else list(content_type or ())
     types = list(dict.fromkeys(t for t in named if t))
     content_type = types[0] if len(types) == 1 else None
@@ -2107,6 +2179,9 @@ class PlatformOperator(BaseModel):
     slug: str
     server: str = Field(..., description="The persona whose tool it runs.")
     tool: str
+    arguments: Dict[str, str] = Field(
+        ..., description=("How its inputs become the tool's arguments: name to `$.body.params.<input>` "
+                          "path, as the operator's own `operator.arguments` says."))
     may_invoke: bool = Field(..., description="Whether the caller holds `invoke` on it.")
 
 
@@ -2151,7 +2226,7 @@ async def list_platform_operators(
         except HTTPException:
             may = False
         items.append({"id": op_id, "slug": op["slug"], "server": op["server"], "tool": op["tool"],
-                      "may_invoke": may})
+                      "arguments": platform_ops.arguments_of(op), "may_invoke": may})
     # The Search is named only to a caller who may run it, so a client never invokes one it is
     # refused (an account without the grant got a 404 on every search) and recalls instead.
     search = platform_ops.platform_search_id() or None
@@ -2164,6 +2239,15 @@ async def list_platform_operators(
 
 
 # ---------- POST /artifacts — Create ----------
+
+def _generation_stated(value):
+    """A store write's ``generation`` as kept (`core.generation.checked`): 422 naming the field a
+    value gets wrong, so nothing is written."""
+    try:
+        return generation_checked(value)
+    except ValueError as bad:
+        raise HTTPException(status_code=422, detail=str(bad)) from None
+
 
 @router.post(
     "",
@@ -2212,6 +2296,7 @@ async def create_artifact(
     core = await offload_sync(bridge.core_session, auth, store_db, body.container_id)
     if core is not None:
         return await offload_sync(bridge.create, core, body.model_dump(exclude_none=True))
+    made = _generation_stated(body.generation)
 
     # Mantle is the database layer — `create` is a plain insert; no operation
     # dispatch, no type resolution. content_type is an opaque label.
@@ -2226,7 +2311,7 @@ async def create_artifact(
     from mantle.services import on_create
     tags = await offload_sync(_tag_groups, store_db, auth, body)
     _t0 = time.perf_counter()
-    with on_create.creating_as(auth):
+    with on_create.creating_as(auth), generation_writing(made):
         result = await _default_create_artifact(body, auth, store_db, report=outcome)
         issued = on_create.issued_tokens()
     if tags and not outcome.get("repeat"):
@@ -2406,7 +2491,7 @@ async def _write_create(
         content=parsed.content,
         container_id=parsed.container_id,
     )
-    vector = _parse_supplied_vector(parsed.vector, parsed.space_id)
+    vector = _parse_supplied_vector(parsed.vector, parsed.space_id, parsed.passages, parsed.content)
     # What an identity that names an existing artifact updates the context with, decided by
     # `parsed.context` alone: a request that sent none states no context and the stored one is
     # kept, whatever else it sent. `content_type` is applied as its own field. A context it did
@@ -2628,14 +2713,32 @@ def _derived_identity_id(user_id: str, identity: Optional[str]) -> Optional[str]
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-def _parse_supplied_vector(values: Optional[List[float]], space_id: Optional[str]):
-    """Validate a writer-supplied vector, or return ``None`` when none was sent.
+def _cut_of(body: "ArtifactRecallRequest") -> bool:
+    """Whether the vector arm's beacon cut decides how many hits this recall gets: only when the
+    caller left the count to the recall. A caller that names its `size` or its page (`from`) gets
+    the top of the cosine order, that many (B-9035)."""
+    return not ({"size", "from_"} & body.model_fields_set)
+
+
+def _parse_supplied_vector(values: Optional[List[float]], space_id: Optional[str],
+                           passages: Optional[list] = None, content: Optional[str] = None):
+    """Validate a writer-supplied vector, or the writer's vectors per passage of ``content``
+    (``passages``, each inside it), or return ``None`` when none was sent.
 
     Malformed input is a 400 because the caller can fix it: an empty vector, a NaN, a
     zero norm, or a width the anchors cannot place are all statements about the request,
     not about this node's state. What is deliberately NOT checked is whether the vector
     is any *good* — that is a claim about someone else's model and Mantle does not make it.
     """
+    if passages is not None:
+        if values is not None:
+            raise HTTPException(status_code=400, detail="send `vector` or `passages`, not both")
+        from mantle.api.vectors import VectorIngressError, validate_passages
+        try:
+            return validate_passages([(p.start, p.end, p.vector) for p in passages], space_id,
+                                     None if content is None else len(content))
+        except VectorIngressError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
     if values is None:
         if space_id:
             raise HTTPException(
@@ -2823,17 +2926,6 @@ def _decrypted_for_use(db: Database, artifact_id: str) -> Optional[dict]:
     return _find_artifact(db, artifact_id)
 
 
-#: What a secret may be used FOR: the card type, and the one persona that serves it and may
-#: receive the secret. Which secret a card names is the persona's own reading of the card (its
-#: context is sealed, and Mantle opens no key here); where the secret may go is the credential's
-#: own (`credential_endpoints`).
-_SECRET_USES: Dict[str, str] = {
-    "application/vnd.agience.llm-connection+json": "lumen",
-    "application/vnd.agience.authorizer+json": "iris",
-    "application/vnd.agience.mcp-server+json": "iris",
-}
-
-
 def _use_verdict_custodian():
     """The Origin client that answers for a secret's use: the ledger's own when it is installed,
     else one on `ORIGIN_URI`, else None (no Origin, so no secret is used)."""
@@ -2908,7 +3000,11 @@ async def use_credential(
     from mantle.db import backend as _backend
     from mantle.services.bootstrap_types import CREDENTIAL_CONTENT_TYPE
     card = await offload_sync(_backend.get_raw_artifact, store_db, card_id)
-    persona = _SECRET_USES.get((card or {}).get("content_type") or "")
+    # What a secret may be used FOR: a card whose type names the one persona that serves it and may
+    # receive the secret (`type_offers.secrets_used_by`). Which secret a card names is the persona's
+    # own reading of the card (its context is sealed, and Mantle opens no key here); where the
+    # secret may go is the credential's own (`credential_endpoints`).
+    persona = type_offers.secrets_used_by((card or {}).get("content_type"))
     if not card or persona is None:
         raise HTTPException(status_code=404, detail="Not found")
     if persona != signer:
@@ -3351,6 +3447,7 @@ async def update_artifact(
     if core is not None and body.state is None:
         return await offload_sync(bridge.update, core, artifact_id,
                                   body.model_dump(exclude_none=True), if_match)
+    made = _generation_stated(body.generation)
     await offload_sync(check_access, auth, artifact_id, "update", store_db)
 
     doc = await offload_sync(_find_artifact, store_db, artifact_id)
@@ -3380,7 +3477,7 @@ async def update_artifact(
         doc, _context_as_stored(body.context))
     # A blank title is saved as the content's first line, else the title it had.
     context = new_titles.title_on_save(context, body.content, doc)
-    vector = _parse_supplied_vector(body.vector, body.space_id)
+    vector = _parse_supplied_vector(body.vector, body.space_id, body.passages, body.content)
 
     from mantle.services import on_create, workspace_service
 
@@ -3396,7 +3493,7 @@ async def update_artifact(
         # `state` is passed for the same reason: without it, archiving a top-level artifact
         # answers 200 and does nothing, leaving deletion as the only way to retire a superseded
         # copy — and deleting destroys the record it was retiring.
-        with on_create.creating_as(auth):
+        with on_create.creating_as(auth), generation_writing(made):
             updated, tag = await offload_sync(
                 _write_if_match, store_db, doc.get("id") or artifact_id, if_match,
                 workspace_service.update_workspace,
@@ -3430,7 +3527,7 @@ async def update_artifact(
     # and changed neither, while the identical call on a top-level artifact worked. Both are indexed
     # (`title` in the lexical arm IS `name`), so a renamed member also stayed findable only under
     # its old name.
-    with on_create.creating_as(auth):
+    with on_create.creating_as(auth), generation_writing(made):
         updated, tag = await offload_sync(
             _write_if_match, store_db, doc.get("id") or artifact_id, if_match,
             workspace_service.update_artifact,
@@ -3633,13 +3730,29 @@ async def claim_next(
     store_db: Database = Depends(get_store_db),
     runtime: Optional[str] = _RUNTIME_HEADER,
 ):
-    from mantle.services import work_queue
-    got = await offload_sync(work_queue.claim, store_db, auth, artifact_id,
-                             work_queue.runtime_of(runtime))
+    got = await queue_claim(store_db, auth, artifact_id, runtime)
     if got is None:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
-    _set_etag(response, await offload_sync(store.version_tag, store_db, got["artifact"].get("id")))
+    _set_etag(response, got["version"])
     return {"artifact": got["artifact"], "lease": got["lease"]}
+
+
+async def _queue_version(store_db: Database, artifact: Dict[str, Any]) -> Optional[str]:
+    """A queue item's version: the one a core item carries, else the current store's tag."""
+    return artifact.get("version") or await offload_sync(store.version_tag, store_db, artifact.get("id"))
+
+
+async def queue_claim(store_db: Database, auth: AuthContext, collection_id: str,
+                      runtime: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """The item the caller takes from the collection's queue, its lease and its version; None when
+    none is pending. The op `POST /{id}/claim` and the `claim_next` tool both call."""
+    from mantle.services import work_queue
+    got = await offload_sync(work_queue.claim, store_db, auth, collection_id,
+                             work_queue.runtime_of(runtime))
+    if got is None:
+        return None
+    return {"artifact": got["artifact"], "lease": got["lease"],
+            "version": await _queue_version(store_db, got["artifact"])}
 
 
 @router.post("/{artifact_id}/claim/{item_id}", status_code=status.HTTP_200_OK,
@@ -3664,7 +3777,7 @@ async def claim_item(
     from mantle.services import work_queue
     got = await offload_sync(work_queue.claim_item, store_db, auth, artifact_id, item_id,
                              work_queue.runtime_of(runtime))
-    _set_etag(response, await offload_sync(store.version_tag, store_db, got["artifact"].get("id")))
+    _set_etag(response, await _queue_version(store_db, got["artifact"]))
     return {"artifact": got["artifact"], "lease": got["lease"]}
 
 
@@ -3683,6 +3796,14 @@ async def renew_lease(
     store_db: Database = Depends(get_store_db),
     runtime: Optional[str] = _RUNTIME_HEADER,
 ):
+    got = await queue_renew(store_db, auth, artifact_id, runtime)
+    return {"artifact_id": got["artifact_id"], "lease": got["lease"]}
+
+
+async def queue_renew(store_db: Database, auth: AuthContext, artifact_id: str,
+                      runtime: Optional[str] = None) -> Dict[str, Any]:
+    """The caller's lease on the item, moved forward: the op `POST /{id}/lease` and the
+    `renew_lease` tool both call."""
     from mantle.services import work_queue
     got = await offload_sync(work_queue.renew, store_db, auth, artifact_id,
                              work_queue.runtime_of(runtime))
@@ -3704,11 +3825,19 @@ async def release_claim(
     store_db: Database = Depends(get_store_db),
     runtime: Optional[str] = _RUNTIME_HEADER,
 ):
+    out = await queue_release(store_db, auth, artifact_id, runtime)
+    _set_etag(response, out["version"])
+    return {"artifact": out["artifact"]}
+
+
+async def queue_release(store_db: Database, auth: AuthContext, artifact_id: str,
+                        runtime: Optional[str] = None) -> Dict[str, Any]:
+    """The item the caller held, back in its queue, and its version: the op `POST /{id}/release`
+    and the `release_claim` tool both call."""
     from mantle.services import work_queue
     out = await offload_sync(work_queue.release, store_db, auth, artifact_id,
                              work_queue.runtime_of(runtime))
-    _set_etag(response, await offload_sync(store.version_tag, store_db, artifact_id))
-    return {"artifact": out["artifact"]}
+    return {"artifact": out["artifact"], "version": await _queue_version(store_db, out["artifact"])}
 
 
 @router.post("/{artifact_id}/settle", status_code=status.HTTP_200_OK,
@@ -3729,12 +3858,20 @@ async def settle_claim(
     store_db: Database = Depends(get_store_db),
     runtime: Optional[str] = _RUNTIME_HEADER,
 ):
+    out = await queue_settle(store_db, auth, artifact_id, body, runtime)
+    _set_etag(response, out["version"])
+    return {"artifact": out["artifact"]}
+
+
+async def queue_settle(store_db: Database, auth: AuthContext, artifact_id: str,
+                       body: QueueSettle, runtime: Optional[str] = None) -> Dict[str, Any]:
+    """The item the caller held, settled, and its version: the op `POST /{id}/settle` and the
+    `settle_claim` tool both call."""
     from mantle.services import work_queue
     out = await offload_sync(work_queue.settle, store_db, auth, artifact_id, body.outcome,
                              result=body.result, retry_after_s=body.retry_after_s,
                              runtime=work_queue.runtime_of(runtime))
-    _set_etag(response, await offload_sync(store.version_tag, store_db, artifact_id))
-    return {"artifact": out["artifact"]}
+    return {"artifact": out["artifact"], "version": await _queue_version(store_db, out["artifact"])}
 
 
 class AdoptNumbersRequest(BaseModel):
@@ -4257,6 +4394,9 @@ async def recall_artifacts(
         # Candidate retrieval is budget-bounded, not paginated — the caller ranks the
         # whole set, so a page-sized cap would silently truncate what it ranks within.
         size=body.candidate_budget if body.candidates else body.size,
+        # A caller that names its size or page gets the top of the cosine order, that many; the
+        # beacon cut decides the count only when the caller left it to the recall (B-9035).
+        cut=_cut_of(body),
         sort=body.sort or "relevance",
         highlight=False if body.candidates else body.highlight,
     )
@@ -4383,6 +4523,7 @@ async def recall_artifacts(
                 rank_lexical=getattr(hit, "rank_lexical", None),
                 rank_vector=getattr(hit, "rank_vector", None),
                 matched=(getattr(hit, "metadata", None) or {}).get("matched"),
+                passage=(getattr(hit, "metadata", None) or {}).get("passage"),
                 links=links[i] if links is not None else None,
             )
             for i, hit in enumerate(result.hits)
@@ -6076,6 +6217,13 @@ async def list_forks(
     auth: AuthContext = Depends(get_auth),
     store_db: Database = Depends(get_store_db),
 ):
+    got = await fork_list(store_db, auth, artifact_id)
+    return {"artifact_id": got["artifact_id"], "forks": got["forks"]}
+
+
+async def fork_list(store_db: Database, auth: AuthContext, artifact_id: str) -> Dict[str, Any]:
+    """The artifact's forks not yet settled: the op `GET /{id}/forks` and the `list_forks` tool
+    both call."""
     await offload_sync(check_access, auth, artifact_id, "read", store_db)
     from mantle.mesh import sync
     forks = await offload_sync(sync.forks_of, store_db, artifact_id)
@@ -6099,6 +6247,13 @@ async def settle_fork_endpoint(
     auth: AuthContext = Depends(get_auth),
     store_db: Database = Depends(get_store_db),
 ):
+    return _artifact_body(await fork_settle(store_db, auth, artifact_id, body))
+
+
+async def fork_settle(store_db: Database, auth: AuthContext, artifact_id: str,
+                      body: SettleForkRequest) -> Dict[str, Any]:
+    """The version that settles one of the artifact's forks: the op `POST /{id}/forks/settle` and
+    the `settle_fork` tool both call."""
     await offload_sync(check_access, auth, artifact_id, "update", store_db)
     from mantle.mesh import sync
     changes = {k: v for k, v in (("content", body.content), ("context", body.context))
@@ -6180,8 +6335,13 @@ SEGMENT_CONTENT_TYPE = "text/plain"
 
 
 class AppendSegmentRequest(BaseModel):
-    text: str = Field(..., min_length=1, max_length=1_000_000,
-                      description="The segment's text, stored as the segment's content.")
+    text: Optional[str] = Field(None, min_length=1, max_length=1_000_000,
+                                description="The segment's text, stored as the segment's content.")
+    chunks: Optional[List[str]] = Field(
+        None, max_length=1000,
+        description="Several segments' texts, added in order in one request: a stream sends what "
+                    "it buffered in about a second as one append. Times and a vector go with "
+                    "one `text` only.")
     start: Optional[float] = Field(None, ge=0, description="Seconds from the stream's start.")
     end: Optional[float] = Field(None, ge=0, description="Seconds from the stream's start.")
     vector: Optional[List[float]] = Field(
@@ -6244,14 +6404,19 @@ async def append_segment(
     auth: AuthContext = Depends(get_auth),
     store_db: Database = Depends(get_store_db),
 ):
-    """Append one segment to the stream `artifact_id`: a member holding `text`, its times and its
-    own vector. The stream itself is not rewritten; the first append marks it
-    `context.stream.state: "open"`. A finalised stream refuses appends (409). A node only the core
-    holds keeps its segments on itself (`core.service.Session.append`)."""
+    """Append to the stream `artifact_id`: a segment holding `text`, its times and its own vector,
+    or the `chunks`, each a segment, in order. The stream itself is not rewritten; the first append
+    marks it `context.stream.state: "open"`. A finalised stream refuses appends (409). A node only
+    the core holds keeps its segments on itself (`core.service.Session.append_many`)."""
     from mantle.core import bridge
+    texts = ([body.text] if body.text is not None else []) + list(body.chunks or [])
+    if not texts:
+        raise HTTPException(status_code=422, detail="an append carries `text` or `chunks`")
+    if body.chunks and (body.start is not None or body.end is not None or body.vector):
+        raise HTTPException(status_code=400, detail="times and a vector go with one `text` only")
     core = await offload_sync(bridge.core_session, auth, store_db, artifact_id)
     if core is not None:
-        return await offload_sync(bridge.append, core, artifact_id, body.text)
+        return await offload_sync(bridge.append, core, artifact_id, texts)
     stream = await _stream_head(artifact_id, auth, store_db)
     ctx = _context_of(stream)
     state = (ctx.get("stream") or {}).get("state") if isinstance(ctx.get("stream"), dict) else None
@@ -6260,13 +6425,14 @@ async def append_segment(
     if body.start is not None and body.end is not None and body.end < body.start:
         raise HTTPException(status_code=400, detail="a segment's end is before its start")
     segment = {k: v for k, v in (("start", body.start), ("end", body.end)) if v is not None}
-    made = await create_artifact(
-        request=request, response=response, auth=auth, store_db=store_db,
-        body=CreateArtifactRequest(
-            container_id=stream.get("root_id") or stream.get("id") or artifact_id,
-            content=body.text, content_type=SEGMENT_CONTENT_TYPE,
-            context=json.dumps({"segment": segment}),
-            vector=body.vector, space_id=body.space_id))
+    for text in texts:
+        made = await create_artifact(
+            request=request, response=response, auth=auth, store_db=store_db,
+            body=CreateArtifactRequest(
+                container_id=stream.get("root_id") or stream.get("id") or artifact_id,
+                content=text, content_type=SEGMENT_CONTENT_TYPE,
+                context=json.dumps({"segment": segment}),
+                vector=body.vector, space_id=body.space_id))
     if state != "open":
         ctx["stream"] = {"state": "open"}
         await update_artifact(artifact_id=artifact_id, auth=auth, store_db=store_db,

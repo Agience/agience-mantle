@@ -330,6 +330,21 @@ def _artifact_known(store_db: Any, resource_id: str) -> bool:
         return False
 
 
+def _core_verdict(auth: AuthContext, resource_id: str) -> tuple:
+    """(known, may read) for a node this node's core holds (`mantle.core`), by the core's own reach,
+    the question its `/core` routes ask; (False, False) for one it does not hold, or with no core.
+    Any failure reads as a refusal."""
+    try:
+        from mantle.core.router import open_core, session_of
+        core = open_core()
+        if core is None or core.store.node(resource_id) is None:
+            return False, False
+        return True, bool(session_of(auth, core).reach.can(resource_id, "read"))
+    except Exception:
+        logger.debug("events: the core's verdict on %s failed", resource_id, exc_info=True)
+        return False, False
+
+
 def _read_authorized(auth: AuthContext, resource_id: str, store_db: Any) -> bool:
     """Does this principal hold `read` on this resource, right now?
 
@@ -491,8 +506,11 @@ class _Access:
         # Existence first: an id with no row is one `check_access` can only 404 on, so asking it
         # would spend a light-cone walk to learn what the seek already said.
         known = _artifact_known(store_db, resource_id)
-        entry = (known and _read_authorized(auth, resource_id, store_db), known,
-                 now + _ACCESS_TTL_SECONDS)
+        if known:
+            allowed = _read_authorized(auth, resource_id, store_db)
+        else:
+            known, allowed = _core_verdict(auth, resource_id)
+        entry = (known and allowed, known, now + _ACCESS_TTL_SECONDS)
         if known:
             self.verdicts[resource_id] = entry
         else:

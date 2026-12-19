@@ -1,5 +1,6 @@
 """The core's search holds blind tokens, never words, ranks by how much of the query a node
-covers, never indexes the body, and returns only what the person reaches."""
+covers, reads only the indexed fields of a context (a context key named "body" is not one), and
+returns only what the person reaches."""
 from __future__ import annotations
 
 import os
@@ -37,12 +38,12 @@ def test_the_store_holds_tokens_and_never_a_word(tmp_path):
     assert not any("plan" in t for (t,) in rows)
 
 
-def test_a_query_finds_stems_ranks_by_coverage_and_skips_the_body(tmp_path):
+def test_a_query_finds_stems_ranks_by_coverage_and_skips_unindexed_keys(tmp_path):
     store, index = _world(tmp_path)
     hits = index.query(KEY, "plans running", Reach(store, "P").visible)
     assert hits[0] == ("a", 2)          # "plan" and "run" (Running), stemmed alike
     assert ("b", 1) in hits             # "plan" only: "runners" stems to "runner"
-    assert "c" not in [n for n, _ in hits]   # its "plan" is in the body
+    assert "c" not in [n for n, _ in hits]   # its "plan" is in a key no field reads
 
 
 def test_a_hit_the_person_does_not_reach_is_never_returned(tmp_path):

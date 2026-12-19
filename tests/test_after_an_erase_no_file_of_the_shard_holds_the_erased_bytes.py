@@ -16,7 +16,6 @@ shows the scan sees them; after it, none may be. With `secure_delete` off, freed
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import signal
@@ -191,10 +190,14 @@ def _erased(tmp_path: Path, *, secure_delete: bool) -> tuple:
         assert aid not in _found(node.api, WORD), "a recall still finds the erased artifact"
     finally:
         node.stop()
+    from mantle.events.row_feed import KeptLog
+    from mantle.events.row_feed import CORE_ORIGIN, RowFeed
     con = sqlite3.connect(str(node.store))
     try:
-        feed = [(name, json.loads(payload)) for name, payload in con.execute(
-            "SELECT name, payload FROM event_log WHERE artifact_id = ? ORDER BY _seq", (aid,))]
+        reader = type("_Conn", (), {"read": lambda self: con})()
+        feed = RowFeed(reader, kept=KeptLog(reader, CORE_ORIGIN, ensure=False))
+        feed = [(e.name, e.payload) for e in feed.read_since(None, limit=100_000)
+                if e.artifact_id == aid]
     finally:
         con.close()
     return needles, before, _files_holding(node.data, needles), feed
@@ -206,11 +209,9 @@ def test_after_an_erase_no_file_of_the_shard_holds_the_erased_rows_bytes(tmp_pat
         "before the erase the files held %s of %d tokens, so the scan cannot see them" % (
             before, len(needles)))
     assert not after, "after the erase these files still hold the erased rows' bytes: %s" % after
-    names = [name for name, _ in feed]
-    assert names[:3] == ["artifact.created", "artifact.updated", "artifact.updated"], (
-        "the change feed's rows about the artifact are not all kept: %s" % names)
-    assert all(set(p) == {"artifact"} and set(p["artifact"]) == {"id", "root_id"}
-               for _, p in feed[:3]), "a kept row still carries more than the id: %s" % feed[:3]
+    assert feed, "the change feed holds no entry for the erased artifact"
+    assert all(name == "artifact.deleted" and not payload for name, payload in feed), (
+        "the change feed still serves more of the erased artifact than its tombstone: %s" % feed)
 
 
 def test_the_scan_finds_what_a_store_without_secure_delete_leaves(tmp_path):

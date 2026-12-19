@@ -42,7 +42,6 @@ import hashlib
 import hmac
 import os
 import uuid
-from pathlib import Path
 from typing import Optional, Tuple
 
 # Bump only on a derivation change. It is inside the MAC so a v1 and a v2 id can never collide,

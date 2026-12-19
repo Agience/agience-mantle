@@ -38,7 +38,7 @@ from mantle.entities.grant import Grant as GrantEntity, mask_of
 def _test_master_key(monkeypatch):
     """A deterministic content master key. The key oracle is not up in a unit test, but the
     envelope boundary itself runs for real on every store write — the same stub
-    `src/mantle/db/test_lattice_api.py` installs, with the same full signature, so a new
+    `tests/db/test_lattice_api.py` installs, with the same full signature, so a new
     argument on the real path cannot be absorbed silently here."""
     from mantle.services import content_crypto
 

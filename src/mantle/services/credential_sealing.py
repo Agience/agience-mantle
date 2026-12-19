@@ -13,7 +13,7 @@ from typing import Dict, Optional
 
 logger = logging.getLogger(__name__)
 
-#: The personas that use secrets, as `artifacts_router._SECRET_USES` names them.
+#: The personas that use secrets: the ones a type may name as `secrets_used_by`.
 USING_PERSONAS = ("lumen", "iris")
 
 
@@ -65,12 +65,13 @@ def record_at_origin(artifact_id: str, sealed: Optional[Dict[str, dict]],
     return True
 
 
-def seal_for_personas(artifact_id: str, secret: str) -> Dict[str, dict]:
-    """The secret sealed to each enrolled persona's key, bound to this credential."""
+def seal_for_personas(artifact_id: str, secret: str,
+                      personas: tuple = USING_PERSONAS) -> Dict[str, dict]:
+    """The secret sealed to each enrolled key of `personas`, bound to this credential."""
     from prism.trust import sealing
 
     out: Dict[str, dict] = {}
-    for persona in USING_PERSONAS:
+    for persona in personas:
         jwk = _jwk(persona)
         if jwk is None:
             continue

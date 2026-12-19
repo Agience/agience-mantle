@@ -25,6 +25,7 @@ if str(BACKEND) not in sys.path:
 
 from mantle.db import lattice_api                                       # noqa: E402
 from mantle.events import event_bus                                     # noqa: E402
+from mantle.events.row_feed import KeptLog                               # noqa: E402
 
 #: Long enough for a deadlocked pair to show; a working pair finishes in milliseconds.
 JOIN_S = 10.0
@@ -37,7 +38,7 @@ def store(tmp_path):
 
 @pytest.fixture
 def log(store):
-    made = event_bus.open_event_log(store)
+    made = KeptLog(store.conn, getattr(store, "origin", None) or "mantle")
     yield made
     event_bus.set_event_log(None)
 

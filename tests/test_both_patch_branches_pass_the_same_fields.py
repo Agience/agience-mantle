@@ -28,8 +28,11 @@ from mantle.routers import artifacts_router as ar
 
 #: `space_id` is not passed to either service by design: `_parse_supplied_vector(body.vector,
 #: body.space_id)` folds it into `vector` before the branch. It is accounted for, not dropped —
-#: and naming it here is what keeps "accounted for" different from "forgotten".
-_FOLDED_INTO_VECTOR = {"space_id"}
+#: and naming it here is what keeps "accounted for" different from "forgotten". `passages` is
+#: folded the same way: `_parse_supplied_vector` makes one vector per passage of them (B-9044).
+#: `generation` reaches neither service as an argument: both branches write inside
+#: `core.generation.writing`, which the store's own write reads (`lattice_api.update_artifact`).
+_FOLDED_INTO_VECTOR = {"space_id", "passages", "generation"}
 
 #: A request field the handler passes under another name. `context` reaches both services as
 #: `caller_context`: a client's context is merged over the stored server-owned facets

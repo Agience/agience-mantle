@@ -87,11 +87,12 @@ def _in_process_calls():
 
 
 def test_the_scan_finds_the_calls_it_is_written_for():
-    """A guard that reaches nothing reports green for ever. `mcp_router` is the known caller."""
+    """A guard that reaches nothing reports green for ever. `scripts/bench_recall.py` is the known
+    caller: the MCP tools await the ops the routes await, so `mcp_router` calls no route."""
     calls = _in_process_calls()
-    assert len(calls) >= 5, "the scan found %d in-process route calls — it cannot have failed" % len(calls)
-    assert any(c[0].endswith("mcp_router.py") for c in calls), (
-        "the scan does not reach `mcp_router`, the one module known to call these handlers "
+    assert len(calls) >= 2, "the scan found %d in-process route calls — it cannot have failed" % len(calls)
+    assert any(c[0].endswith("bench_recall.py") for c in calls), (
+        "the scan does not reach `scripts/bench_recall.py`, a module known to call these handlers "
         "directly — it is scanning the wrong tree")
 
 

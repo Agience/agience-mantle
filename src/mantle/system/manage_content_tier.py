@@ -58,14 +58,81 @@ def _ref_for(artifact, *, owner_id: str, collection_id: Optional[str]) -> Option
     )
 
 
+def address_stored(db, *, as_principal: Optional[str] = None, dry_run: bool = False) -> dict:
+    """Give every stored artifact that holds content with no content address its address, and
+    return the counts. Each is read and written as its maker (`created_by`), whose grant is what
+    opens its content key, unless `as_principal` names the one caller for all; the platform reads
+    no one's content. Its writes are paced (`Pace`, `MANTLE_JOB_RATE`), as every release job's are.
+    An artifact its reader cannot open is counted `denied` and left as it is."""
+    import contextlib
+
+    from mantle.db import backend as store
+    from mantle.services.acting_principal import acting_as
+    from mantle.services.workspace_service import _record_content_address
+    from mantle.system.pace import Pace
+
+    # The handle's own enumerator, `db.artifacts.list_artifacts`, because the module-level API is
+    # scoped (by collection, by content type) and this pass is not.
+    todo = [doc for doc in db.artifacts.list_artifacts() if isinstance(doc, dict)
+            and (doc.get("content") or "").strip() and not doc.get("content_ref")]
+    logger.info("%d artifact(s) hold content with no content address", len(todo))
+    counts = {"todo": len(todo), "addressed": 0, "skipped": 0, "denied": 0, "failed": 0}
+    if dry_run:
+        for d in todo[:8]:
+            logger.info("  would address %s (%d chars)",
+                        str(d.get("id"))[:8], len(d.get("content") or ""))
+        return counts
+
+    with Pace.from_env("content_tier").writes(db):
+        for i, doc in enumerate(todo, 1):
+            owner = as_principal or str(doc.get("created_by") or "")
+            if not owner:
+                counts["skipped"] += 1            # no maker, no envelope (put_bytes_encrypted)
+                continue
+            as_owner = (contextlib.nullcontext() if as_principal
+                        else acting_as(owner, principal_type="user"))
+            with as_owner:
+                # The read decrypts the content, so it is refused for a reader its grants do
+                # not reach: counted, and the rest of the corpus is still addressed.
+                try:
+                    artifact = store.get_artifact(db, str(doc.get("id")))
+                except Exception as exc:
+                    counts["denied"] += 1
+                    logger.info("  cannot read %s (%s): left as it is",
+                                str(doc.get("id"))[:8], type(exc).__name__)
+                    continue
+                if artifact is None:
+                    counts["skipped"] += 1
+                    continue
+                try:
+                    ref = _ref_for(artifact, owner_id=artifact.created_by or owner,
+                                   collection_id=artifact.collection_id or None)
+                except Exception:
+                    logger.warning("could not address %s", artifact.id, exc_info=True)
+                    counts["failed"] += 1
+                    continue
+                if not ref:
+                    counts["skipped"] += 1
+                    continue
+                artifact.content_ref = ref
+                artifact.context = _record_content_address(
+                    artifact.context, "artifacts/%s.content" % artifact.id, ref)
+                # A write that raises stops the run: the next run takes up what is left.
+                store.update_artifact(db, artifact)
+                counts["addressed"] += 1
+            if i % 25 == 0:
+                logger.info("  %d/%d %s", i, len(todo), counts)
+    logger.info("content tier: %s", counts)
+    return counts
+
+
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")             # type: ignore[attr-defined]
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--as-principal", default=None, metavar="ID",
-                    help="run as this principal. Required in practice: the content key is minted "
-                         "per origin root and the oracle checks the grant ledger, so a migration "
-                         "can only address content its caller could already read.")
+                    help="run as this principal for every artifact; by default each is read "
+                         "and written as its maker, whose grant opens its content key.")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%H:%M:%S")
@@ -76,87 +143,13 @@ def main() -> int:
     from mantle.services import peer_signing
     peer_signing.init()
 
-    from mantle.db import backend as store
-    from mantle.services.acting_principal import acting_as
     from mantle.services.dependencies import get_store_db
     from mantle.services.system_identity import system_acting_context
-    from mantle.services.workspace_service import _record_content_address
 
     db = next(get_store_db())
-    context = (acting_as(args.as_principal, principal_type="user")
-               if args.as_principal else system_acting_context(scope="platform.content-tier"))
-
-    with context:
-        # The handle's own enumerator — `db.artifacts.list_artifacts` — because the module-level
-        # API is deliberately scoped (by collection, by content type) and this pass is not.
-        todo = []
-        for doc in db.artifacts.list_artifacts():
-            if not isinstance(doc, dict):
-                continue
-            if (doc.get("content") or "").strip() and not doc.get("content_ref"):
-                todo.append(doc)
-        logger.info("%d artifact(s) hold content with no content address", len(todo))
-        if args.dry_run:
-            for d in todo[:8]:
-                logger.info("  would address %s (%d chars)",
-                            str(d.get("id"))[:8], len(d.get("content") or ""))
-            if len(todo) > 8:
-                logger.info("  ... and %d more", len(todo) - 8)
-            return 0
-
-        done = skipped = denied = failed = 0
-        for i, doc in enumerate(todo, 1):
-            # The read itself needs a key, so it can be refused. `get_artifact` decrypts
-            # content, and the content key is minted per origin root against the grant ledger —
-            # so an artifact this caller cannot read raises here, before any of the work below.
-            # That is the migration correctly failing to exceed its own authorization, and it is
-            # per-artifact rather than fatal: the rest of the corpus is still addressable.
-            try:
-                artifact = store.get_artifact(db, str(doc.get("id")))
-            except Exception as exc:
-                denied += 1
-                logger.info("  cannot read %s (%s) — leaving it alone",
-                            str(doc.get("id"))[:8], type(exc).__name__)
-                continue
-            if artifact is None:
-                skipped += 1
-                continue
-            owner = artifact.created_by or args.as_principal
-            if not owner:
-                skipped += 1          # no owner, no envelope — see put_bytes_encrypted
-                continue
-            try:
-                ref = _ref_for(artifact, owner_id=owner,
-                               collection_id=artifact.collection_id or None)
-            except Exception:
-                logger.warning("could not address %s", artifact.id, exc_info=True)
-                failed += 1
-                continue
-            if not ref:
-                skipped += 1
-                continue
-            artifact.content_ref = ref
-            artifact.context = _record_content_address(
-                artifact.context, "artifacts/%s.content" % artifact.id, ref)
-            #: NO `is None` BRANCH. `store.update_artifact`
-            #: has one `return entity` and no error path, so `failed += 1` here was
-            #: unreachable: this migration could never report a persist failure, and its exit
-            #: code could never turn 1 because of one.
-            #:
-            #: What the dead branch was pretending to handle is still unhandled. A
-            #: `put_artifact` that RAISES propagates out of this loop and aborts the whole
-            #: run mid-way — it always did, the guard never caught it. `failed` still counts
-            #: the addressing failures above, which is a real and reachable case.
-            store.update_artifact(db, artifact)
-            done += 1
-            if i % 25 == 0:
-                logger.info("  %d/%d (addressed %d, skipped %d, denied %d, failed %d)",
-                            i, len(todo), done, skipped, denied, failed)
-        logger.info("addressed %d, skipped %d, denied %d, failed %d",
-                    done, skipped, denied, failed)
-        logger.info("the row now carries the ADDRESS; `db/doc_boundary` hydrates the bytes back "
-                    "on read, so nothing downstream had to change")
-    return 0 if not failed else 1
+    with system_acting_context(scope="platform.content-tier"):
+        counts = address_stored(db, as_principal=args.as_principal, dry_run=args.dry_run)
+    return 0 if not counts["failed"] else 1
 
 
 if __name__ == "__main__":

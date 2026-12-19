@@ -51,11 +51,24 @@ def test_a_new_person_s_first_request_finds_their_inbox(world):
     assert [w["id"] for w in _workspaces(client)] == [inbox_workspace_id("ann")]
 
 
-def test_one_with_a_workspace_of_their_own_gets_no_second(world):
-    client, core, who = world
+def _made_first(client, core, who, title):
     core.inboxed.add("bob")
     who["id"] = "bob"
     made = client.post("/core/nodes", json={"content_type": WORKSPACE,
-                                            "context": {"title": "Desk"}}).json()
+                                            "context": {"title": title}}).json()
     core.inboxed.clear()
-    assert [w["id"] for w in _workspaces(client)] == [made["id"]]
+    return made["id"]
+
+
+def test_one_whose_oldest_workspace_is_their_inbox_gets_no_second(world):
+    client, core, who = world
+    made = _made_first(client, core, who, "Inbox")
+    assert [w["id"] for w in _workspaces(client)] == [made]
+
+
+def test_one_made_before_the_inbox_gets_one_and_keeps_their_own(world):
+    client, core, who = world
+    made = _made_first(client, core, who, "Desk")
+    assert [w["id"] for w in _workspaces(client)] == [made, inbox_workspace_id("bob")]
+    core.inboxed.clear()
+    assert [w["id"] for w in _workspaces(client)] == [made, inbox_workspace_id("bob")]

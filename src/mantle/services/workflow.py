@@ -50,6 +50,10 @@ sweep (`Core.fire_rules`); the ``closes`` rules run on the store path only:
   a row of ``workflow_due`` at that time, or drops it when ``F`` is empty or not a time;
   :func:`sweep_due`, run beside the ``stays`` sweep, moves each row that has fallen due. A move
   the workflow refuses is logged, and the row dropped until ``F`` is written again.
+- once a move into a state commits, each ``enters`` rule of that state with ``notify``
+  (``{"of": F}``) puts one notice (``NOTICE_CT``: the artifact's id, its title and the state, never
+  its content) in the Inbox of the principal its own field ``F`` names, when that principal reads
+  the artifact; one who does not gets none;
 - a write that moves an artifact into a state, or creates it in ``initial``, takes each ``enters``
   rule of that state's ``set`` in the same write, once its transition's guard holds. A value is
   written as it is, or is ``{"of": "actor"}``, the acting principal's id (the platform's, for a move
@@ -71,12 +75,7 @@ as the write leaves it, matches it; content that is not text fails). ``unique`` 
 other artifact of the same type created in the same collection, in a state that is not done, holds
 the same value of that field, compared trimmed and case-folded; done is the queue's ``done`` state,
 or each ``closes`` state when the workflow has no queue; a blank value holds it; at most
-`LINKED_LIMIT` items are read). ``signed`` (``{"field": name, "binds": [field, ...]}``: that field of
-the context as written is a token the node's authority signed (`config.AUTHORITY_ISSUER`, its keys
-from the authority manifest), naming this artifact in its ``artifact`` claim, and each bound field
-of the context as written equals the claim of that name; bind the state field, so the signature
-names the state the write enters. A decision only the authority makes, such as an approval's, is a
-transition guarded this way). A workflow's ``create`` (``{"guard": {...}}``) is a guard a create
+`LINKED_LIMIT` items are read). A workflow's ``create`` (``{"guard": {...}}``) is a guard a create
 must meet, checked as a transition's guard is, on the context as written.
 
 A workspace defines a type for itself alone: a type artifact (``TYPE_DEFINITION_CONTENT_TYPE``)
@@ -111,7 +110,7 @@ QUEUE_KEYS = ("open", "held", "done")
 QUEUE_OPTIONS = ("per_holder",)
 TRANSITION_KEYS = ("from", "to", "guard", "name")
 GUARD_KEYS = ("required", "matches", "grant", "holder", "none_linked", "within",
-              "content_lines", "unique", "signed")
+              "content_lines", "unique")
 #: The clock a ``within`` guard reads (a test sets its own).
 _now = time.time
 #: The most links a ``none_linked`` guard reads, and the most items of its type in its collection a
@@ -128,8 +127,10 @@ DUE_KEYS = ("field", "to")
 #: The most due ``stays`` rows one sweep writes; the rest wait for the next.
 STAYS_LIMIT = 500
 #: The keys of an ``enters`` rule, and what an ``{"of": ...}`` value in its ``set`` may be.
-ENTERS_KEYS = ("on", "state", "set")
+ENTERS_KEYS = ("on", "state", "set", "notify")
 ENTERS_VALUES = ("actor", "now")
+#: A notice an ``enters`` rule's ``notify`` puts in a person's Inbox.
+NOTICE_CT = "application/vnd.agience.notice+json"
 
 
 class TransitionRefused(CreateRefused):
@@ -265,6 +266,13 @@ def _enters_problems(where: str, rule: dict, states: dict, field: Any) -> List[s
         problems.append(f"{where} has unknown keys {', '.join(sorted(set(rule) - set(ENTERS_KEYS)))}")
     if rule.get("state") not in states:
         problems.append(f"{where}.state is a state of the workflow")
+    if "notify" in rule:
+        notify = rule["notify"]
+        if not isinstance(notify, dict) or set(notify) != {"of"} or not isinstance(notify["of"], str) \
+                or not notify["of"]:
+            problems.append(f"{where}.notify is {{of: F}}, F the field naming whom it tells")
+        if "set" not in rule:
+            return problems
     values = rule.get("set")
     if not isinstance(values, dict) or not values or not all(isinstance(k, str) and k for k in values):
         return problems + [f"{where}.set names the fields it writes"]
@@ -355,13 +363,6 @@ def _guard_problems(where: str, guard: Any) -> List[str]:
     unique = guard.get("unique")
     if "unique" in guard and (not isinstance(unique, str) or not unique.strip()):
         problems.append(f"{where}.guard.unique names a field")
-    signed = guard.get("signed")
-    if signed is not None and not (
-            isinstance(signed, dict) and not set(signed) - {"field", "binds"}
-            and isinstance(signed.get("field"), str) and signed["field"]
-            and isinstance(signed.get("binds", []), list)
-            and all(isinstance(x, str) and x for x in signed.get("binds", []))):
-        problems.append(f"{where}.guard.signed is {{field: name, binds: [field, ...]}}")
     lines = guard.get("content_lines")
     if lines is not None:
         if not isinstance(lines, list) or not lines:
@@ -401,12 +402,33 @@ def _flow_for(db: Any, entity: Any, content_type: str, scope: Any = None) -> Opt
     scope = scope if scope is not None else (StoreScope(db) if db is not None else None)
     if flow is not None or scope is None:
         return flow
+    named = _named_workflow(scope, entity)
+    if named is not None:
+        return named
     ct = T._normalize(content_type)
     with T._lock:
         if not ct or ct in T._definitions:
             return None
     home = scope.home(entity)
     return _workspace_workflow(scope, home, ct) if home else None
+
+
+#: The context field an artifact names its workflow artifact in, and the field of that artifact's
+#: context that holds the block.
+NAMED_FIELD = "workflow"
+
+
+def _named_workflow(scope: "Scope", entity: Any) -> Optional[dict]:
+    """The block of the workflow artifact ``entity`` names in its ``workflow`` field, for a type the
+    platform gives no workflow: a team writes its own process as an artifact, and the type stays
+    as it is. The stored version's name wins over the write's, so a write cannot drop or swap the
+    workflow that guards it; a create names its own. A name that reads no well-formed block guards
+    nothing."""
+    name = (scope.stored_context(entity) or {}).get(NAMED_FIELD) or _ctx(entity)[0].get(NAMED_FIELD)
+    if not isinstance(name, str) or not name:
+        return None
+    flow = (scope.context_of(name) or {}).get(NAMED_FIELD)
+    return copy.deepcopy(flow) if flow is not None and not validate_workflow(flow) else None
 
 
 #: How many collections up from an artifact's home a workspace type is looked for.
@@ -426,6 +448,22 @@ class Scope:
 
     def parent(self, collection_id: str) -> Optional[str]:
         raise NotImplementedError
+
+    def context_of(self, artifact_id: str) -> Optional[Dict[str, Any]]:
+        """The context of artifact ``artifact_id``, or None when it cannot be read."""
+        return None
+
+    def stored_context(self, entity: Any) -> Optional[Dict[str, Any]]:
+        """The context of ``entity`` as stored before this write; None on create. The write's own
+        read of it (`on_create.reading_prior`) is reused, so a guarded write reads it once."""
+        from mantle.services.on_create import _prior
+        aid = _root(entity)
+        memo = _prior.get()
+        if memo is not None and aid in memo:
+            exists, opened = memo[aid]
+            ctx = opened.get("context") if isinstance(opened, dict) else None
+            return _doc_ctx({"context": ctx})[0] if exists and ctx is not None else None
+        return self.context_of(aid) if aid else None
 
 
 class StoreScope(Scope):
@@ -453,6 +491,10 @@ class StoreScope(Scope):
         from mantle.db import lattice_api
         found = lattice_api.get_origin_parent(self.db, collection_id)
         return found[0] if found else None
+
+    def context_of(self, artifact_id: str) -> Optional[Dict[str, Any]]:
+        doc = self.db.artifacts.get_artifact(artifact_id)
+        return _doc_ctx(doc)[0] if doc else None
 
 
 def _workspace_workflow(scope: Scope, home: str, ct: str) -> Optional[dict]:
@@ -774,40 +816,9 @@ def _guard_fails(db: Any, entity: Any, ctx: Dict[str, Any], guard: dict, *, by_r
         why = _duplicate(db, entity, ctx, unique, flow or {})
         if why:
             return why
-    signed = guard.get("signed")
-    if signed:
-        why = _unsigned(entity, ctx, signed)
-        if why:
-            return why
     linked = guard.get("none_linked")
     if linked:
         return _linked_live(db, entity, linked["edge"], set(linked["states"]))
-    return ""
-
-
-def _authority_claims(token: Any) -> Optional[Dict[str, Any]]:
-    """The claims of ``token`` when the node's authority signed it, else None."""
-    from mantle import config
-    from mantle.services.oidc import get_oidc_verifier
-    issuer = getattr(config, "AUTHORITY_ISSUER", None)
-    if not issuer or not isinstance(token, str) or not token:
-        return None
-    claims = get_oidc_verifier().verify(token)
-    return claims if claims and claims.get("iss") == issuer else None
-
-
-def _unsigned(entity: Any, ctx: Dict[str, Any], signed: dict) -> str:
-    """Why a ``signed`` guard fails: its field is not a token the authority signed for this
-    artifact, or a bound field of the context differs from the token's claim; "" when it holds."""
-    field = signed["field"]
-    claims = _authority_claims(ctx.get(field))
-    if claims is None:
-        return f"signed: {field} must be a token the node's authority signed"
-    if str(claims.get("artifact") or "") != _root(entity):
-        return f"signed: {field} is signed for another artifact"
-    for name in signed.get("binds") or []:
-        if claims.get(name) != ctx.get(name):
-            return f"signed: {field} does not sign this {name}"
     return ""
 
 
@@ -968,7 +979,7 @@ def _entered(flow: dict, state: str) -> Dict[str, Any]:
     for rule in flow.get("rules") or []:
         if rule.get("on") != "enters" or rule.get("state") != state:
             continue
-        for k, v in rule["set"].items():
+        for k, v in (rule.get("set") or {}).items():
             out[k] = _resolved(v)
     return out
 
@@ -1045,8 +1056,47 @@ def after_move(db: Any, entity: Any, move: Optional[Tuple[dict, Optional[str], s
         return
     flow, _, to = move
     arm(db, _root(entity), flow, to, rows=rows)
-    if db is not None and _closes_rules(move):
-        db.conn.after_commit(lambda: after_closes(entity, move, Items(db)))
+    if db is not None and (_closes_rules(move) or _notify_rules(move)):
+        db.conn.after_commit(lambda: after_committed(entity, move, Items(db)))
+
+
+def after_committed(entity: Any, move: Optional[Tuple[dict, Optional[str], str]],
+                    items: "Items") -> None:
+    """Once a move has committed: its ``closes`` rules, then its ``notify`` rules. A rule that
+    cannot run is logged; the move stays written."""
+    for run in (after_closes, after_notify):
+        try:
+            run(entity, move, items)
+        except Exception:
+            logger.warning("workflow: the %s rules after %s did not run", run.__name__,
+                           _root(entity), exc_info=True)
+
+
+def _notify_rules(move: Optional[Tuple[dict, Optional[str], str]]) -> List[dict]:
+    """The ``enters`` rules with ``notify`` that a move into their state runs."""
+    if not move:
+        return []
+    flow, _, to = move
+    return [r for r in flow.get("rules") or []
+            if r.get("on") == "enters" and r.get("state") == to and isinstance(r.get("notify"), dict)]
+
+
+def after_notify(entity: Any, move: Optional[Tuple[dict, Optional[str], str]],
+                 items: "Items") -> int:
+    """Once a move has committed: one notice for each principal a ``notify`` rule of the state it
+    entered names, put through ``items`` in their Inbox when they read the artifact. Answers how
+    many were put."""
+    rules = _notify_rules(move)
+    if not rules:
+        return 0
+    ctx = _ctx(entity)[0]
+    title = str(ctx.get("title") or "").strip()[:200]
+    sent = 0
+    for rule in rules:
+        who = ctx.get(rule["notify"]["of"])
+        if isinstance(who, str) and who and items.notify(who, _root(entity), title, move[2]):
+            sent += 1
+    return sent
 
 
 def _closes_rules(move: Optional[Tuple[dict, Optional[str], str]]) -> List[dict]:
@@ -1169,6 +1219,29 @@ class Items:
     def acting(self) -> Any:
         from mantle.services.system_identity import system_acting_context
         return system_acting_context(scope="workflow.rule")
+
+    def notify(self, principal: str, about: str, title: str, state: str) -> bool:
+        """A notice for ``principal`` in their Inbox that ``about`` entered ``state``, when they read
+        it and have an Inbox. Whether it was put."""
+        import uuid
+        from mantle.db import access, lattice_api as store
+        from mantle.services.seed_provisioning.user_provisioning import inbox_of
+        if not access.may(self.db, about, principal, "read"):
+            return False
+        inbox = inbox_of(self.db, principal)
+        if not inbox:
+            return False
+        notice = {"id": str(uuid.uuid4()), "content_type": NOTICE_CT, "collection_id": inbox,
+                  "state": "live", "created_by": principal,
+                  "context": json.dumps({"content_type": NOTICE_CT, "title": title or "Untitled",
+                                         "about": about, "state": state})}
+        self.db.artifacts.put_artifact(notice)
+        store.add_artifact_to_collection(self.db, inbox, notice["id"], origin=True)
+        from mantle.db import doc_boundary
+        doc_boundary.emit_artifact_change(notice, doc_boundary.CREATED)
+        from mantle.services import webpush
+        webpush.tell(store.list_collection_artifacts(self.db, inbox), title, about)
+        return True
 
 
 def arm(db: Any, root: str, flow: dict, state: Any, *, rows: Any = None) -> None:

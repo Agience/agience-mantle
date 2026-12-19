@@ -567,7 +567,15 @@ def _mantle_index_artifact(
             _purge_vector_chunks(artifact_root, collection_id, segment)
         return ARM_SKIPPED
 
-    if vector is not None:
+    if vector is not None and vector.passages:
+        # One chunk per passage the writer named, each its exact span of the content and the
+        # writer's vector for it, with its offsets kept so recall can say which passage matched.
+        embedded_chunks = [{"chunk_id": i, "text": content[p.start:p.end], "start": p.start,
+                            "end": p.end} for i, p in enumerate(vector.passages)]
+        embedder = Embeddings(WriterSuppliedEmbeddings(
+            (), vector.space_id, rows=[p.values for p in vector.passages]))
+        supplied_space_id = vector.space_id
+    elif vector is not None:
         # One vector, one chunk. The writer embedded this artifact, not a window of it,
         # so the record's text is the artifact's text and there is nothing to split. An
         # artifact that holds its content by reference has no body here: its vector is still
@@ -652,6 +660,8 @@ def _mantle_index_artifact(
             # says which space it is a point in without anyone having to count.
             "dimension": len(emb),
         }
+        if "start" in embedded_chunks[i]:
+            record["start"], record["end"] = embedded_chunks[i]["start"], embedded_chunks[i]["end"]
         if supplied_space_id:
             # The space a writer named for their own vector, kept as they gave it. It is the
             # record of which coordinate system these numbers are statements in, which is the

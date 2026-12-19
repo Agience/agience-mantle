@@ -249,8 +249,10 @@ def test_entries_go_to_origin_many_to_a_call(db, monkeypatch):
             return super().submit_entry(entry, **kw)
 
     db2 = db
-    with db2.graph.db.write() as cur:
-        cur.execute("DELETE FROM authority_receipt")
+    with db2.graph.db.write() as cur:                    # every row's receipt taken away
+        cur.execute("UPDATE vertex SET doc = json_remove(doc, '$.authority')")
+        cur.execute("UPDATE edge SET props = json_remove(props, '$.authority') "
+                    "WHERE props IS NOT NULL")
     with pytest.raises(oc.AuthorityRefused):
         ca.cosign(db2, StopsAtGrants(), "b")
     assert _receipt(db2, "edge:C card")["entry_hash"]
@@ -258,18 +260,19 @@ def test_entries_go_to_origin_many_to_a_call(db, monkeypatch):
 
 
 def test_pending_is_linear_in_the_rows_co_signed_before(db):
-    """A store whose rows mostly carry receipts already (every change journaled since) is read in
-    one pass: 40,000 co-signed edges take well under a second, not the hours a check of each
+    """A store whose rows mostly carry their receipts already (every change journaled since) is
+    read in one pass: 40,000 co-signed edges take well under a second, not the hours a check of each
     entry against a list of the co-signed ones took."""
     import time
 
     n = 40_000
     edges = [{"kind": "edge.add", "src": "W", "dst": f"n{i}", "origin": True, "propagate": None}
              for i in range(n)]
-    with db.graph.db.write() as cur:
-        cur.executemany("INSERT INTO authority_receipt(subject, kind, seq, entry_hash, signature, kid)"
-                        " VALUES(?,?,?,?,?,?)",
-                        [(f"edge:W n{i}", "edge.add", i, "h", "s", "k") for i in range(n - 1)])
+    receipt = '{"authority": {"seq": 1, "entry_hash": "h", "signature": "s", "kid": "k"}}'
+    with db.graph.db.write() as cur:                     # rows that carry their receipt
+        cur.executemany("INSERT INTO edge(edge_key, src, dst, label, props) VALUES(?,?,?,?,?)",
+                        [(f"k{i}".encode(), "W", f"n{i}", "contains", receipt)
+                         for i in range(n - 1)])
     started = time.monotonic()
     left = ca.pending(db, {"edges": edges, "roots": [], "grants": [], "secondary": 0})
     assert time.monotonic() - started < 5

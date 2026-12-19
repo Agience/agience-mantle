@@ -59,7 +59,7 @@ def test_a_version_changed_by_anyone_but_its_writer_is_refused(core):
                       if history.record(store, seal, node, v)[1]["content"] == "two"]
     forged = {**was, "content": "forged"}
     with store.write() as cur:             # written whole, as the version's own row
-        cur.execute("UPDATE versions SET sealed = ?, base = NULL WHERE node_id = ? AND version = ?",
+        cur.execute("UPDATE chain SET sealed = ?, base = NULL WHERE node_id = ? AND version = ?",
                     (seal.seal(nid, nid, forged), nid, middle))
     with pytest.raises(Tampered):
         ann.chain(nid)
@@ -83,15 +83,17 @@ def test_the_migration_signs_a_node_written_before_versions_were_signed(core):
     with pytest.raises(Tampered):
         core.session("ann").chain("old")
 
-    assert sign_core_versions(core, dry_run=True) == {"signed": 1, "kept": 0}
+    once = {"signed": 1, "versions": 0, "detached": 0, "kept": 0}
+    assert sign_core_versions(core, dry_run=True) == once
     assert _record(core, "old") == record, "a dry run writes nothing"
-    assert sign_core_versions(core) == {"signed": 1, "kept": 0}
+    assert sign_core_versions(core) == once
     signed = _record(core, "old")
     assert ({k: signed[k] for k in record}, signed["signed_by"], signed["parent"]) == \
         (record, CUSTODIAN, None)
     assert core.session("ann").chain("old") == [digest(signed)]
     assert core.store.node("old").updated_at == 2.0, "the node keeps its times"
-    assert sign_core_versions(core) == {"signed": 0, "kept": 1}, "a second run finds nothing to do"
+    assert sign_core_versions(core) == {"signed": 0, "versions": 0, "detached": 0, "kept": 1}, \
+        "a second run finds nothing to do"
 
     core.session("ann").update("old", context={"title": "new"})
     assert core.session("ann").chain("old")[1] == digest(signed), "the next write names it"

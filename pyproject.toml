@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agience-mantle"
-version = "0.3.8"
+version = "0.3.9"
 description = "Agience Mantle — the standalone data store: SQLite + encrypted content-addressed filesystem, artifacts/collections with immutable version lineage, CRUDEASIO access grants, and a Merkle-synced mesh. Runs with zero external database processes."
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -31,7 +31,7 @@ classifiers = [
 # `pip install agience-mantle` gives you artifacts, collections, version lineage, access grants, the
 # encrypted local content tier, and encrypted lexical search (SSE blind tokens) — the whole
 # embeddable surface — on stdlib plus `cryptography`, and nothing else. The claim is an install
-# contract rather than a README sentence, and `src/mantle/db/test_embeddable_surface.py` holds it by
+# contract rather than a README sentence, and `tests/db/test_embeddable_surface.py` holds it by
 # AST scan, runtime import and a functional round trip.
 #
 # That test lives under `db/` rather than `tests/` because `tests/conftest.py` imports the service
@@ -59,6 +59,10 @@ s3 = ["boto3>=1.34"]
 
 # The SMB carrier for the mesh plane.
 smb = ["smbprotocol>=1.12"]
+
+# The writer's model: `mantle-import` embeds each file with it (mantle.clients.passages), so a search
+# with a query vector ranks by meaning. Without it every write is words only.
+embed = ["model2vec>=0.4"]
 
 # ── SIGNALING BACK-PLANES ───────────────────────────────────────────────────────────────────────
 # The event bus is in-process and complete on its own; these only distribute the signal across
@@ -170,6 +174,8 @@ service = [
     "bcrypt>=4.0",
     "itsdangerous>=2.1",
     "pyyaml>=6.0",
+    # `mantle-import folder` reads a PDF's text with it (`scripts/import_sources.py`); pure Python.
+    "pypdf>=4.0",
     # `/status` runs its reads on a limiter of its own and abandons them on a timeout
     # (`to_thread.run_sync(abandon_on_cancel=...)`, from anyio 4.1).
     "anyio>=4.1",
@@ -236,7 +242,7 @@ mantle-token = "mantle.scripts.dev_mint_token:main"
 # that has been up for weeks and cannot be bounced — which is the state that produced a
 # 30.4 GiB WAL on a deployed node. It needs the readers quiet and exits non-zero when they were not.
 mantle-wal-checkpoint = "mantle.scripts.wal_checkpoint:main"
-# `mantle-service` runs a local shard as a per-user launchd agent on macOS, started at login and
+# `mantle-service` runs a local shard as a per-user service (macOS launchd, Windows logon), started at login and
 # started again after a crash.
 mantle-service = "mantle.scripts.service:main"
 # `mantle-mcp` serves the MCP tools over stdio, as the local operator, for a desktop MCP client that
@@ -249,6 +255,13 @@ mantle-doctor = "mantle.scripts.doctor:main"
 # `mantle-anchors` loads and shows a shard's AnchorSet, which switches semantic search on: a shard
 # installed from the wheel has no other supported way to seed one.
 mantle-anchors = "mantle.scripts.anchors:main"
+# `mantle-import` brings a folder of Markdown and text, or a transcript as it is written, onto a
+# running shard over its core API, with the token `mantle-token` mints.
+mantle-import = "mantle.scripts.import_sources:main"
+mantle-follow = "mantle.scripts.follow:main"
+# `mantle-login` signs a person in through the OIDC issuer the node trusts, by the device grant
+# (no browser on this machine), and keeps the token for `mantle-import` and an HTTP MCP client.
+mantle-login = "mantle.scripts.login:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -297,7 +310,7 @@ include = ["mantle*"]
 # Those certify the embeddable surface, and `tests/conftest.py` pulls in the FastAPI app and the
 # prism trust stack, so a check placed under that root could never run on the base install it exists
 # to certify.
-testpaths = ["tests", "src/mantle"]
+testpaths = ["tests"]
 pythonpath = ["src"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

@@ -18,13 +18,18 @@ from unittest.mock import MagicMock
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import HTTPException
 from httpx import AsyncClient
 from jose import jwt
 
 from mantle import config
+from mantle.db import lattice_api
+from mantle.entities.artifact import Artifact
+from mantle.entities.grant import Grant
 from mantle.main import app
+from mantle.routers import grants_router
 from mantle.services import dependencies, oidc
-from mantle.services.dependencies import get_auth, get_store_db
+from mantle.services.dependencies import check_access, get_auth, get_store_db
 
 HOSTED = "https://hosted-idp.test/oauth2/default"
 GENERIC = "https://oidc.test"
@@ -178,3 +183,74 @@ async def test_an_agent_s_exchanged_token_acts_for_its_person_through_the_same_c
     assert status != 401
     ann = str(uuid.uuid5(oidc._USER_NS, f"{HOSTED}\nemail:ann@example.test"))
     assert [(a.user_id, a.principal_type, a.actor) for a in signed_in] == [(ann, "user", "wlp-agent-7")]
+
+
+# A grant names a person by the name their issuer gives them: an address, for an issuer that names
+# people by email, or a subject. The node turns it into the id that person's own sign-in derives
+# (`oidc.OidcVerifier.person_id`, which the verifier calls too), so it asks no identity service and
+# the grant reaches someone who has never signed in (B-9026).
+
+CONTAINER, MEMO = "col-plans", "memo-plans"
+
+
+def _store(tmp_path, owner):
+    db = lattice_api.LatticeDatabase(str(tmp_path / "share.db"), origin="node-a")
+    lattice_api.create_artifact(db, Artifact(id=CONTAINER, collection_id="", name="plans",
+                                             content="", created_by=owner))
+    lattice_api.create_artifact(db, Artifact(id=MEMO, root_id=MEMO, collection_id=CONTAINER,
+                                             name="memo", content="", created_by=owner,
+                                             modified_by=owner))
+    lattice_api.add_artifact_to_collection(db, CONTAINER, MEMO)
+    return db
+
+
+def _reads(store, auth) -> bool:
+    try:
+        check_access(auth, MEMO, "read", store)
+        return True
+    except HTTPException:
+        return False
+
+
+@pytest.mark.usefixtures("content_keys")
+@pytest.mark.asyncio
+async def test_a_person_granted_by_email_before_they_ever_signed_in_reads_it_at_sign_in(
+        client, issuers, no_identity_service, signed_in, tmp_path):
+    hosted_pem, _, _ = issuers
+    ann = _token(hosted_pem, HOSTED, AUDIENCE, "hosted-1", sub="00u-ann",
+                 email="ann@example.test", email_verified=True)
+    assert await _call(client, ann) != 401
+    owner = signed_in[-1]
+    store = _store(tmp_path, owner.user_id)
+
+    # Ann shares with Bea by the address her issuer knows her by; Bea has never signed in.
+    bea_id = grants_router._issued_person(HOSTED, "Bea@Example.test")
+    lattice_api.create_grant(store, Grant(id="g-bea", resource_id=CONTAINER, grantee_type="user",
+                                          grantee_id=bea_id, granted_by=owner.user_id,
+                                          can_read=True, state="active"))
+
+    bea = _token(hosted_pem, HOSTED, AUDIENCE, "hosted-1", sub="00u-bea",
+                 email="bea@example.test", email_verified=True)
+    assert await _call(client, bea) != 401
+    assert signed_in[-1].user_id == bea_id, "the grant names the id Bea's sign-in derives"
+    assert _reads(store, signed_in[-1])
+
+    cy = _token(hosted_pem, HOSTED, AUDIENCE, "hosted-1", sub="00u-cy",
+                email="cy@example.test", email_verified=True)
+    assert await _call(client, cy) != 401
+    assert not _reads(store, signed_in[-1]), "no one else reaches it"
+
+
+@pytest.mark.asyncio
+async def test_a_subject_issuer_s_person_is_named_by_their_subject(client, issuers, signed_in):
+    _, generic_pem, _ = issuers
+    assert await _call(client, _token(generic_pem, GENERIC, AUDIENCE, "generic-1", sub="dan")) != 401
+    assert grants_router._issued_person(GENERIC, "dan") == signed_in[-1].user_id
+
+
+def test_a_grant_refuses_an_issuer_this_node_does_not_trust_or_a_name_that_is_none_is_refused(issuers):
+    for issuer, name in (("https://unknown.test", "bea@example.test"), (HOSTED, "not-an-address"),
+                         (HOSTED, " ")):
+        with pytest.raises(HTTPException) as e:
+            grants_router._issued_person(issuer, name)
+        assert e.value.status_code == 400

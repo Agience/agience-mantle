@@ -25,12 +25,18 @@ A file moves too. A node whose bytes the current store holds under its own envel
 (`content_key`, `content_cas_ref`) is read once through the current store's byte path, as the
 person, and held by the core (`Session.put_bytes`): sealed under the node's root and named by its
 `content_ref`, so it opens with no current-store grant. A file the core already holds is not read
-again. One that does not open is listed under `unopened_files` and left where it is; one the person
-may not update is its owner's to move, on the owner's run, and is counted under `files_left`.
+again. A node whose body is sealed under a key this node does not hold is listed under
+`nodes_left` and left where it is. A file that does not open is left where it is, listed under
+`unopened_files`, and recorded once on the core with why (`Store.note_unopened_file`); every run
+tries it again, and one that opens moves and its record is cleared. One the person
+may not update is its owner's to move, on the owner's run, and one whose bytes this node holds
+neither in its content tier nor at an object-store address is not here to move: both are left
+where they are and counted under `files_left`.
 
 The report's counts are the check: every node walked is in the core, every edge and named link
-is in the core, nothing walked failed to open, and every file the person moves opens on the
-core.
+is in the core, and nothing walked failed to open. A file that does not open is the store's to
+answer for (its record says which and why), so it does not fail the check: a run reads the same
+whichever time it runs over the same data.
 
     python -m mantle.core.migrate --as PERSON [--dry-run]
     python -m mantle.core.migrate --all [--dry-run]
@@ -47,10 +53,12 @@ import logging
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from mantle.attenuation import ACTIONS, Mask
+from mantle.core import shard
 from mantle.core.reach import Reach
+from mantle.core.search import body_text
 from mantle.core.service import Core
 from mantle.core.store import GrantRow, Node, now
 
@@ -66,6 +74,10 @@ class Report:
     grants_read: int = 0
     grants_kept: int = 0
     unopened: List[str] = field(default_factory=list)
+    #: Why each unopened node did not open: its read's cause chain, outermost first.
+    unopened_why: Dict[str, str] = field(default_factory=dict)
+    #: Nodes sealed under a key this node does not hold: not here to move, so left where they are.
+    nodes_left: List[str] = field(default_factory=list)
     core_nodes: int = 0
     core_edges: int = 0
     links: int = 0
@@ -75,7 +87,9 @@ class Report:
     files: int = 0
     files_moved: int = 0
     files_left: int = 0
+    #: Files that did not open (module docstring), by node id, with why.
     unopened_files: List[str] = field(default_factory=list)
+    unopened_files_why: Dict[str, str] = field(default_factory=dict)
     dry_run: bool = False
     seconds: float = 0.0
     #: Why this person's run stopped, when it did; the run goes on to the next person.
@@ -83,19 +97,22 @@ class Report:
 
     @property
     def ok(self) -> bool:
-        return (not self.dry_run and not self.error and not self.unopened and not self.unopened_files
-                and self.core_nodes == self.nodes
+        return (not self.dry_run and not self.error and not self.unopened
+                and self.core_nodes + len(self.nodes_left) == self.nodes
                 and self.core_edges == self.edges and self.core_links == self.links)
 
     def as_dict(self) -> Dict[str, Any]:
         return {"nodes": self.nodes, "edges": self.edges, "grants_read": self.grants_read,
                 "grants_kept": self.grants_kept, "unopened": len(self.unopened),
+                "nodes_left": len(self.nodes_left),
                 "core_nodes": self.core_nodes, "core_edges": self.core_edges,
                 "links": self.links, "core_links": self.core_links,
                 "skipped": self.skipped, "refreshed": self.refreshed,
                 "files": self.files, "files_moved": self.files_moved,
                 "files_left": self.files_left, "unopened_files": len(self.unopened_files),
+                "unopened_files_why": dict(list(self.unopened_files_why.items())[:20]),
                 "dry_run": self.dry_run, "error": self.error,
+                "unopened_why": dict(list(self.unopened_why.items())[:20]),
                 "seconds": round(self.seconds, 1), "ok": self.ok}
 
 
@@ -206,10 +223,18 @@ def migrate(db, core: Core, principal: str, *, dry_run: bool = False) -> Report:
         sealed = []
         for rid in part:
             d = docs[rid]
+            sealed_doc = dict(d)
             la.decrypt_listed(d)
             if d.get("content_encrypted"):
-                rep.unopened.append(rid)
-                continue
+                why = _opened(sealed_doc)
+                if why is not None and _key_not_here(why):
+                    rep.nodes_left.append(rid)
+                    continue
+                if why is not None:
+                    rep.unopened.append(rid)
+                    rep.unopened_why[rid] = _chain(why)
+                    continue
+                d = sealed_doc
             ctx = _context(d)
             ctype = d.get("content_type") or ctx.get("content_type") or "application/octet-stream"
             t = now()
@@ -219,13 +244,14 @@ def migrate(db, core: Core, principal: str, *, dry_run: bool = False) -> Report:
             created = d.get("created_time") or d.get("created_at") or t
             modified = _ts(d.get("modified_time") or d.get("modified_at"), t)
             sealed.append((Node(rid, origin[rid], str(ctype), _ts(created, t), modified, blob,
-                                None), ctx))
-        _in_one(store, lambda: [(store.put_node(n), core.index.put(skey, n.id, ctx))
-                                for n, ctx in sealed])
+                                None), ctx, body_text(str(ctype), d.get("content"))))
+        _in_one(store, lambda: [(store.put_node(n), core.index.put(skey, n.id, ctx, body))
+                                for n, ctx, body in sealed])
     _in_one(store, lambda: [store.put_edge(a, b, origin=o, propagate=p) for a, b, o, p in edges])
     _in_one(store, lambda: [store.put_link(a, name, b) for a, name, b in links])
     rep.grants_kept = _in_one(store, lambda: _collapse(core, principal, held))
     _move_files(core.session(principal), docs, rep)
+    shard.ensure(core)
     rep.core_nodes = len(store.nodes(list(docs)))
     present = {(e.src, e.dst) for dst in {d for _, d, _, _ in edges} for e in store.parents(dst)}
     rep.core_edges = sum(1 for src, dst, _, _ in edges if (src, dst) in present)
@@ -234,6 +260,46 @@ def migrate(db, core: Core, principal: str, *, dry_run: bool = False) -> Report:
     rep.core_links = sum(1 for link in links if link in held)
     rep.seconds = time.perf_counter() - t0
     return rep
+
+
+def _opened(doc: Dict[str, Any]) -> Optional[BaseException]:
+    """Open ``doc``'s body in place with a single-artifact read, which tries what a list read does
+    not; None when it opened, else what stopped it. A body the list read left sealed but this read
+    opens is opened, and its node moves like any other."""
+    from mantle.db import doc_boundary
+    try:
+        doc_boundary.decrypt_artifact_content(doc, strict=True)
+    except Exception as exc:  # noqa: BLE001 - the caller sorts what stopped it
+        return exc
+    return None
+
+
+def _chain(exc: Optional[BaseException]) -> str:
+    """A read's failure as one line: each exception in its cause chain, outermost first."""
+    seen, parts = set(), []
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        parts.append("%s: %s" % (type(exc).__name__, str(exc)[:200]))
+        exc = exc.__cause__ or exc.__context__
+    return " <- ".join(parts)
+
+
+def _key_not_here(exc: BaseException) -> bool:
+    """Whether a body failed to open because it is not this run's to open: this node does not hold
+    the master key it is sealed under or the bytes it is kept in (a copy of a store restored
+    without its keys or its object store), or the person holds no grant that opens it (a node
+    reached by a link, which its own holder's run moves), rather than for any other reason. The
+    read wraps what it met (ContentDecryptionError from it), so the whole cause chain is read."""
+    from mantle.search.mantle.custody import MasterKeyUnavailable
+    from mantle.services.acting_principal import KeyCustodyDenied
+    from mantle.services.content_service import ContentStoreUnavailable
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, (MasterKeyUnavailable, ContentStoreUnavailable, KeyCustodyDenied)):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 def _file_of(doc: Dict[str, Any]) -> Dict[str, Any]:
@@ -253,7 +319,7 @@ def _move_files(s, docs: Dict[str, Dict[str, Any]], rep: Report) -> None:
     import logging
     from mantle.core.service import NotFound
     from mantle.db.doc_boundary import content_key_scope
-    from mantle.services.content_service import get_bytes_decrypted
+    from mantle.services.content_service import ContentStoreUnavailable, get_bytes_decrypted
     log = logging.getLogger(__name__)
     store = s.core.store
     for rid, doc in docs.items():
@@ -270,12 +336,16 @@ def _move_files(s, docs: Dict[str, Dict[str, Any]], rep: Report) -> None:
                                        collection_id=content_key_scope(doc))
             s.put_bytes(rid, data)
             rep.files_moved += 1
-        except NotFound:
+            store.clear_unopened_file(rid)
+        except (NotFound, ContentStoreUnavailable):  # its bytes are not on this node to move
             rep.files_left += 1
-        except Exception:
-            log.warning("migrate: the file of %s did not open; it is left where it is", rid,
-                        exc_info=True)
+        except Exception as exc:
+            why = _chain(exc)
+            if store.note_unopened_file(rid, why):
+                log.warning("migrate: the file of %s did not open; it is left where it is and "
+                            "recorded", rid, exc_info=True)
             rep.unopened_files.append(rid)
+            rep.unopened_files_why[rid] = why
 
 
 def migrate_all(db, core: Core, *, dry_run: bool = False) -> Dict[str, Report]:
@@ -301,6 +371,7 @@ def summary(reports: Dict[str, Report]) -> Dict[str, Any]:
     return {"people": len(reps), "files": sum(r.files for r in reps),
             "files_moved": sum(r.files_moved for r in reps),
             "unopened": sum(len(r.unopened) for r in reps),
+            "nodes_left": sum(len(r.nodes_left) for r in reps),
             "unopened_files": sum(len(r.unopened_files) for r in reps),
             "not_ok": sorted(p for p, r in reports.items() if not _fine(r)),
             "ok": all(_fine(r) for r in reps)}

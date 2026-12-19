@@ -5,15 +5,15 @@
 
 The surface is round: a client that can only read what something else put there has no use for
 a store, so the tools cover the whole loop: `create_artifact`, `update_artifact` and
-`delete_artifact` write, `search` finds. Neither is a second implementation — each dispatches
-into the same REST handler `POST`/`PATCH`/`DELETE /artifacts` use, so the self-grant, the
-indexing, the field filters, the coverage ordering and every 400 are the API's own. A
+`delete_artifact` write, `search` finds. Neither is a second implementation — each calls the
+same core op `POST`/`PATCH`/`DELETE /artifacts` call, so the self-grant, the indexing, the field
+filters, the coverage ordering and every 400 are the API's own. A
 collection is an artifact like any other (`content_type` `application/vnd.agience.collection+json`),
 so these five tools are also the whole CRUD and search surface for collections — there is no
 second set of collection-shaped tools to keep in step with these.
 
-Grants are managed here too: `issue_grant`, `revoke_grant` and `list_grants` dispatch into the
-`/grants` handlers, so the admin check, the clamp to what the issuer holds, the group grantee and
+Grants are managed here too: `issue_grant`, `revoke_grant` and `list_grants` await the ops
+the `/grants` routes await, so the admin check, the clamp to what the issuer holds, the group grantee and
 the cache drop are the API's own. A grant written here updates the resolver's `grant_reach` rows in
 the same store write, so the next check, in this request or any other, sees it. While Origin's
 authority ledger is installed, issue and revoke answer as `POST`/`DELETE /grants` do there.
@@ -28,12 +28,14 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Dict, List, Optional
+import uuid
+from typing import Any, Dict, List, Optional, Type
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from mantle.api.tool_args import ToolArgs as _Args, input_schema
 from mantle.core import artifacts as core_artifacts
 from mantle.db.store import Database
 from mantle.search.mantle.request_scope import one_read
@@ -48,7 +50,42 @@ mcp_router = APIRouter(prefix="/mcp", tags=["MCP"])
 #: The spec revision this server implements. Echoed on `initialize`; a client asking for a version
 #: we do not speak is answered with ours, and it decides whether to proceed.
 PROTOCOL_VERSION = "2025-06-18"
+#: The header that carries an MCP session's id, issued on `initialize`.
+SESSION_HEADER = "Mcp-Session-Id"
 SERVER_INFO = {"name": "agience-mantle", "title": "Agience Mantle", "version": "1"}
+
+#: What `initialize` tells an agent: how to read and write, and that it keeps what it learns. The
+#: memory practice is these words alone: the collection is the caller's own artifact named by an
+#: `identity` (`core.artifacts`, create_artifact), so the same call finds it from every client, and
+#: a memory's own identity makes a second mention update it.
+INSTRUCTIONS = (
+    "Agience Mantle is the person's own store of what they and their agents know, an encrypted "
+    "artifact lattice. Every result is filtered by the caller's grants, so an empty list means "
+    "'nothing you may see', not 'nothing exists'. Write with `create_artifact`, change it with "
+    "`update_artifact`, add to it with `append_to_artifact`, remove it with `delete_artifact`, "
+    "and find it again with `search`; `list_artifacts` pages what is visible and matches on "
+    "nothing. A collection is an artifact like any other, so the same tools cover it too.\n"
+    "Search first: before answering about the person, their work or their documents, `search` "
+    "for what is already saved.\n"
+    "Keep what you learn. When the conversation gives something worth having later, a decision, "
+    "a fact or preference about the person, a summary of a document or a session, or an "
+    "observation, save it in their memory collection. `create_artifact` with "
+    "`identity: \"memory\"`, `name: \"Memory\"` and `content_type: "
+    "\"application/vnd.agience.collection+json\"` makes that collection the first time and "
+    "answers the same one after, from every client. File each memory there with "
+    "`container_id`, and give it an `identity` naming what it is about "
+    "(`preference:coffee`, `decision:retry-policy`), so a later mention updates that one "
+    "artifact and never saves a second copy; a record that grows takes "
+    "`append_to_artifact`. Say where it came from in its context's `source` (the session, or "
+    "the id of the artifact it summarises). Save nothing the person asks to keep to this "
+    "conversation.\n"
+    "A collection explains itself: when its context names an artifact under `instructions`, "
+    "read that artifact before acting in the collection. It says how to work there; what you "
+    "may do is what your grant allows."
+)
+
+#: What `initialize` puts before a scoped token's collection instructions.
+SCOPED_INSTRUCTIONS = "This token reaches one collection, and its instructions say:"
 
 # ── JSON-RPC 2.0 ──────────────────────────────────────────────────────────────────────────────
 PARSE_ERROR = -32700
@@ -101,35 +138,18 @@ class JsonRpcResponse(BaseModel):
 
 # ── the tool surface ──────────────────────────────────────────────────────────────────────────
 #: Every entry names the REST handler it dispatches into. Adding a tool here must never mean adding
-#: a query — if a tool needs data no endpoint exposes, add the endpoint first and call it.
+#: a query — if a tool needs data no endpoint exposes, add the endpoint first and call it. Each
+#: tool's `inputSchema` is derived from its op's parameters (`ARGS`), never written here.
 TOOLS: List[Dict[str, Any]] = [
     {
         "name": "list_artifacts",
         "title": "List artifacts",
         "description": (
-            "List artifacts the caller may act on, in id order unless `sort` names a field — NOT newest first, and not by "
+            "List artifacts the caller may act on, in id order — NOT newest first, and not by "
             "relevance to anything. This tool matches on nothing; use `search` to find something. "
             "Returns only what the caller's grants reach, so an artifact absent from this list "
             "may exist and simply not be visible."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "content_type": {"type": "string",
-                                 "description": "Exact MIME content_type filter. Omit for all."},
-                "action": {"type": "string", "default": "read",
-                           "description": "CRUDEASIO action to filter by (read, create, update, …)."},
-                "sort": {"type": "string",
-                         "description": "A field to page by, lowest first, then oldest first: the "
-                                        "artifact's own field, else its context's; `-field` for "
-                                        "highest first. Needs content_type."},
-                "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000,
-                          "description": "Page size."},
-                "offset": {"type": "integer", "default": 0, "minimum": 0,
-                           "description": "How many authorized artifacts to skip."},
-            },
-            "additionalProperties": False,
-        },
     },
     {
         "name": "get_artifact",
@@ -138,49 +158,12 @@ TOOLS: List[Dict[str, Any]] = [
             "Read one artifact by id, including its context and provenance. `version` is the "
             "tag `update_artifact` takes as `if_match` to write only over this version."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {"artifact_id": {"type": "string"}},
-            "required": ["artifact_id"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "get_children",
         "title": "List collection members",
         "description": ("List the artifacts contained by a collection artifact. A page with more "
                         "after it carries `next_cursor`: send it as `cursor` for the next page."),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "artifact_id": {"type": "string"},
-                "content_type": {"type": "string", "description": "Exact MIME filter."},
-                "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000,
-                          "description": "Page size."},
-                "offset": {"type": "integer", "default": 0, "minimum": 0,
-                           "description": "How many children to skip."},
-                "cursor": {"type": "string",
-                           "description": (
-                               "The `next_cursor` of the page before: the next page starts "
-                               "right after the last member it showed, and costs what the first "
-                               "page does however deep it is. Not with `offset`."
-                           )},
-                "state": {"type": "string", "enum": ["live", "archived"], "default": "live",
-                          "description": (
-                              "`live` lists the members a reader works with; `archived` lists only "
-                              "the archived ones. A live listing skips archived members before any "
-                              "per-member work, so archiving finished members keeps it fast."
-                          )},
-                "with_links": {"type": "boolean", "default": False,
-                               "description": (
-                                   "Give each item `links`: the typed links it holds, each "
-                                   "`{relationship, id}`, leaving out any whose other end you "
-                                   "may not read."
-                               )},
-            },
-            "required": ["artifact_id"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "create_artifact",
@@ -198,156 +181,18 @@ TOOLS: List[Dict[str, Any]] = [
             "the second call updates the first artifact rather than leaving two copies with "
             "nothing marking which is current."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "content": {
-                    "type": "string",
-                    "description": (
-                        "The body to store. A whole conversation transcript is an ordinary "
-                        "value here, encrypted at rest. `search` matches the title, "
-                        "description and tags, not the body."
-                    ),
-                },
-                "name": {"type": "string", "description": "Short human-readable label."},
-                "tags": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": (
-                        "Ids of group artifacts to file it in as well, one membership each: a tag "
-                        "is a membership. Every group "
-                        "must take the caller's add, or nothing is created."
-                    ),
-                },
-                "description": {
-                    "type": "string",
-                    "description": "One-line summary. `search` matches its words.",
-                },
-                "content_type": {
-                    "type": "string",
-                    "description": (
-                        "MIME label for the content, e.g. `text/markdown`. An opaque label — "
-                        "Mantle resolves it to no schema, and each `search` result carries it.\n"
-                        "SUPPLY IT FOR ANYTHING THAT IS NOT A CONTAINER: omitted, this defaults to "
-                        "`application/vnd.agience.collection+json`, so a stored conversation or "
-                        "note comes back labelled as a COLLECTION — a thing other artifacts are "
-                        "filed inside."
-                    ),
-                },
-                "context": {
-                    "type": "string",
-                    "description": (
-                        "Metadata beside the content, as a JSON OBJECT ENCODED IN A STRING — a "
-                        "string, not an object. Its `title` and `tags` entries are what "
-                        "`search` matches, with the description."
-                    ),
-                },
-                "identity": {
-                    "type": "string",
-                    "description": (
-                        "A stable name for the THING this artifact is of — `file:/repo/README.md`, "
-                        "`session:7c7bcb7b`, `decision:retry-policy`. Supplying it makes this call "
-                        "IDEMPOTENT: the id is derived from the name, so storing the same thing "
-                        "again updates that one artifact instead of creating a second copy, and "
-                        "you never have to remember an id to update it later.\n"
-                        "SUPPLY IT WHENEVER THE SAME THING WILL BE STORED MORE THAN ONCE. Without "
-                        "it every write mints a new artifact, and a store holding several copies "
-                        "of one document answers `search` with whichever copy scored best — which "
-                        "may be any of them, including a stale one.\n"
-                        "Scoped to you: the same name from a different principal is a different "
-                        "artifact.\n"
-                        "VALID WITH `container_id`, AND WORTH COMBINING. Filing your artifacts in "
-                        "one collection makes them share an origin root, which is the unit the "
-                        "encrypted index is keyed on, so a search reads one owner instead of one "
-                        "per artifact. Top-level artifacts are each their own root, which is "
-                        "correct for a collection itself and expensive for a hundred notes."
-                    ),
-                },
-                "create_key": {
-                    "type": "string",
-                    "pattern": "^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}$",
-                    "description": (
-                        "A UUID you pick for this one create, so a retry after a timeout is safe: "
-                        "a create whose key already made an artifact returns that artifact, "
-                        "unchanged, and makes no second one. Scoped to you. Not with `identity` "
-                        "or `source_artifact_id`."
-                    ),
-                },
-                "container_id": {
-                    "type": "string",
-                    "description": (
-                        "Artifact id of a collection to file this inside. Omit for a top-level "
-                        "artifact."
-                    ),
-                },
-                "source_artifact_id": {
-                    "type": "string",
-                    "description": (
-                        "Link this existing artifact into `container_id` instead of writing a new "
-                        "one. The result is the linked artifact; nothing is created."
-                    ),
-                },
-                "relationship": {
-                    "type": "string", "pattern": r"^[A-Za-z0-9_.:-]{1,64}$",
-                    "description": (
-                        "With `source_artifact_id`: the typed link's name, what the linked "
-                        "artifact is to `container_id`. A typed link is not a member and grants "
-                        "nothing."
-                    ),
-                },
-                "vector": {
-                    "type": "array", "items": {"type": "number"},
-                    "description": (
-                        "The semantic arm's ingress. Mantle NEVER EMBEDS, so the only way a "
-                        "vector reaches the vector arm is a writer handing one over on the "
-                        "write that produced the content it describes. Shape is validated "
-                        "(finite, bounded dimension, non-zero norm); quality never is — that "
-                        "would be a claim about someone else's model.\n"
-                        "Requires `space_id`. Omit both and the artifact is lexical-only, "
-                        "which is what every write did before."
-                    ),
-                },
-                "space_id": {
-                    "type": "string",
-                    "description": (
-                        "Names the embedding space `vector` lives in — required whenever it is "
-                        "present, and it must equal the seeded AnchorSet's `model_id`. One node "
-                        "serves exactly one space; a vector in any other is refused with a 400 "
-                        "naming both."
-                    ),
-                },
-                "model_id": {
-                    "type": "string",
-                    "description": "The model that made `vector`, kept with it and named on each "
-                                   "`search` result it ranks. Omitted, the space names it.",
-                },
-            },
-            "additionalProperties": False,
-        },
     },
     {
         "name": "append_to_artifact",
         "title": "Append to an artifact",
         "description": (
             "Add text to the end of an artifact that grows as it is written, such as a "
-            "transcript or a log. Each append is found by `search` once it returns, "
+            "transcript or a log. One call may carry many `chunks`. Each append is found by "
+            "`search` once it returns, "
             "and is not a new version: History keeps one version when the artifact is "
             "finalised. `finalise: true` joins what was appended into the artifact's content "
             "and stops further appends; an append to a finalised artifact is refused."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "artifact_id": {"type": "string"},
-                "text": {"type": "string", "description": "The text to add after the last append."},
-                "finalise": {
-                    "type": "boolean",
-                    "description": "Join the appends into the content and stop further appends.",
-                },
-            },
-            "required": ["artifact_id"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "update_artifact",
@@ -361,59 +206,6 @@ TOOLS: List[Dict[str, Any]] = [
             "An edit rewrites the live version in place, so `search` finds the new content "
             "with no further step."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "artifact_id": {"type": "string"},
-                "name": {"type": "string", "description": "Short human-readable label."},
-                "description": {
-                    "type": "string",
-                    "description": "One-line summary. `search` matches its words.",
-                },
-                "content": {
-                    "type": "string",
-                    "description": "Replacement body. Re-indexed the same way a create is.",
-                },
-                "content_type": {
-                    "type": "string",
-                    "description": "MIME label. See `create_artifact` for what an omission vs. an explicit value means.",
-                },
-                "state": {
-                    "type": "string", "enum": ["live", "archived", "committed"],
-                    "description": (
-                        "New lifecycle state: `\"archived\"` to retire an artifact, `\"live\"` "
-                        "to restore one. `\"committed\"` is a deprecated alias of `\"live\"`. "
-                    ),
-                },
-                "context": {
-                    "type": "string",
-                    "description": (
-                        "Metadata beside the content, as a JSON OBJECT ENCODED IN A STRING — "
-                        "same shape as `create_artifact`'s `context`. Immutable fields the "
-                        "schema protects are silently dropped from this update rather than "
-                        "refused."
-                    ),
-                },
-                "vector": {
-                    "type": "array", "items": {"type": "number"},
-                    "description": "Replacement embedding. Requires `space_id` alongside it.",
-                },
-                "space_id": {"type": "string"},
-                "model_id": {"type": "string",
-                             "description": "The model that made `vector`."},
-                "if_match": {
-                    "type": "string",
-                    "description": (
-                        "Write only if the artifact is still at this `version` (from "
-                        "`get_artifact` or an earlier update), else the call fails 412 naming "
-                        "the current version and nothing is written. Of two writers holding "
-                        "one version, exactly one wins. `*` matches any stored artifact."
-                    ),
-                },
-            },
-            "required": ["artifact_id"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "claim_next",
@@ -427,12 +219,6 @@ TOOLS: List[Dict[str, Any]] = [
             "`renew_lease` every `lease.renew_every_s` seconds; a lease that ends puts the item "
             "back on the queue."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {"collection_id": {"type": "string"}, "runtime": {"type": "string", "description": "Your runtime's name for itself (letters, digits, ._:-); a claim taken under it is renewed, released and settled only under it."}},
-            "required": ["collection_id"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "renew_lease",
@@ -441,12 +227,6 @@ TOOLS: List[Dict[str, Any]] = [
             "Move your lease on an item you claimed forward. Fails 409 when you no longer hold "
             "it: the lease lapsed, and the item may now be someone else's."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {"artifact_id": {"type": "string"}, "runtime": {"type": "string", "description": "Your runtime's name for itself (letters, digits, ._:-); a claim taken under it is renewed, released and settled only under it."}},
-            "required": ["artifact_id"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "release_claim",
@@ -455,12 +235,6 @@ TOOLS: List[Dict[str, Any]] = [
             "Return an item you hold to `pending`, so the next claim may take it. Fails 409 when "
             "you do not hold it."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {"artifact_id": {"type": "string"}, "runtime": {"type": "string", "description": "Your runtime's name for itself (letters, digits, ._:-); a claim taken under it is renewed, released and settled only under it."}},
-            "required": ["artifact_id"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "settle_claim",
@@ -472,18 +246,6 @@ TOOLS: List[Dict[str, Any]] = [
             "lease ran out. A handler may run again for the same item (delivery is at least "
             "once), so make its effects idempotent per item id."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "artifact_id": {"type": "string"},
-                "outcome": {"type": "string", "enum": ["done", "failed"]},
-                "result": {},
-                "retry_after_s": {"type": "number", "minimum": 0},
-                "runtime": {"type": "string", "description": "Your runtime's name for itself (letters, digits, ._:-); a claim taken under it is renewed, released and settled only under it."},
-            },
-            "required": ["artifact_id", "outcome"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "delete_artifact",
@@ -491,28 +253,10 @@ TOOLS: List[Dict[str, Any]] = [
         "description": (
             "Delete an artifact or collection by id. There is no undo: its content, every "
             "earlier version, its links and its search entries are erased (content another "
-            "artifact shares is kept). The answer counts what was destroyed and kept.\n"
-            "If this is a collection with members, they are DETACHED by default — evicted from "
-            "it, not destroyed — so nothing under it is lost unless you say so. Set `cascade: "
-            "true` to actually delete them too: a member reachable only through this collection "
-            "is destroyed outright (its search index and content dropped with it); one still "
-            "reachable through another collection is evicted from this one only."
+            "artifact shares is kept). The answer names what was deleted and what was kept.\n"
+            "If this is a collection with members, a member reachable only through it is "
+            "deleted with it; one another collection still holds is kept there."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "artifact_id": {"type": "string"},
-                "cascade": {
-                    "type": "boolean", "default": False,
-                    "description": (
-                        "true to also delete a collection's members instead of just detaching "
-                        "them. Ignored when the target has no members."
-                    ),
-                },
-            },
-            "required": ["artifact_id"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "list_forks",
@@ -522,12 +266,6 @@ TOOLS: List[Dict[str, Any]] = [
             "settled: each with `origin` and `seq`, who wrote it and when, the version it was "
             "written over (`parent`), and its context and content. Needs read on the artifact."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {"artifact_id": {"type": "string"}},
-            "required": ["artifact_id"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "settle_fork",
@@ -537,18 +275,6 @@ TOOLS: List[Dict[str, Any]] = [
             "version with `content` and `context` as given (each kept when absent), naming both "
             "versions as its parents, so every shard applies it. Needs update on the artifact."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "artifact_id": {"type": "string"},
-                "origin": {"type": "string"},
-                "seq": {"type": "integer"},
-                "content": {"type": "string"},
-                "context": {"type": "object"},
-            },
-            "required": ["artifact_id", "origin", "seq"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "list_links",
@@ -558,20 +284,6 @@ TOOLS: List[Dict[str, Any]] = [
             "at it, `both` (the default) the two. Each item is the artifact at the other end, "
             "with `relationship` and `direction`. Only what you may read is listed."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "artifact_id": {"type": "string"},
-                "direction": {"type": "string", "enum": ["in", "out", "both"], "default": "both"},
-                "relationship": {"type": "string", "pattern": r"^(\*|[A-Za-z0-9_.:-]{1,64})$",
-                                 "description": "Only links with this name (and its `name.` "
-                                                "sub-names), or `*` for every link."},
-                "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000},
-                "offset": {"type": "integer", "default": 0, "minimum": 0},
-            },
-            "required": ["artifact_id"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "remove_links",
@@ -581,15 +293,6 @@ TOOLS: List[Dict[str, Any]] = [
             "sub-names). No member is detached and nothing linked is archived. Needs evict on "
             "the artifact."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "artifact_id": {"type": "string"},
-                "relationship": {"type": "string", "pattern": r"^[A-Za-z0-9_.:-]{1,64}$"},
-            },
-            "required": ["artifact_id", "relationship"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "search",
@@ -599,25 +302,6 @@ TOOLS: List[Dict[str, Any]] = [
             "plain query, best first, each with its text, type, collection, author, last change "
             "and, when a query `vector` ranked it, its embedding's model."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "minLength": 1,
-                          "description": "What to look for, in plain words."},
-                "size": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50,
-                         "description": "The most results to answer."},
-                "vector": {"type": "array", "items": {"type": "number"},
-                           "description": "The query embedded by your own model, in `space_id` "
-                                          "(Mantle never embeds). The artifacts nearest it join "
-                                          "those the words find, and it orders every one with an "
-                                          "embedding in that space; the rest follow."},
-                "space_id": {"type": "string",
-                             "description": "The space `vector` is in: only embeddings of the "
-                                            "same space are compared."},
-            },
-            "required": ["query"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "whoami",
@@ -627,22 +311,26 @@ TOOLS: List[Dict[str, Any]] = [
             "person behind it (none for a grant key, which is its own principal). The same "
             "answer as GET /credentials/whoami."
         ),
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "list_grants",
-        "title": "List the grants on a resource",
+        "title": "List grants: on a resource, or what is shared with you",
         "description": (
-            "Every grant on an artifact or collection: user, group, invite and key grants, active "
-            "or revoked, each with its grantee and its actions. Needs admin on the resource (its "
-            "creator holds it)."
+            "With `resource_id`: every grant on that artifact or collection (user, group, invite "
+            "and key grants, active or revoked, each with its grantee and its actions); needs "
+            "admin on it (its creator holds it). Without it: what is shared with you, the active "
+            "grants that reach you or your groups, made by someone else, newest first, each with "
+            "the resource and who granted it."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {"resource_id": {"type": "string"}},
-            "required": ["resource_id"],
-            "additionalProperties": False,
-        },
+    },
+    {
+        "name": "list_read_receipts",
+        "title": "Who read a collection's content through a grant",
+        "description": (
+            "The reads others made of a collection's content through a grant, newest first: "
+            "who read which artifact, and when, with nothing of what they asked. Needs admin on "
+            "the collection (its creator holds it). Page back with `before`, the last id."
+        ),
     },
     {
         "name": "issue_grant",
@@ -654,35 +342,6 @@ TOOLS: List[Dict[str, Any]] = [
             "with `role` (see GET /grants/roles) or the `can_*` flags. The grantee reaches the "
             "resource from the next check on."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "resource_id": {"type": "string"},
-                "grantee_type": {"type": "string", "enum": ["user", "group", "invite"],
-                                 "default": "user"},
-                "grantee_id": {"type": "string",
-                               "description": "The user id, or the provider group's name. "
-                                              "Omitted for an invite."},
-                "group_authority": {"type": "string",
-                                    "description": "A group's issuer tenant; yours when omitted."},
-                "role": {"type": "string"},
-                "can_create": {"type": "boolean"}, "can_read": {"type": "boolean"},
-                "can_update": {"type": "boolean"}, "can_delete": {"type": "boolean"},
-                "can_invoke": {"type": "boolean"}, "can_add": {"type": "boolean"},
-                "can_share": {"type": "boolean"}, "can_admin": {"type": "boolean"},
-                "target_entity": {"type": "string",
-                                  "description": "An invite's target, such as an email address."},
-                "target_entity_type": {"type": "string"},
-                "max_claims": {"type": "integer", "minimum": 1},
-                "expires_at": {"type": "string", "description": "ISO 8601; never when omitted."},
-                "name": {"type": "string"},
-                "notes": {"type": "string"},
-                "message": {"type": "string", "description": "An invite mail's note, at most "
-                                                            "500 characters."},
-            },
-            "required": ["resource_id"],
-            "additionalProperties": False,
-        },
     },
     {
         "name": "revoke_grant",
@@ -692,37 +351,115 @@ TOOLS: List[Dict[str, Any]] = [
             "only that you made it for a pending invite. The grantee loses the access from the "
             "next check on."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {"grant_id": {"type": "string"}},
-            "required": ["grant_id"],
-            "additionalProperties": False,
-        },
     },
 ]
+
+
+# ── each tool's parameters ────────────────────────────────────────────────────────────────────
+class ClaimNextArgs(_Args):
+    """`claim_next`'s arguments."""
+    collection_id: str = Field(...)
+    runtime: Optional[str] = Field(None, description=(
+        "Your runtime's name for itself (letters, digits, ._:-); a claim taken under "
+        'it is renewed, released and settled only under it.'))
+
+
+class RenewLeaseArgs(_Args):
+    """`renew_lease`'s arguments."""
+    artifact_id: str = Field(...)
+    runtime: Optional[str] = Field(None, description=(
+        "Your runtime's name for itself (letters, digits, ._:-); a claim taken under "
+        'it is renewed, released and settled only under it.'))
+
+
+class ReleaseClaimArgs(_Args):
+    """`release_claim`'s arguments."""
+    artifact_id: str = Field(...)
+    runtime: Optional[str] = Field(None, description=(
+        "Your runtime's name for itself (letters, digits, ._:-); a claim taken under "
+        'it is renewed, released and settled only under it.'))
+
+
+class ListForksArgs(_Args):
+    """`list_forks`'s arguments."""
+    artifact_id: str = Field(...)
+
+
+class ListGrantsArgs(_Args):
+    """`list_grants`'s arguments: a resource, or none for what is shared with the caller."""
+    resource_id: Optional[str] = None
+
+
+class ListReadReceiptsArgs(_Args):
+    """`list_read_receipts`'s arguments."""
+    resource_id: str = Field(...)
+    limit: int = Field(50, ge=1, le=200)
+    before: Optional[int] = None
+
+
+class RevokeGrantArgs(_Args):
+    """`revoke_grant`'s arguments."""
+    grant_id: str = Field(...)
+
+
+class WhoamiArgs(_Args):
+    """`whoami`'s arguments."""
+    pass
+
+
+
+class SettleClaimArgs(artifacts.QueueSettle):
+    """`settle_claim`'s arguments: the route's body, with its path's `artifact_id` and the
+    runtime its query names."""
+    model_config = _Args.model_config
+    artifact_id: str
+    runtime: Optional[str] = Field(None, description=(
+        "Your runtime's name for itself (letters, digits, ._:-); a claim taken under it is "
+        "renewed, released and settled only under it."))
+
+
+class SettleForkArgs(artifacts.SettleForkRequest):
+    """`settle_fork`'s arguments: the route's body, with its path's `artifact_id`."""
+    model_config = _Args.model_config
+    artifact_id: str
+
+
+#: Each tool's parameters: the core's, or its route's request model with the route's path
+#: parameters beside it. `tools/list` serves the `inputSchema` `input_schema` derives from each.
+ARGS: Dict[str, Type[BaseModel]] = {
+    **core_artifacts.ARGS,
+    "claim_next": ClaimNextArgs, "renew_lease": RenewLeaseArgs, "release_claim": ReleaseClaimArgs,
+    "settle_claim": SettleClaimArgs, "list_forks": ListForksArgs, "settle_fork": SettleForkArgs,
+    "whoami": WhoamiArgs, "list_grants": ListGrantsArgs, "issue_grant": grants.CreateGrantRequest,
+    "revoke_grant": RevokeGrantArgs, "list_read_receipts": ListReadReceiptsArgs,
+}
+for _tool in TOOLS:
+    _tool["inputSchema"] = input_schema(ARGS[_tool["name"]])
 
 _TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
 
 
 #: The tools that answer with grants or the caller's own ids, not artifacts: their calls are
 #: observed with no hits.
-_GRANT_TOOLS = frozenset({"list_grants", "issue_grant", "revoke_grant", "whoami"})
+_GRANT_TOOLS = frozenset({"list_grants", "issue_grant", "revoke_grant", "whoami",
+                          "list_read_receipts"})
 
 #: The tools that answer from the person's whole reach rather than by id.
 _WHOLE_REACH_TOOLS = frozenset({"list_artifacts", "search"})
+#: The tools whose write keeps its MCP session and client as the artifact's `writer` (B-9221).
+_WRITES = frozenset({"create_artifact", "update_artifact"})
 
 
 async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
                      store_db: Database, request: Request) -> Any:
-    """Dispatch a tool call into the REST handler that owns it.
+    """Dispatch a tool call into the op its REST route calls.
 
     Note every branch passes `auth` straight through. That is the whole point: the light-cone sees
     the same principal it would have seen over HTTP, so a caller cannot reach anything through MCP
     that they could not reach through the API.
 
-    This router issues no store read of its own: dispatching into the REST handler inherits that
-    handler's thread offload along with its authorization. A tool that read the store directly here
-    would lose both at once. What the router does itself (encoding the answer, the observation,
+    This router issues no store read of its own: the op its route calls carries the thread offload
+    and the authorization both. A tool that read the store directly here would lose both at once. What the router does itself (encoding the answer, the observation,
     rendering the response) runs in `_answer` and `_respond`, off the event loop.
     """
     if name in _WHOLE_REACH_TOOLS and job_reach_of(auth) is not None:
@@ -730,85 +467,101 @@ async def _call_tool(name: str, args: Dict[str, Any], *, auth: AuthContext,
         # (`dependencies.JOB_REACH_ROUTES`); a held credential addresses what it reaches by id.
         raise HTTPException(status_code=403, detail=f"{name} answers from the person's whole "
                             "reach; this credential reaches only the items it was granted")
+    if name in _WRITES:
+        writer = {"via": "mcp", "session": _session_of(request), "client": getattr(auth, "actor", None)}
+        return await offload_sync(_on_core, name, args, auth, writer)
     if name in core_artifacts.TOOLS:
         return await offload_sync(_on_core, name, args, auth)
     if name == "claim_next":
         # MCP carries no status, so "nothing to take" (204 over HTTP) is said in the result.
-        response = Response()
-        body = await artifacts.claim_next(
-            artifact_id=args["collection_id"], response=response, auth=auth, store_db=store_db,
-            runtime=args.get("runtime"),
-        )
-        if isinstance(body, Response):
-            return {"claimed": None}
-        return _with_version(body, response)
+        got = await artifacts.queue_claim(store_db, auth, args["collection_id"], args.get("runtime"))
+        return {"claimed": None} if got is None else _versioned(got)
     if name == "renew_lease":
-        return await artifacts.renew_lease(
-            artifact_id=args["artifact_id"], auth=auth, store_db=store_db,
-            runtime=args.get("runtime"),
-        )
+        return await artifacts.queue_renew(store_db, auth, args["artifact_id"], args.get("runtime"))
     if name == "release_claim":
-        response = Response()
-        body = await artifacts.release_claim(
-            artifact_id=args["artifact_id"], response=response, auth=auth, store_db=store_db,
-            runtime=args.get("runtime"),
-        )
-        return _with_version(body, response)
+        return _versioned(await artifacts.queue_release(store_db, auth, args["artifact_id"],
+                                                        args.get("runtime")))
     if name == "settle_claim":
-        response = Response()
-        body = await artifacts.settle_claim(
-            artifact_id=args["artifact_id"],
-            body=artifacts.QueueSettle(outcome=args["outcome"], result=args.get("result"),
-                                       retry_after_s=args.get("retry_after_s")),
-            response=response, auth=auth, store_db=store_db, runtime=args.get("runtime"),
-        )
-        return _with_version(body, response)
+        settle = artifacts.QueueSettle(outcome=args["outcome"], result=args.get("result"),
+                                       retry_after_s=args.get("retry_after_s"))
+        return _versioned(await artifacts.queue_settle(store_db, auth, args["artifact_id"], settle,
+                                                       args.get("runtime")))
     if name == "list_forks":
-        return await artifacts.list_forks(artifact_id=args["artifact_id"], auth=auth,
-                                          store_db=store_db)
+        return await artifacts.fork_list(store_db, auth, args["artifact_id"])
     if name == "settle_fork":
-        return await artifacts.settle_fork_endpoint(
-            body=artifacts.SettleForkRequest(**{k: v for k, v in args.items() if k != "artifact_id"}),
-            artifact_id=args["artifact_id"], auth=auth, store_db=store_db)
+        return await artifacts.fork_settle(
+            store_db, auth, args["artifact_id"],
+            artifacts.SettleForkRequest(**{k: v for k, v in args.items() if k != "artifact_id"}))
     if name == "whoami":
         from mantle.routers.credentials_router import whoami_of
         return whoami_of(auth)
     if name == "list_grants":
-        return await grants.list_grants_endpoint(
-            resource_id=args["resource_id"], auth=auth, store_db=store_db)
+        resource_id = args.get("resource_id")
+        page, _ = await grants.grant_list(store_db, auth, resource_id=resource_id,
+                                          grantee=None if resource_id else auth.user_id)
+        return page
+    if name == "list_read_receipts":
+        return await grants.receipt_list(store_db, auth, args["resource_id"],
+                                         limit=args.get("limit") or 50, before=args.get("before"))
     if name == "issue_grant":
-        return await grants.create_grant_endpoint(
-            body=grants.CreateGrantRequest(**args), auth=auth, store_db=store_db)
+        return await grants.grant_issue(store_db, auth, grants.CreateGrantRequest(**args))
     if name == "revoke_grant":
-        return await grants.revoke_grant(grant_id=args["grant_id"], auth=auth, store_db=store_db)
+        return await grants.grant_revoke(store_db, auth, args["grant_id"])
     raise KeyError(name)
 
 
-def _on_core(name: str, args: Dict[str, Any], auth: AuthContext) -> Any:
+def _session_of(request: Any) -> Optional[str]:
+    """The MCP session id the request names (`SESSION_HEADER`), or None."""
+    return (getattr(request, "headers", None) or {}).get(SESSION_HEADER) or None
+
+
+def _on_core(name: str, args: Dict[str, Any], auth: AuthContext, writer: Optional[Dict[str, Any]] = None) -> Any:
     """The tool answered from the core, as ``auth``'s person held to its reach, with its type's
-    stamps run as ``auth``. A token a create issues is answered under ``issued``."""
+    stamps run as ``auth``: a credential held to a reach archives and restores what it may update
+    there, and reads a page by its state anywhere it reads. A token a create issues is answered
+    under ``issued``."""
     from mantle.core.router import get_core, session_of
     from mantle.services import on_create
-    from mantle.services.dependencies import job_reach_of
-    if args.get("state") is not None and job_reach_of(auth) is not None:
-        # As the current store rules it: a Key writes what it runs, and archiving is its person's.
-        raise HTTPException(403, "a credential held to a reach does not archive or restore; "
-                                 "its person does")
     with on_create.creating_as(auth):
-        out = core_artifacts.call(session_of(auth, get_core()), name, args)
+        out = core_artifacts.call(session_of(auth, get_core()), name, args, *([writer] if writer else ()))
         issued = on_create.issued_tokens()
     return {**out, "issued": issued} if issued and isinstance(out, dict) else out
 
 
-def _with_version(body: Any, response: Response) -> Any:
-    """The result with the `ETag` the handler set, as `version`."""
-    tag = response.headers.get("ETag")
-    if tag and isinstance(body, dict):
-        body = {**body, "version": tag}
-    return body
+def _api_version(request: Request) -> str:
+    """The version `/openapi.json` names: the app's. A call from `mantle-mcp` over stdio has a
+    request with no app in its scope, so the app is read from where it is made."""
+    app = request.scope.get("app")
+    if app is None:
+        from mantle.main import app
+    return app.version
+
+
+def _versioned(body: Dict[str, Any]) -> Dict[str, Any]:
+    """An op's answer with its `version` kept only when there is one, as the route's `ETag`."""
+    return {k: v for k, v in body.items() if k != "version" or v}
 
 
 # ── the endpoint ──────────────────────────────────────────────────────────────────────────────
+async def _scoped_instructions(auth: AuthContext, store_db: Database,
+                               request: Request) -> Optional[str]:
+    """The instructions of the one collection ``auth``'s token reaches, read as that token, so
+    an agent holding it starts already told (architecture section 58); None when the token
+    reaches more than one, its collection names none, or the token may not read them."""
+    from mantle.services import collection_instructions as ci
+    collection = ci.scoped_collection(auth)
+    named = await offload_sync(ci.instructions_id, store_db, collection) if collection else None
+    if not named:
+        return None
+    try:
+        doc = await _call_tool("get_artifact", {"artifact_id": named}, auth=auth,
+                               store_db=store_db, request=request)
+    except HTTPException:
+        return None
+    text = doc.get("content") if isinstance(doc, dict) else None
+    return text.strip() if isinstance(text, str) and text.strip() else None
+
+
 async def _dispatch(msg: Dict[str, Any], *, auth: AuthContext, store_db: Database,
                     request: Request) -> Optional[Dict[str, Any]]:
     """Handle one JSON-RPC message. Returns None for notifications (nothing may be sent back).
@@ -831,18 +584,13 @@ async def _dispatch(msg: Dict[str, Any], *, auth: AuthContext, store_db: Databas
         return None
 
     if method == "initialize":
+        scoped = await _scoped_instructions(auth, store_db, request)
         return _result(req_id, {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": SERVER_INFO,
-            "instructions": (
-                "Agience Mantle is an encrypted artifact lattice. Every result is filtered by the "
-                "caller's grants, so an empty list means 'nothing you may see', not 'nothing exists'. "
-                "Write with `create_artifact`, change it with `update_artifact`, remove it with "
-                "`delete_artifact`, and find it again with `search`; `list_artifacts` pages "
-                "what is visible and matches on nothing. A collection is an artifact like any "
-                "other, so the same five tools cover it too."
-            ),
+            # The tool list is versioned with `/openapi.json`: both name the release serving them.
+            "serverInfo": {**SERVER_INFO, "version": _api_version(request)},
+            "instructions": INSTRUCTIONS + (f"\n\n{SCOPED_INSTRUCTIONS}\n{scoped}" if scoped else ""),
         })
 
     if method == "ping":
@@ -882,16 +630,23 @@ async def _dispatch(msg: Dict[str, Any], *, auth: AuthContext, store_db: Databas
             return _error(req_id, INVALID_PARAMS, f"missing argument: {e}")
         except ValidationError as e:                # an argument the request model refuses
             return _error(req_id, INVALID_PARAMS, f"invalid arguments for {name}: {e}")
-        except HTTPException as e:
-            # The API's own refusal, carried word for word. Those messages were written to name
-            # a remedy — which field to send instead of `state:`, which operator a field cannot
+        except Exception as e:                      # noqa: BLE001 - surfaced as a TOOL error, below
+            # One map for every tool (`core.artifacts.refusal`): an op's error is the refusal
+            # its route answers, carried word for word. Those messages were written to name a
+            # remedy — which field to send instead of `state:`, which operator a field cannot
             # take, that a node's AnchorSet is unprovisioned — and an MCP client puts a tool
-            # error in front of the model, which is the one reader that can act on it. Restating
-            # them here would spend that turn saying less. The status rides along because 400
-            # ("fix the request") and 503 ("this node is not configured for that") ask the caller
-            # for different things.
-            logger.info("mcp tool %s refused: %s %s", name, e.status_code, e.detail)
-            detail = e.detail
+            # error in front of the model, which is the one reader that can act on it. The
+            # status rides along because 400 ("fix the request") and 503 ("this node is not
+            # configured for that") ask the caller for different things.
+            refused = core_artifacts.refusal(e)
+            if refused is None:
+                logger.info("mcp tool %s failed: %s", name, e)
+                return _result(req_id, {
+                    "content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}],
+                    "isError": True,
+                })
+            logger.info("mcp tool %s refused: %s %s", name, refused.status_code, refused.detail)
+            detail = refused.detail
             extra: Dict[str, Any] = {}
             if isinstance(detail, dict):
                 # A 412 carries the artifact as it now is; the model gets it as structured
@@ -899,19 +654,13 @@ async def _dispatch(msg: Dict[str, Any], *, auth: AuthContext, store_db: Databas
                 if "current" in detail:
                     extra["structuredContent"] = {"current": detail["current"]}
                 detail = detail.get("message", "")
-            text = f"{e.status_code}: {detail}"
-            current = (e.headers or {}).get("ETag")
-            if e.status_code == 412 and current:
+            text = f"{refused.status_code}: {detail}"
+            current = (refused.headers or {}).get("ETag")
+            if refused.status_code == 412 and current:
                 text += f" Current version: {current}"
             return _result(req_id, {
                 "content": [{"type": "text", "text": text}],
                 **extra,
-                "isError": True,
-            })
-        except Exception as e:                      # noqa: BLE001 - surfaced as a TOOL error, below
-            logger.info("mcp tool %s failed: %s", name, e)
-            return _result(req_id, {
-                "content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}],
                 "isError": True,
             })
         return _result(req_id, await offload_sync(_answer, name, args, data, auth=auth,
@@ -1171,6 +920,11 @@ async def mcp_post(request: Request,
         return JSONResponse(_error(None, PARSE_ERROR, "invalid JSON"), status_code=400)
 
     headers = {"MCP-Protocol-Version": PROTOCOL_VERSION}
+    # The session `initialize` opens (MCP Streamable HTTP): its id comes back on every later
+    # request, and each write over MCP records it as its `writer` (B-9221).
+    if not _session_of(request) and any(
+            isinstance(m, dict) and m.get("method") == "initialize" for m in (body if isinstance(body, list) else [body])):
+        headers[SESSION_HEADER] = uuid.uuid4().hex
 
     if isinstance(body, list):
         if not body:

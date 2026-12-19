@@ -16,8 +16,9 @@ The delta is the base's shared head and tail, by length, and the record's change
 compressed with the base's middle as its dictionary, so an edit in one place costs about the edit,
 and edits in several places cost what they do not share with the base.
 
-A node keeps its newest `KEEP` versions (`MANTLE_CORE_VERSIONS_KEEP`, 0 for all), and the whole
-ones those are taken against. Each version names its parent's digest (`Session.chain`); a prune
+A node keeps its newest N versions, and the whole ones those are taken against. N is a setting of
+the node, its context's `SETTING` (0 keeps every version); a node that sets none keeps `KEEP`
+(`MANTLE_CORE_VERSIONS_KEEP`, 0 for all). Every write that keeps a version prunes. Each version names its parent's digest (`Session.chain`); a prune
 records the newest dropped version's digest as the node's History floor, so the chain ends there by
 design, and a parent missing anywhere else is still tampering. An erase of the node drops every
 row, whole or delta, and its floor.
@@ -30,11 +31,13 @@ import struct
 import zlib
 from typing import Any, Dict, Optional, Set, Tuple
 
-from mantle.core.seal import Seal, digest
+from mantle.core.seal import Seal, SealError, Tampered, digest
 from mantle.core.store import Node, Store
 
-#: How many versions a node keeps; 0 keeps every one.
+#: How many versions a node that sets none keeps; 0 keeps every one.
 KEEP = int(os.environ.get("MANTLE_CORE_VERSIONS_KEEP", "1000"))
+#: The context key a node sets its own number of kept versions with.
+SETTING = "keep_versions"
 _HEAD = struct.Struct("<II")
 #: zlib's largest dictionary.
 _WINDOW = 32768
@@ -61,8 +64,9 @@ def apply(base: bytes, change: bytes) -> bytes:
     return base[:head] + middle + base[len(base) - tail:]
 
 
-def keep(store: Store, seal: Seal, node: Node, version: str) -> None:
-    """Keep ``node``'s record as ``version`` before an update replaces it."""
+def keep(store: Store, seal: Seal, node: Node, version: str, signed: Optional[str] = None) -> None:
+    """Keep ``node``'s record as ``version`` before a write replaces it, found by ``signed``, its
+    record's digest (None for a record written before the core signed its versions)."""
     whole = store.newest_whole(node.id)
     if node.sealed and whole is not None:
         base_version, base_sealed = whole
@@ -71,9 +75,16 @@ def keep(store: Store, seal: Seal, node: Node, version: str) -> None:
         if len(change) * 2 <= len(node.sealed):
             store.put_version(node, version,
                               seal.seal_version(node.root_id, node.id, version, change),
-                              base=base_version)
+                              base=base_version, digest=signed)
             return
-    store.put_version(node, version)
+    store.put_version(node, version, digest=signed)
+
+
+def kept(context: Optional[Dict[str, Any]]) -> int:
+    """How many versions a node whose context is ``context`` keeps: its `SETTING` when that is a
+    whole number of at least 0, else `KEEP`."""
+    n = (context or {}).get(SETTING)
+    return n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else KEEP
 
 
 def prune(store: Store, seal: Seal, node: Node, keep: Optional[int] = None) -> Set[str]:
@@ -92,7 +103,9 @@ def prune(store: Store, seal: Seal, node: Node, keep: Optional[int] = None) -> S
 
 def record(store: Store, seal: Seal, node: Node, version: str
            ) -> Optional[Tuple[Node, Dict[str, Any]]]:
-    """``node`` as it was at ``version``: the row as a node, and its record opened."""
+    """``node`` as it was at ``version``: the row as a node, and its record opened. A row that
+    does not open, a delta whose base is gone or does not open, and a delta that does not rebuild
+    a record on its base are `Tampered`: only a changed row reads that way."""
     row = store.version_row(node.id, version)
     if row is None:
         return None
@@ -101,12 +114,20 @@ def record(store: Store, seal: Seal, node: Node, version: str
                sealed if base is None else None, content_ref)
     if not sealed:
         return was, {}
-    if base is None:
-        return was, seal.open(node.root_id, node.id, sealed)
-    whole = store.version_row(node.id, base)
-    raw = apply(seal.open_raw(node.root_id, node.id, whole[1]),
-                seal.open_version(node.root_id, node.id, version, sealed))
-    return was, json.loads(raw)
+    try:
+        if base is None:
+            return was, seal.open(node.root_id, node.id, sealed)
+        whole = store.version_row(node.id, base)
+        if whole is None or not whole[1]:
+            raise Tampered(f"version {version} of {node.id!r} is a delta on {base}, "
+                           "which the node does not keep")
+        raw = apply(seal.open_raw(node.root_id, node.id, whole[1]),
+                    seal.open_version(node.root_id, node.id, version, sealed))
+        return was, json.loads(raw)
+    except Tampered:
+        raise
+    except (SealError, zlib.error, struct.error, ValueError) as e:
+        raise Tampered(f"version {version} of {node.id!r} does not open as kept: {e}") from e
 
 
-__all__ = ["KEEP", "apply", "delta", "keep", "prune", "record"]
+__all__ = ["KEEP", "SETTING", "apply", "delta", "keep", "kept", "prune", "record"]

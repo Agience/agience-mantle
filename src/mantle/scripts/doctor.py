@@ -175,11 +175,15 @@ def _origin_roots(db_path: Path) -> List[str]:
         conn.close()
 
 
-def _content_keys_dir(data_dir: Path, keys_dir: Path) -> Optional[Path]:
-    """Where `content.key` is, looked for as the server looks for it (`db.backend`)."""
+def _content_key(data_dir: Path, keys_dir: Path):
+    """`content.key`, looked for as the server looks for it (`db.backend.content_keys_dir`): a file,
+    or an entry under the key provider (`key_provider.key_ref`); None when no candidate holds one."""
+    from mantle.key_provider import key_ref
+
     for cand in (keys_dir, data_dir / "keys"):
-        if (cand / "content.key").is_file():
-            return cand
+        ref = key_ref(cand, "content.key")
+        if ref.is_file():
+            return ref
     return None
 
 
@@ -190,8 +194,8 @@ def check_keys_match(data_dir: Path, keys_dir: Path, db_path: Path) -> Check:
 
     from mantle.db.content_cache import collection_key, shared_content_key
 
-    kd = _content_keys_dir(data_dir, keys_dir)
-    if kd is None:
+    key = _content_key(data_dir, keys_dir)
+    if key is None:
         return Check("keys match the store", False,
                      "no content.key in %s or %s, so nothing stored can be read. Fix: point "
                      "KEYS_DIR at the keys this data directory was written with"
@@ -199,25 +203,24 @@ def check_keys_match(data_dir: Path, keys_dir: Path, db_path: Path) -> Check:
     blobs = _sample_blobs(data_dir / "cas", _SAMPLE)
     if not blobs:
         return Check("keys match the store", True,
-                     "the store holds no content yet, so any key in %s fits it" % kd)
-    root_secret = hashlib.blake2b((kd / "content.key").read_bytes().strip(),
-                                  digest_size=32).digest()
-    keys = [shared_content_key(root_secret)]
-    keys += [collection_key(root_secret, r) for r in _origin_roots(db_path)]
+                     "the store holds no content yet, so any key at %s fits it" % key)
+    root_secret = hashlib.blake2b(key.read_bytes().strip(), digest_size=32).digest()
+    ciphers = [shared_content_key(root_secret)]
+    ciphers += [collection_key(root_secret, r) for r in _origin_roots(db_path)]
     for blob_path in blobs:
         blob = blob_path.read_bytes()
         aad = ("cas/" + blob_path.name).encode("utf-8")
-        for key in keys:
+        for cipher in ciphers:
             try:
-                AESGCM(key).decrypt(blob[:12], blob[12:], aad)
+                AESGCM(cipher).decrypt(blob[:12], blob[12:], aad)
             except (InvalidTag, ValueError):
                 continue
             return Check("keys match the store", True,
-                         "%s opens what %s holds" % (kd / "content.key", data_dir / "cas"))
+                         "%s opens what %s holds" % (key, data_dir / "cas"))
     return Check("keys match the store", False,
                  "%s opens none of the %d stored objects tried: it is not the key this store was "
                  "written with. Fix: restore the content.key this data directory was written with "
-                 "into %s; do not write to the store until then" % (kd / "content.key", len(blobs), kd))
+                 "at %s; do not write to the store until then" % (key, len(blobs), key))
 
 
 # ── the schema step ──────────────────────────────────────────────────────────────────────────

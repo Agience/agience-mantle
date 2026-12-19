@@ -65,8 +65,8 @@ def test_a_schedule_fires_its_target_at_the_set_time_and_records_each_firing(db)
     assert S.fire_due(db, _at(2, 29)) == [], "nothing fires before it is due"
     [item] = S.fire_due(db, _at(2, 30))
     ctx = json.loads(item["context"])
-    assert ctx == {"content_type": S.RUN_CT, "schedule": "sched-1", "target": "op-backup",
-                   "grant_key": "gk-1", "due_at": "2026-12-03T02:30:00Z"}
+    assert ctx == {"content_type": S.RUN_CT, "title": "Scheduled run", "schedule": "sched-1",
+                   "target": "op-backup", "grant_key": "gk-1", "due_at": "2026-12-03T02:30:00Z"}
     assert (item["status"], item["operator"], item["collection_id"]) == ("pending", ROLE, COLL)
     head = _head(db, "sched-1")
     assert (head["last_fired_at"], head["fired"]) == ("2026-12-03T02:30:00Z", 1)

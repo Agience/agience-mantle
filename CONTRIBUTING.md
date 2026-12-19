@@ -2,9 +2,12 @@
 
 ## Build and test
 
+No keys or services are needed: the test setup makes a throwaway key directory and store for
+each test. [CLAUDE.md](CLAUDE.md) is the brief for a contributor's agent, with where the design lives.
+
 ```bash
 pip install -e '.[all]'
-KEYS_DIR=<tmp-dir> MANTLE_LATTICE_PATH=<tmp-file> python -m pytest tests src/mantle -q
+python -m pytest -q
 ```
 
 **Read the security invariants in [README.md](README.md#security-invariants).** A change that

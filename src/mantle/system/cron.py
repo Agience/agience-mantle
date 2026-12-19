@@ -1,4 +1,5 @@
-"""Five-field cron expressions: `minute hour day-of-month month day-of-week`, in UTC.
+"""Five-field cron expressions: `minute hour day-of-month month day-of-week`, read on the wall clock
+of a time zone (UTC unless one is named).
 
 Each field takes `*`, a number, a range `a-b`, a step `*/n` or `a-b/n`, or a comma list of those.
 Day of week runs 0-6 from Sunday, and 7 is Sunday too. When both day fields are restricted, a day
@@ -8,7 +9,7 @@ matching either one fires, as in cron. Standard library only: the base install d
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 
 _BOUNDS = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
 _NAMES = ("minute", "hour", "day of month", "month", "day of week")
@@ -55,21 +56,26 @@ class Cron:
             return dom and dow
         return dom or dow
 
-    def next_after(self, t: datetime) -> datetime:
-        """The first time after `t` (to the minute, UTC) the expression fires."""
-        t = t.astimezone(timezone.utc).replace(second=0, microsecond=0) + timedelta(minutes=1)
-        end = t + timedelta(days=366 * 5)
-        while t < end:
-            if t.month not in self.months:
-                t = (t.replace(day=1, hour=0, minute=0) + timedelta(days=32)).replace(day=1)
-            elif not self._day(t):
-                t = t.replace(hour=0, minute=0) + timedelta(days=1)
-            elif t.hour not in self.hours:
-                t = t.replace(minute=0) + timedelta(hours=1)
-            elif t.minute not in self.minutes:
-                t += timedelta(minutes=1)
+    def next_after(self, t: datetime, zone: tzinfo = timezone.utc) -> datetime:
+        """The first time after `t` the expression fires, read on the wall clock of `zone`, to the
+        minute, in UTC. A wall time the zone skips (a daylight-saving gap) does not fire."""
+        after = t.astimezone(timezone.utc)
+        w = after.astimezone(zone).replace(tzinfo=None, second=0, microsecond=0) + timedelta(minutes=1)
+        end = w + timedelta(days=366 * 5)
+        while w < end:
+            if w.month not in self.months:
+                w = (w.replace(day=1, hour=0, minute=0) + timedelta(days=32)).replace(day=1)
+            elif not self._day(w):
+                w = w.replace(hour=0, minute=0) + timedelta(days=1)
+            elif w.hour not in self.hours:
+                w = w.replace(minute=0) + timedelta(hours=1)
+            elif w.minute not in self.minutes:
+                w += timedelta(minutes=1)
             else:
-                return t
+                at = w.replace(tzinfo=zone).astimezone(timezone.utc)
+                if at > after and at.astimezone(zone).replace(tzinfo=None) == w:
+                    return at
+                w += timedelta(minutes=1)
         raise CronError("the expression never fires")
 
 

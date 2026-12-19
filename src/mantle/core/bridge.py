@@ -11,7 +11,7 @@ first: the caller's core session when the id is a node only the core holds, else
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
 
@@ -33,11 +33,11 @@ def _core_holds(node_id: str) -> bool:
 
 def core_only(store_db, node_id: Optional[str]) -> bool:
     """Is `node_id` a node only the core holds: the core has it and the current store has no
-    such artifact?"""
+    such artifact? Asked of the raw rows (`_store_holds`), so a body the caller cannot open is
+    still an artifact the store holds."""
     if not node_id or not _core_holds(node_id):
         return False
-    from mantle.routers.artifacts_router import _find_artifact
-    return not _find_artifact(store_db, node_id)
+    return not _store_holds(store_db, [str(node_id)])
 
 
 def core_only_among(store_db, ids) -> set:
@@ -105,20 +105,28 @@ def read(s: Session, artifact_id: str) -> Dict[str, Any]:
     return {**doc, "child_count": count, "has_children": count > 0}
 
 
-def append(s: Session, artifact_id: str, text: str) -> Dict[str, Any]:
-    """`POST /artifacts/{id}/segments`: the segment goes onto the node itself (`Session.append`),
-    and the answer is the stream as it reads now, with the segment's number."""
+def append(s: Session, artifact_id: str, texts: List[str]) -> Dict[str, Any]:
+    """`POST /artifacts/{id}/segments`: the segments go onto the node itself, in order, in one
+    write (`Session.append_many`). The answer is the last segment's number, how many were added
+    and the stream's count, never the stream read back, so an append costs the same however long
+    the stream is."""
     from mantle.core.service import StreamFinal
     try:
-        added = _found(s.append, artifact_id, text)
+        added = _found(s.append_many, artifact_id, list(texts))
     except StreamFinal:
         raise HTTPException(409, "the stream is finalised; it takes no appends") from None
-    return {**read(s, artifact_id), "segment": added["segment"]}
+    return {"id": artifact_id, "segment": added["segment"], "added": added["added"],
+            "stream": added["stream"]}
 
 
 def finalise(s: Session, artifact_id: str) -> Dict[str, Any]:
-    """`POST /artifacts/{id}/finalise`, in its own shape: the id and `{state, segments, sha256}`."""
-    return _found(s.finalise, artifact_id)
+    """`POST /artifacts/{id}/finalise`, in its own shape: the id and `{state, segments, sha256}`.
+    A node never appended to has no stream: 409."""
+    from mantle.core.service import NoStream
+    try:
+        return _found(s.finalise, artifact_id)
+    except NoStream:
+        raise HTTPException(409, "the artifact was never appended to; it has no stream to finalise") from None
 
 
 def children(s: Session, artifact_id: str, *, content_type: Optional[str], limit: int,
@@ -157,7 +165,7 @@ def create(s: Session, body: Dict[str, Any]) -> Dict[str, Any]:
         ctx["tags"] = list(body["tags"])
     node = _found(s.create, content_type=body.get("content_type") or "text/markdown",
                   context=ctx, content=body.get("content"), parent=container,
-                  before=body.get("before_id"))
+                  before=body.get("before_id"), generation=body.get("generation"))
     return as_artifact(node, container)
 
 
@@ -176,7 +184,8 @@ def update(s: Session, artifact_id: str, body: Dict[str, Any],
                **named}
     try:
         node = _found(s.update, artifact_id, context=ctx, content=body.get("content"),
-                      if_match=if_match.strip('"') if if_match else None)
+                      if_match=if_match.strip('"') if if_match else None,
+                      generation=body.get("generation"))
     except Stale as exc:
         raise HTTPException(412, {"current": exc.current}) from None
     return as_artifact(node)

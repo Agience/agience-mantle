@@ -22,6 +22,7 @@ try:                                        # plain path first — the canonical
     from mantle.services.acting_principal import KeyCustodyDenied    # mantle service (matches db.store,
 except ImportError:                          # and what the test suite patches)
     from mantle.services.acting_principal import KeyCustodyDenied
+from mantle.db.backoff import Backoff
 from mantle.db.seq import StoreBusy
 
 #: What a seal or an open raises that is not a sealing failure, and so goes to the caller as it is:
@@ -478,6 +479,25 @@ def decrypt_artifact_content(raw: dict, *, strict: bool = True) -> None:
     with content_key_artifact(raw.get("root_id") or raw.get("id")):
         unseal_content_fields(raw)
         _decrypt_body(raw, strict=strict)
+    if raw.get("content") and not raw.get("content_encrypted"):
+        # A body opened for this request's reader: a receipt when that is someone else's
+        # content, read through a grant (`read_receipts`).
+        from mantle.db import read_receipts
+        read_receipts.note(raw)
+
+
+def _denied(exc: BaseException):
+    """The key-custody denial behind ``exc`` (itself, or what it was raised from), else None."""
+    seen = 0
+    while exc is not None and seen < 8:
+        if isinstance(exc, KeyCustodyDenied):
+            return exc
+        exc, seen = exc.__cause__ or exc.__context__, seen + 1
+    return None
+
+
+#: Bodies no candidate key opened, by (content ref, candidates): each is tried again after its wait.
+_unopened = Backoff()
 
 
 def _decrypt_body(raw: dict, *, strict: bool = True) -> None:
@@ -543,6 +563,18 @@ def _decrypt_body(raw: dict, *, strict: bool = True) -> None:
                 ) from exc
             raw["content"] = ""
             return
+        # A body no candidate opened is not tried again at once: every read of it would fail the
+        # same way, and the Board's reads met 33 such bodies about four times a second on prod,
+        # each with a traceback (B-9192). It is tried again after its wait, so a key that arrives
+        # opens it then.
+        unopened = (ref, tuple(candidates))
+        held = _unopened.waiting(unopened)
+        if held is not None:
+            if strict:
+                raise ContentDecryptionError(
+                    f"artifact content is addressed at {ref} but could not be read: {held}")
+            raw["content"] = ""
+            return
         try:
             from mantle.services.content_service import get_bytes_decrypted
             context = raw.get("context")
@@ -552,32 +584,43 @@ def _decrypt_body(raw: dict, *, strict: bool = True) -> None:
                 except (TypeError, ValueError):
                     context = {}
             content_key = (context or {}).get("content_key") if isinstance(context, dict) else None
-            last = None
+            first = None
             for principal in candidates:
                 try:
                     # `probing=True`: a miss here is EXPECTED — that is what an ordered
                     # candidate list means. Without it every read of a body whose first
                     # candidate misses logged an ERROR with a traceback, so a node with zero
                     # actual failures still emitted one error per read (744 in a day here).
-                    # The real failure is still reported: `last` is re-raised below and the
-                    # WARNING under it names the artifact.
+                    # The real failure is still reported: the FIRST candidate's is re-raised
+                    # below, since the first is the authoritative one (the stamped principal,
+                    # else the scope the writer used); a later candidate's miss says only that
+                    # it was the wrong owner. The WARNING under it names the artifact.
                     raw["content"] = get_bytes_decrypted(
                         content_key or "", principal, cas_ref=ref, collection_id=scope,
                         probing=True,
                     ).decode("utf-8")
-                    last = None
+                    first = None
                     break
                 except Exception as attempt:  # noqa: BLE001 — try the next candidate
-                    last = attempt
-            if last is not None:
-                raise last
+                    first = first or attempt
+            if first is not None:
+                raise first
+            _unopened.cleared(unopened)
         except Exception as exc:
             # An unreadable body is not an empty one. `strict` carries the same meaning it does
             # below: a single-artifact read raises rather than hand back a document that looks
             # like it has no content, and a list page drops the body so the row is visibly
             # incomplete instead of silently wrong.
-            logger.warning("content hydration failed for %s from %s",
-                           raw.get("_key") or raw.get("id"), ref, exc_info=True)
+            if _denied(exc):
+                # A body this reader holds no grant to open is a miss, not a fault: one line, no
+                # traceback. A listing pays for it on every call, so a traceback per body per
+                # candidate was most of a busy node's log and CPU (B-9063).
+                logger.info("content not opened for this reader (id=%s): %s",
+                            raw.get("_key") or raw.get("id"), _denied(exc))
+            elif _unopened.failed(unopened, f"{type(exc).__name__}: {exc}"):
+                logger.warning("content hydration failed for %s from %s; tried again after a "
+                               "wait, up to every %.0f s", raw.get("_key") or raw.get("id"), ref,
+                               _unopened.most, exc_info=True)
             if strict:
                 raise ContentDecryptionError(
                     f"artifact content is addressed at {ref} but could not be read: {exc}"
@@ -648,6 +691,23 @@ DELETED = "artifact.deleted"
 CHANGE_EVENTS = (CREATED, UPDATED, DELETED)
 
 
+def _row_place(conn, artifact_id) -> tuple:
+    """The `(_origin, _seq)` the artifact's row holds, read in the write that announces it (or
+    once it committed), so its event carries its place on the durable feed (`row_feed`); (None,
+    None) when it cannot be read."""
+    if conn is None or not artifact_id:
+        return None, None
+    try:
+        cx = conn.conn() if hasattr(conn, "conn") else conn.read()
+        row = cx.execute("SELECT _origin, _seq FROM vertex WHERE id = ?",
+                         (str(artifact_id),)).fetchone()
+    except Exception:
+        return None, None
+    if row is None or row[0] is None or row[1] is None:
+        return None, None
+    return str(row[0]), int(row[1])
+
+
 def emit_artifact_change(entity, event_name: str, *, conn=None) -> None:
     """Emit a change event for an artifact write.
 
@@ -698,11 +758,12 @@ def emit_artifact_change(entity, event_name: str, *, conn=None) -> None:
         # Read from the plaintext before redaction: a type's subscriber paths may name sealed
         # context, and the descriptor that leaves carries only the ids they resolve to.
         from mantle.services.type_offers import default_subscribers
+        origin, seq = _row_place(conn, d.get("id"))
         event_bus.emit_artifact_event_sync(
             container, event_name, {"artifact": event_bus.redacted_artifact(d)},
             actor_id=d.get("modified_by") or d.get("created_by"),
             subscribers=default_subscribers(d, event_name),
-            conn=conn,
+            conn=conn, origin=origin, seq=seq,
         )
     except Exception:
         logger.debug("artifact event emit failed (%s)", event_name, exc_info=True)

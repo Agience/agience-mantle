@@ -104,3 +104,48 @@ def test_the_store_file_keeps_no_page_of_what_was_erased(world, tmp_path):
     raw = b"".join(p.read_bytes() for p in tmp_path.iterdir() if p.name.startswith("core.db"))
     assert sealed[:64] not in raw, "the erased row's sealed bytes are not in the store's files"
     assert sqlite3  # the store is SQLite: the check reads its main file and WAL as bytes
+
+
+def _file_node(client):
+    desk = client.post("/core/nodes", json={"context": {"title": "Desk"}}).json()["id"]
+    return client.post("/core/nodes", json={"content_type": "text/plain", "parent": desk,
+                                            "context": {"title": "notes"}}).json()["id"]
+
+
+def test_a_version_written_while_the_delete_waits_for_its_lock_is_erased_too(world, monkeypatch):
+    client, core, cas = world
+    before = _blobs(cas)
+    nid = _file_node(client)
+    _put(client, nid, b"the first take")
+    from mantle.core import service
+    real = service.Session._in_one
+    raced = []
+
+    def late_write_then(self, fn):
+        if not raced:                       # a writer commits between the delete's walk and its lock
+            raced.append(core.session("ann").put_bytes(nid, b"a take written in the gap"))
+        return real(self, fn)
+
+    monkeypatch.setattr(service.Session, "_in_one", late_write_then)
+    r = client.delete(f"/core/nodes/{nid}")
+    assert r.status_code == 200 and raced, r.text
+    assert r.json()["blobs"] == 2, "both takes' blobs are removed"
+    assert _blobs(cas) == before, "no blob is left that no row names"
+
+
+def test_a_delete_stopped_after_its_rows_leaves_a_record_the_next_sweep_clears(world, monkeypatch):
+    client, core, cas = world
+    before = _blobs(cas)
+    nid = _file_node(client)
+    _put(client, nid, b"one take")
+    _put(client, nid, b"another take")
+    real = Core.sweep_blobs
+    monkeypatch.setattr(Core, "sweep_blobs", lambda self: (_ for _ in ()).throw(RuntimeError("stopped")))
+    with pytest.raises(RuntimeError):
+        core.session("ann").delete(nid)
+    assert core.store.node(nid) is None, "the rows are gone"
+    assert _blobs(cas) == before + 2 and len(core.store.blob_drops()) == 2, \
+        "the blobs are still there, and recorded"
+    monkeypatch.setattr(Core, "sweep_blobs", real)
+    core.purge_expired()
+    assert _blobs(cas) == before and core.store.blob_drops() == [], "the next sweep removes them"

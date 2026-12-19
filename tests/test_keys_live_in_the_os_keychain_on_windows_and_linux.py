@@ -287,3 +287,33 @@ def test_a_shard_starts_and_serves_from_keys_held_only_in_the_keychain(keychain_
                 store = kp.WindowsCredentials(keychain_env[kp.SERVICE_ENV])
                 for name in SECRET_NAMES + ("content.key",):
                     store.delete(kp.entry_name(store, root / "keys", name))
+
+
+def test_a_logon_with_no_credential_manager_is_one_plain_line_and_a_non_zero_exit(monkeypatch, tmp_path, capsys):
+    # B-9148: a remote session signed in by key has no Credential Manager (error 1312), and mantle-init-keys
+    # ended in a traceback naming only the error number.
+    from mantle.scripts import dev_init_keys
+
+    class NoLogonApi(FakeWinApi):
+        def read(self, target):
+            raise kp._WinApi.refused("read", target, 1312)
+
+        def write(self, target, user, blob):
+            raise kp._WinApi.refused("store", target, 1312)
+
+    monkeypatch.setenv(kp.PROVIDER_ENV, "keychain")
+    monkeypatch.delenv(kp.SERVICE_ENV, raising=False)
+    api = NoLogonApi()
+    kp.use(kp.WindowsCredentials(kp.DEFAULT_SERVICE, api=api))
+    try:
+        keys = tmp_path / "keys"
+        assert dev_init_keys.main(["--keys-dir", str(keys)]) == 1
+        err = capsys.readouterr().err
+        assert "Traceback" not in err and api.items == {}
+        assert "no Credential Manager in this logon" in err and "desktop session" in err and "KEYS_DIR" in err
+        assert err.count("MANTLE_KEY_PROVIDER") == 1 and err.count("keep keys in KEYS_DIR") == 1, err  # B-9177
+        with pytest.raises(kp.KeyProviderError, match="no Credential Manager in this logon"):
+            kp.check_usable()
+    finally:
+        kp.use(None)
+    assert "(error 5)" in str(kp._WinApi.refused("read", "svc/x", 5)), "a code with no plain meaning keeps its number"

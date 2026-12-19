@@ -270,7 +270,8 @@ class TestQueryVectorValidation:
 class TestQueryVectorReachesTheRanker:
     def test_a_supplied_vector_is_passed_through_unembedded(self):
         ranker = _FakeRanker(hits=[_ranked("art-1")])
-        acc = _accessor(embeddings=_FakeEmbeddings(), ranker=ranker)
+        acc = _accessor(embeddings=_FakeEmbeddings(), ranker=ranker,
+                        narrower=_FakeNarrower(matches={"art-1"}))
         acc.search(_query("alpha", vector=[0.5, 0.5, 0.5]))
         # The supplied numbers reach the ranker verbatim — not the embedder's.
         assert ranker.calls[0]["query_embedding"] == [0.5, 0.5, 0.5]
@@ -424,13 +425,12 @@ class TestForeignSpaceIsRefused:
 class TestTextAndVectorTogether:
     """Text and vector are companions, not alternatives.
 
-    They answer different questions on every recall: the text decides WHICH artifacts come
-    back, read as membership off the blind-token index, and the vector decides what ORDER
-    they come back in. A vector does not suppress the text, and text does not suppress the
-    vector, because neither is competing for the other's job.
+    The text gates the recall, read off the blind-token index: terms that match nothing give
+    nothing. Past the gate the vector leads the order, and what only the text matched follows.
+    A vector does not suppress the text, and text does not suppress the vector.
     """
 
-    def test_the_text_narrows_and_the_vector_ranks_on_the_same_recall(self):
+    def test_the_text_gates_and_the_vector_ranks_on_the_same_recall(self):
         narrower = _FakeNarrower(matches={"art-1"})
         ranker = _FakeRanker(hits=[_ranked("art-1")])
         acc = _accessor(embeddings=_DegradedEmbeddings(),
@@ -438,4 +438,4 @@ class TestTextAndVectorTogether:
         result = acc.search(_query("alpha", vector=[0.5, 0.5, 0.5]))
         assert narrower.calls == ["alpha"]
         assert ranker.calls[0]["query_embedding"] == [0.5, 0.5, 0.5]
-        assert result.ordering == "semantic"
+        assert result.ordering == "fused"

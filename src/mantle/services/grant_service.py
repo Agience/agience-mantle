@@ -19,6 +19,8 @@ importable.
 from __future__ import annotations
 
 import logging
+
+from mantle.db import seq as _seq
 import secrets
 import uuid
 from datetime import datetime, timezone
@@ -298,7 +300,8 @@ def create_invite(
     from mantle.mesh.authority import signs_elsewhere
     if signs_elsewhere():
         grant.state = GrantEntity.STATE_PENDING
-    created = create_grant(db, grant)
+    with _seq.caused("grant.invite.created"):
+        created = create_grant(db, grant)
 
     _emit_invite_event(
         resource_id, "grant.invite.created",
@@ -541,7 +544,9 @@ def claim_invite(db: Database, user_id: str, raw_token: str,
     from mantle.db import reach_journal
 
     with reach_journal.proof(invite_id=invite.id, token=raw_token):
-        created = create_grant(db, new_grant)
+        # The claim is the new grant: the invite's own count moving is a plain update.
+        with _seq.caused("grant.invite.claimed"):
+            created = create_grant(db, new_grant)
 
         invite.claims_count += 1
         invite.modified_time = now

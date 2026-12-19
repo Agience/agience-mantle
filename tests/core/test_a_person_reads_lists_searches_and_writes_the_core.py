@@ -91,13 +91,14 @@ def test_another_person_gets_404_for_a_node_like_one_that_does_not_exist(world):
     assert client.get("/core/search", params={"q": "private"}).json() == {"items": []}
 
 
-def test_search_finds_titles_and_tags_within_reach_and_never_the_body(world):
+def test_search_finds_titles_tags_and_body_words_within_reach(world):
     client, as_, _ = world
     a = _make(client, "Garden plan", tags=["outdoors"])
-    _make(client, "Shopping list")
+    b = _make(client, "Shopping list")
     hits = client.get("/core/search", params={"q": "plans outdoors"}).json()["items"]
     assert [h["id"] for h in hits] == [a] and hits[0]["covers"] == 2
-    assert client.get("/core/search", params={"q": "body"}).json() == {"items": []}
+    assert {h["id"] for h in client.get("/core/search", params={"q": "body"}).json()["items"]} \
+        == {a, b}
     as_("bob")
     assert client.get("/core/search", params={"q": "garden"}).json() == {"items": []}
 
@@ -107,6 +108,7 @@ def test_an_update_reseals_and_reindexes(world):
     nid = _make(client, "Draft")
     r = client.put(f"/core/nodes/{nid}", json={"context": {"title": "Final"}})
     assert r.status_code == 200 and r.json()["content"] == "body of Draft"
+    assert client.put(f"/core/nodes/{nid}", json={"content": "rewritten"}).status_code == 200
     assert client.get("/core/search", params={"q": "draft"}).json() == {"items": []}
     assert [h["id"] for h in client.get("/core/search", params={"q": "final"}).json()["items"]] \
         == [nid]

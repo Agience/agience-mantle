@@ -9,6 +9,7 @@ import os
 import uuid
 
 from mantle.attenuation import ACTIONS
+from mantle.core import shard
 from mantle.core.migrate import migrate
 from mantle.core.service import Core
 from mantle.core.store import Store
@@ -84,7 +85,8 @@ async def test_a_second_run_skips_what_is_copied_and_adds_nothing_twice(db, tmp_
     assert first.ok and second.ok and first.skipped == 0 and second.skipped == first.nodes
     assert (second.nodes, second.edges, second.grants_kept) == (first.nodes, first.edges,
                                                                  first.grants_kept)
-    count = core.store.connect().execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+    count = core.store.connect().execute(            # the shard root is the core's own
+        "SELECT COUNT(*) FROM nodes WHERE content_type != ?", (shard.CONTENT_TYPE,)).fetchone()[0]
     assert count == first.nodes
     core.store.close()
 

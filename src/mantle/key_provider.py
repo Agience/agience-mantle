@@ -157,6 +157,15 @@ class _WinApi:
     machine for this user (CRED_PERSIST_LOCAL_MACHINE: they never roam with a domain profile)."""
 
     GENERIC, LOCAL_MACHINE, NOT_FOUND = 1, 2, 1168
+    #: What a refusal means, by its error code: the cause and the next step, said plainly.
+    MEANS = {1312: "no Credential Manager in this logon (ERROR_NO_SUCH_LOGON_SESSION: a remote session signed "
+                   "in by key has none); run it in a desktop session"}
+
+    @classmethod
+    def refused(cls, what: str, target: str, err: int) -> "KeyProviderError":
+        means = cls.MEANS.get(err)
+        return KeyProviderError("the Credential Manager refused to %s %s: %s" % (what, target, means) if means
+                                else "the Credential Manager refused to %s %s (error %d)" % (what, target, err))
 
     def __init__(self) -> None:
         import ctypes
@@ -192,7 +201,7 @@ class _WinApi:
             err = c.get_last_error()
             if err == self.NOT_FOUND:
                 return None
-            raise KeyProviderError("the Credential Manager refused to read %s (error %d)" % (target, err))
+            raise self.refused("read", target, err)
         try:
             return c.string_at(got.contents.CredentialBlob, got.contents.CredentialBlobSize)
         finally:
@@ -205,13 +214,11 @@ class _WinApi:
                                 CredentialBlob=c.cast(buf, c.POINTER(c.c_ubyte)),
                                 Persist=self.LOCAL_MACHINE, UserName=user)
         if not self._write(c.byref(cred), 0):
-            raise KeyProviderError("the Credential Manager refused to store %s (error %d)"
-                                   % (target, c.get_last_error()))
+            raise self.refused("store", target, c.get_last_error())
 
     def delete(self, target: str) -> None:
         if not self._delete(target, self.GENERIC, 0) and self._c.get_last_error() != self.NOT_FOUND:
-            raise KeyProviderError("the Credential Manager refused to delete %s (error %d)"
-                                   % (target, self._c.get_last_error()))
+            raise self.refused("delete", target, self._c.get_last_error())
 
 
 class WindowsCredentials(_Held):
@@ -250,8 +257,15 @@ class WindowsCredentials(_Held):
         self._keep(name, None)
 
     def usable(self) -> Optional[str]:
-        return None if sys.platform == "win32" or self._api is not None else \
-            "%s=keychain uses the Windows Credential Manager only on Windows" % PROVIDER_ENV
+        """Why this store cannot serve in this logon, or None once a read of an entry that is not
+        there comes back as not there."""
+        if sys.platform != "win32" and self._api is None:
+            return "%s=keychain uses the Windows Credential Manager only on Windows" % PROVIDER_ENV
+        try:
+            self._calls().read(self._target(".probe"))
+        except KeyProviderError as e:
+            return str(e)
+        return None
 
 
 class SecretService(_Held):
@@ -508,5 +522,5 @@ def check_usable(env: Optional[Mapping] = None) -> Optional[str]:
         return None
     why = s.usable() if hasattr(s, "usable") else None
     if why:
-        raise KeyProviderError("%s. Unset it to keep keys in KEYS_DIR." % why)
+        raise KeyProviderError("%s. Unset %s to keep keys in KEYS_DIR." % (why, PROVIDER_ENV))
     return "keys from the %s, service %s" % (s.kind, s.service)

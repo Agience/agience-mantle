@@ -4,12 +4,15 @@ The core's store (`mantle-core.db`) is a file of its own beside the lattice stor
 `core.key`. `GET /system/backup/core` (an admin's) and `python -m mantle.scripts.backup --core`
 snapshot it, recording the check values of `core.key` and `content.key`; `restore(..., core=)`
 puts the copy beside the restored lattice store, and refuses keys it was not taken under. A shard
-opened on the restored directory finds by search what the shard it was taken from found.
+opened on the restored directory finds by search what the shard it was taken from found, and
+recalls the same: each node's body, its vectors' ranking and its file, held in the CAS the
+restore puts back. A copy taken while a writer keeps writing is a whole store at one moment.
 """
 from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 
 import pytest
 from cryptography.fernet import Fernet
@@ -21,6 +24,8 @@ from mantle.core.router import get_core, router
 from mantle.core.seal import make_secret, read_secret
 from mantle.core.service import Core
 from mantle.core.store import Store
+from mantle.db.content_cache import FileContentCache
+from mantle.db.content_tier import TieredContentStore
 from mantle.services import backup
 from mantle.services.dependencies import AuthContext, get_auth
 
@@ -95,6 +100,104 @@ def test_an_export_restores_into_a_fresh_shard_with_the_same_search(shard, tmp_p
     finally:
         restored.store.close()
     assert backup.recorded_checks(env["MANTLE_CORE_PATH"]) is None, "the copy's checks are dropped"
+
+
+#: The recalled corpus: each note's title, body and vector in the one space.
+NOTES = (("Osprey ledger", "spring count of the estuary nests", [1.0, 0.0, 0.0]),
+         ("Heron register", "colony census by the marsh", [0.0, 1.0, 0.0]),
+         ("Plover survey", "dune transects at low tide", [0.6, 0.0, 0.8]))
+SPACE = "text-3"
+#: The most notes the writer makes, so one search of up to 100 lists every one.
+WRITES = 90
+FILE = b"%PDF-1.7 the nest counts\x00\x01\x02"
+
+
+def _core_on(store_path, keys, cas):
+    key = (keys / "content.key").read_bytes()
+    tier = TieredContentStore(FileContentCache(str(cas), key=key))
+    return Core(Store(str(store_path)), lambda: read_secret(str(keys)), blobs=lambda: tier)
+
+
+def _recall(core: Core, file_id: str) -> dict:
+    """What the shard gives back: the words' hits, the vector ranking, every body and the file."""
+    s = core.session("ann")
+    words = {q: sorted(n["id"] for n in s.search(q)) for q in ("osprey", "heron register", "plover survey")}
+    ranked = s.search(vector=[0.9, 0.1, 0.0], space_id=SPACE)
+    found = {i for ids in words.values() for i in ids} | {h["id"] for h in ranked}
+    return {"words": words, "ranked": [(h["id"], h["embedding"]) for h in ranked],
+            "bodies": {i: s.read(i)["content"] for i in found},
+            "file": s.bytes_of(file_id)[0]}
+
+
+@pytest.fixture
+def full_shard(tmp_path):
+    """`(data, keys, core, file_id)`: a shard whose notes carry bodies and vectors, with a file in its CAS,
+    left open so a copy can be taken under a writer."""
+    data = tmp_path / "full"
+    keys = _keys(data / "keys")
+    with sqlite3.connect(data / "mantle-lattice.db") as c:
+        c.execute("CREATE TABLE t (x)")
+    core = _core_on(data / "mantle-core.db", keys, data / "cas")
+    ann = core.session("ann")
+    desk = ann.create(content_type="text/plain", context={"title": "Desk"})["id"]
+    for title, body, vec in NOTES:
+        ann.create(content_type="text/plain", context={"title": title}, content=body, parent=desk,
+                   vectors=[{"values": vec, "space_id": SPACE, "model_id": "text-model-3"}])
+    up = ann.upload(desk, filename="counts.pdf", content_type="application/pdf", size=len(FILE))
+    ann.put_bytes(up["id"], FILE)
+    assert any(p.is_file() for p in (data / "cas").rglob("*")), "the file is held in the CAS"
+    yield data, keys, core, up["id"]
+    core.store.close()
+
+
+def test_a_copy_taken_under_a_writer_restores_bodies_vectors_files_and_recall(full_shard, tmp_path):
+    data, keys, core, file_id = full_shard
+    before = _recall(core, file_id)
+    assert len(before["ranked"]) == len(NOTES) and before["file"] == FILE
+    assert all(before["words"].values()), "each query finds something on the shard"
+
+    written, stop, began = [], threading.Event(), threading.Event()
+
+    def writer():
+        s = core.session("ann")
+        while not stop.is_set() and len(written) < WRITES:
+            written.append(s.create(content_type="text/plain",
+                                    context={"title": f"Tern {len(written)}"},
+                                    content=f"tern body {len(written)}")["id"])
+            if len(written) == 5:
+                began.set()
+
+    t = threading.Thread(target=writer)
+    t.start()
+    try:
+        assert began.wait(30), "the writer writes"
+        at_start = len(written)
+        out = tmp_path / "out"
+        out.mkdir()
+        lattice = backup.snapshot(data / "mantle-lattice.db", out / "lattice.db", keys_dirs=[keys])
+        copy = backup.snapshot(data / "mantle-core.db", out / "core.db", keys_dirs=[keys],
+                               key_names=backup.CORE_KEY_NAMES)
+        n = len(written)
+        while len(written) < n + 3 and t.is_alive():
+            stop.wait(0.01)
+    finally:
+        stop.set()
+        t.join(30)
+    assert len(written) > at_start + 3, "the writer kept writing across the copy"
+    with sqlite3.connect(copy) as c:
+        assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+    env = backup.restore(lattice, keys, tmp_path / "fresh", core=copy, cas=data / "cas")
+    restored = _core_on(env["MANTLE_CORE_PATH"], keys, tmp_path / "fresh" / "cas")
+    try:
+        assert _recall(restored, file_id) == before
+        s = restored.session("ann")
+        terns = [i for i in written if i in {n["id"] for n in s.search("tern", limit=100)}]
+        assert terns == written[:len(terns)], "the copy holds the writes up to one moment"
+        assert len(terns) >= at_start, "and every write made before the copy began"
+        assert all(s.read(i)["content"] == f"tern body {k}" for k, i in enumerate(terns))
+    finally:
+        restored.store.close()
 
 
 def test_a_core_copy_is_refused_under_keys_it_was_not_taken_under(shard, tmp_path):

@@ -14,6 +14,8 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from mantle.core import shard
+
 #: How far up the containment the preview walks.
 MAX_DEPTH = 16
 
@@ -28,9 +30,9 @@ def _parents(store, node_id: str) -> List[str]:
     """The node's containers, nearest first: the origin edge's container at each step, else the
     first container."""
     out: List[str] = []
-    at = node_id
+    at, top = node_id, shard.root_of(store)
     for _ in range(MAX_DEPTH):
-        edges = store.parents(at)
+        edges = [e for e in store.parents(at) if e.src != top]
         if not edges:
             break
         edge = next((e for e in edges if e.origin), edges[0])

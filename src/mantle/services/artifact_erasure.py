@@ -27,12 +27,14 @@ count to drift. A blob still named is counted in `kept.shared_blobs`.
 
 What is kept, on purpose, carries no content: the change-feed event (an id and a verb, emitted by
 the caller) and the tombstone (the row's vacated sequence number, `seq.vacate`, which is how the
-mesh knows the row was deleted). The change feed's earlier rows for the artifact stay in `event_log`, so every cursor still reads
-the same sequence, but each one's payload is cut to the artifact's id and root id
+mesh knows the row was deleted). Each event the feed keeps about the artifact (`kept_event`) stays, so every cursor still reads
+the same sequence, but its payload is cut to the artifact's id and root id
 (`_forget_events`): a created or updated descriptor names its version's content address, a hash of
 the plaintext, which would confirm a guessed body.
 
-A backup taken before the erase still holds the content; an erase reaches only the live shard.
+A peer erases the same way when the tombstone reaches it over the mesh (`mesh/sync`), so a
+delete leaves no copy on any shard it synced to. A backup taken before the erase still holds the
+content.
 
 The store's own file is settled after the erase (`db/scrub.settle_replaced`): `secure_delete` is
 on for every connection, so the freed cells are zeroed, and a truncating checkpoint takes the old
@@ -43,7 +45,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -221,7 +223,8 @@ def _content_key(ctx: Dict[str, Any], artifact_id: str) -> Optional[str]:
 
 
 def erase_artifact(db: Any, artifact_id: str, *, collection_id: Optional[str] = None,
-                   settle: bool = True) -> Dict[str, Any]:
+                   settle: bool = True,
+                   tomb_at: Optional[Tuple[str, int]] = None) -> Dict[str, Any]:
     """Erase ``artifact_id`` and everything it holds. Returns
     ``{"destroyed": {members, blobs, versions, embeddings, edges, index_entries},
     "kept": {"shared_blobs"}}`` (``members`` is the caller's to fill: this erases one artifact).
@@ -232,7 +235,11 @@ def erase_artifact(db: Any, artifact_id: str, *, collection_id: Optional[str] = 
     the container the caller deleted it from; the index entries under it are removed with the
     ones under every other collection the artifact was homed in or linked into.
 
-    ``settle=False`` leaves the store file to the caller, which settles once after a batch."""
+    ``settle=False`` leaves the store file to the caller, which settles once after a batch.
+
+    ``tomb_at`` is a peer's delete applied here (`mesh/sync._apply_tombstones`): only the version
+    its tombstone names goes, its tombstone kept at the deleting node's ``(_origin, _seq)``, with
+    every copy of what it held. Each other version the peer erased arrives with its own tombstone."""
     from mantle.db import lattice_api as _lattice
     from mantle.db.constants import state_of
 
@@ -244,7 +251,7 @@ def erase_artifact(db: Any, artifact_id: str, *, collection_id: Optional[str] = 
     root = str(rows[0].get("root_id") or rows[0].get("id") or artifact_id)
     others_live = [r for r in rows
                    if r.get("id") != artifact_id and state_of(r) != "archived"]
-    doomed = [r for r in rows if r.get("id") == artifact_id] if others_live else rows
+    doomed = [r for r in rows if r.get("id") == artifact_id] if others_live or tomb_at else rows
 
     # Read everything the rows say before they go.
     column_refs: Set[str] = set()
@@ -266,10 +273,10 @@ def erase_artifact(db: Any, artifact_id: str, *, collection_id: Optional[str] = 
         homes |= _containers(db, root)
 
     # The rows, and the edges with them.
-    rows_gone, edges_gone = _lattice.erase_versions(db, [r.get("id") for r in doomed])
+    rows_gone, edges_gone = _lattice.erase_versions(db, [r.get("id") for r in doomed], tomb_at=tomb_at)
     destroyed["versions"] += rows_gone
     destroyed["edges"] += edges_gone
-    if not others_live and root not in {r.get("id") for r in doomed}:
+    if not others_live and not tomb_at and root not in {r.get("id") for r in doomed}:
         n = _lattice.remove_all_edges_for_root(db, root)
         destroyed["edges"] += n if isinstance(n, int) and not isinstance(n, bool) else 0
 
@@ -332,10 +339,10 @@ def prune_versions(db: Any, artifact_id: str, keep: int) -> Dict[str, Any]:
 
 
 def _forget_events(db: Any, root: str, artifact_ids: List[str], refs: List[str]) -> None:
-    """Cut the change feed's rows about an erased artifact to ``{"artifact": {"id", "root_id"}}``:
+    """Cut the kept events (`kept_event`) about an erased artifact to ``{"artifact": {"id", "root_id"}}``:
     every row naming one of ``artifact_ids``, and every row whose payload names one of ``refs``
     (the content addresses of versions pruned from an artifact that stays). The rows and their
-    sequence numbers stay. Nothing to do for a store with no `event_log`."""
+    sequence numbers stay. Nothing to do for a store with no `kept_event`."""
     lattice = getattr(getattr(db, "artifacts", None), "db", None)
     if lattice is None or not hasattr(lattice, "write") or not (artifact_ids or refs):
         return
@@ -346,18 +353,18 @@ def _forget_events(db: Any, root: str, artifact_ids: List[str], refs: List[str])
             ids = sorted({a for a in artifact_ids if a})
             if ids:
                 keys += cur.execute(
-                    "SELECT _origin, _seq, artifact_id FROM event_log WHERE artifact_id IN (%s)"
+                    "SELECT _origin, _seq, artifact_id FROM kept_event WHERE artifact_id IN (%s)"
                     % ",".join("?" * len(ids)), ids).fetchall()
             for ref in refs:
                 keys += cur.execute(
-                    "SELECT _origin, _seq, artifact_id FROM event_log WHERE instr(payload, ?) > 0",
+                    "SELECT _origin, _seq, artifact_id FROM kept_event WHERE instr(payload, ?) > 0",
                     (ref,)).fetchall()
             for origin, seq, aid in set(keys):
-                cur.execute("UPDATE event_log SET payload = ? WHERE _origin = ? AND _seq = ?",
+                cur.execute("UPDATE kept_event SET payload = ? WHERE _origin = ? AND _seq = ?",
                             (json.dumps({"artifact": {"id": aid or root, "root_id": root}}),
                              origin, seq))
     except sqlite3.OperationalError:
-        logger.debug("no event_log in this store: no change-feed rows to cut", exc_info=True)
+        logger.debug("no kept_event in this store: no kept events to cut", exc_info=True)
 
 
 def settle_store(db: Any) -> bool:

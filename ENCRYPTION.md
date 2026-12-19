@@ -32,7 +32,7 @@ collection key whole. Each is split into three Shamir shares, any two of which m
   to the durable object store, for recovery. The node cannot open it.
 
 A key is made from shares 1 and 2 only on a reader's request, and is held in memory for at most 30
-seconds (`MANTLE_MASTER_KEY_CACHE_TTL`). [ORIGIN.md](ORIGIN.md) says when to turn threshold custody on.
+seconds (`MANTLE_MASTER_KEY_CACHE_TTL`). [AUTHORITY.md](AUTHORITY.md) says when to turn threshold custody on.
 
 A content key is issued only to a caller whose grants reach the content: holding the key is the
 ability to read it.

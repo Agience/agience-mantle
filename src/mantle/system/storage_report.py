@@ -7,13 +7,14 @@ Standard library only, so it also runs as a plain script on a copy of a node's d
 `python storage_report.py DATA_DIR`. It opens each database read-only.
 
 For each `*.db` file under DATA_DIR: its size and, from SQLite's `dbstat`, the bytes of each table
-and index. For a core store (a file with `nodes` and `versions` tables, `mantle.core.store`): how
+and index. For a core store (a file with `nodes` and its `chain` of replaced versions, `mantle.core.store`,
+or the `versions` table a file kept before it): how
 many nodes and replaced versions it holds, the bytes of their sealed records, versions per node
 (median, 90th percentile and most), how many versions are deltas (`mantle.core.history`) and
 their bytes, and how many versions point at a file. For a lattice store (a
 file with a `vertex` table): rows and bytes by content type and by state, how much of each row is
 its inline body, how many rows and bytes are versions another version replaced (named as a
-`parent_id`), and versions per artifact. For an event log (`event_log`): rows and payload bytes by
+`parent_id`), and versions per artifact. For the feed's kept events (`kept_event`): rows and payload bytes by
 event name, and the span of time it holds. For the other files: bytes under each folder of
 DATA_DIR, and their count.
 """
@@ -48,19 +49,20 @@ def _quantile(sorted_counts: List[int], q: float) -> int:
 
 def _core(conn) -> Dict[str, Any]:
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if not {"nodes", "versions"} <= names:
+    kept = next((t for t in ("chain", "versions") if t in names), None)
+    if "nodes" not in names or kept is None:
         return {}
     nodes, node_bytes = conn.execute(
         "SELECT COUNT(*), COALESCE(SUM(LENGTH(sealed)), 0) FROM nodes").fetchone()
-    based = "base" in {r[1] for r in conn.execute("PRAGMA table_info(versions)")}
+    based = "base" in {r[1] for r in conn.execute(f"PRAGMA table_info({kept})")}
     versions, version_bytes, with_file, deltas, delta_bytes = conn.execute(
         "SELECT COUNT(*), COALESCE(SUM(LENGTH(sealed)), 0), "
         "COALESCE(SUM(content_ref IS NOT NULL AND content_ref != ''), 0), "
         + ("COALESCE(SUM(base IS NOT NULL), 0), "
            "COALESCE(SUM(CASE WHEN base IS NOT NULL THEN LENGTH(sealed) END), 0) " if based
-           else "0, 0 ") + "FROM versions").fetchone()
+           else "0, 0 ") + f"FROM {kept}").fetchone()
     per = sorted(int(r[0]) for r in conn.execute(
-        "SELECT COUNT(*) FROM versions GROUP BY node_id"))
+        f"SELECT COUNT(*) FROM {kept} GROUP BY node_id"))
     return {"nodes": nodes, "node_sealed_bytes": node_bytes, "versions": versions,
             "version_sealed_bytes": version_bytes, "versions_with_file": with_file,
             "version_deltas": deltas, "version_delta_bytes": delta_bytes,
@@ -95,12 +97,12 @@ def _lattice(conn, names) -> Dict[str, Any]:
 
 
 def _events(conn, names) -> Dict[str, Any]:
-    if "event_log" not in names:
+    if "kept_event" not in names:
         return {}
     by_name = [{"name": n, "rows": int(c), "payload_bytes": int(b or 0)} for n, c, b in conn.execute(
-        "SELECT name, COUNT(*), SUM(LENGTH(payload)) FROM event_log GROUP BY name "
+        "SELECT name, COUNT(*), SUM(LENGTH(payload)) FROM kept_event GROUP BY name "
         "ORDER BY 3 DESC")]
-    first, last = conn.execute("SELECT MIN(ts), MAX(ts) FROM event_log").fetchone()
+    first, last = conn.execute("SELECT MIN(ts), MAX(ts) FROM kept_event").fetchone()
     return {"by_name": by_name[:40], "names": len(by_name),
             "span_days": round(((last or 0) - (first or 0)) / 86400.0, 1)}
 

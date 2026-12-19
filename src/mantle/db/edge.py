@@ -184,11 +184,14 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
         src, dst, label, props = self._unpack(e)
         key = K.edge_key(src, dst, label)
         self.leaves = _seq.recorded_leaves(cur, self.leaves)
-        leaf = K.leaf_of(key.hex(), self.leaves)
+        # An edge that touches a row this node keeps local is local too (`seq.LOCAL_LEAF`).
+        local = cur.execute("SELECT 1 FROM vertex WHERE id IN (?, ?) AND _leaf = ? LIMIT 1",
+                            (src, dst, _seq.LOCAL_LEAF)).fetchone()
+        leaf = _seq.LOCAL_LEAF if local else K.leaf_of(key.hex(), self.leaves)
 
         # One read of the prior row — used for version comparison, accounting, and the merkle XOR-out.
         old = cur.execute(
-            "SELECT _origin, _seq, force, propagate, is_origin, order_key, props "
+            "SELECT _origin, _seq, _leaf, force, propagate, is_origin, order_key, props "
             "FROM edge WHERE edge_key = ?", (key,)).fetchone()
 
         if stamp_rev:
@@ -213,6 +216,13 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
 
         blob = {k: v for k, v in props.items()
                 if k not in _PROMOTED and not k.startswith("_")}
+        # A containment edge's receipt lives in its props (`reach_journal.put_receipt`): a rewrite
+        # that does not carry it keeps the one the row holds.
+        if (label == _journal.CONTAINS and old is not None
+                and _journal.RECEIPT_FIELD not in blob and old["props"]):
+            kept = (json.loads(old["props"]) or {}).get(_journal.RECEIPT_FIELD)
+            if kept:
+                blob[_journal.RECEIPT_FIELD] = kept
         is_origin = props.get("is_origin")
         norm_io = None if is_origin is None else int(bool(is_origin))
 
@@ -229,13 +239,15 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
             return 1
         cur.execute(
             "INSERT INTO edge(edge_key, src, dst, label, force, propagate, is_origin,"
-            " order_key, _origin, _seq, _leaf, props) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+            " order_key, _origin, _seq, _leaf, props, cause) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(edge_key) DO UPDATE SET force=excluded.force,"
             " propagate=excluded.propagate, is_origin=excluded.is_origin,"
             " order_key=excluded.order_key, _origin=excluded._origin,"
-            " _seq=excluded._seq, _leaf=excluded._leaf, props=excluded.props",
+            " _seq=excluded._seq, _leaf=excluded._leaf, props=excluded.props,"
+            " cause=excluded.cause",
             (key, src, dst, label, props.get("force"), props.get("propagate"),
-             norm_io, props.get("order_key"), origin, seq_val, leaf, json.dumps(blob)))
+             norm_io, props.get("order_key"), origin, seq_val, leaf, json.dumps(blob),
+             _seq.cause()))
 
         # ── the authority ledger: a containment edge added, or its origin flag or mask changed ──
         if label == _journal.CONTAINS and (
@@ -259,7 +271,8 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
         # idempotent replay of an identical edge XORs the same value out then in and cancels to a
         # no-op, so replay never churns the leaf; a genuine props change updates it exactly.
         if old is not None:
-            _seq.xor_leaf(cur, leaf, K.edge_hash(key, self._hash_content(old)))
+            _seq.xor_leaf(cur, old["_leaf"] if old["_leaf"] is not None else leaf,
+                          K.edge_hash(key, self._hash_content(old)))
         _seq.xor_leaf(cur, leaf, K.edge_hash(key, {
             "force": props.get("force"), "propagate": props.get("propagate"),
             "is_origin": norm_io, "order_key": props.get("order_key"), **blob}))
@@ -303,16 +316,20 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
         return str(src), str(dst), str(label), props
 
     @_seq.cosigned(lambda a: a[0].db)
-    def delete_edge(self, from_id: str, to_id: str, label: str) -> bool:
+    def delete_edge(self, from_id: str, to_id: str, label: str, *,
+                    tomb_at: Optional[Tuple[str, int]] = None) -> bool:
+        """Delete one edge, with its tombstone; ``tomb_at`` is a peer's delete applied here
+        (`_retire_edge_row`)."""
         key = K.edge_key(from_id, to_id, label)
         with self.db.write() as cur:
             prev = cur.execute(
-                "SELECT src, dst, _origin, force, propagate, is_origin, order_key, props "
+                "SELECT src, dst, _origin, _seq, _leaf, force, propagate, is_origin, order_key, props "
                 "FROM edge WHERE edge_key = ?", (key,)).fetchone()
             if prev is None:
                 return False
             self.leaves = _seq.recorded_leaves(cur, self.leaves)
-            return _retire_edge_row(cur, key, label, prev, leaves=self.leaves)
+            return _retire_edge_row(cur, key, label, prev, leaves=self.leaves, tomb=self.seq,
+                                    tomb_at=tomb_at)
 
     @_seq.cosigned(lambda a: a[0].db)
     def delete_members(self, from_id: str, to_ids: Iterable[str], label: str) -> int:
@@ -330,10 +347,11 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
             for to_id in dict.fromkeys(to_ids):
                 key = K.edge_key(from_id, to_id, label)
                 prev = cur.execute(
-                    "SELECT src, dst, _origin, force, propagate, is_origin, order_key, props "
+                    "SELECT src, dst, _origin, _seq, _leaf, force, propagate, is_origin, order_key, props "
                     "FROM edge WHERE edge_key = ?", (key,)).fetchone()
                 if prev is not None and _retire_edge_row(cur, key, label, prev,
-                                                         leaves=self.leaves, step=False):
+                                                         leaves=self.leaves, step=False,
+                                                         tomb=self.seq):
                     gone += 1
             if gone and label in (_journal.CONTAINS, CONTEXT_LABEL):
                 _seq.reach_moved(cur, "remove_all" if label == _journal.CONTAINS else "context",
@@ -362,7 +380,7 @@ class LatticeGraphStore(_GraphStoreABC):  # type: ignore[misc,valid-type]
         """
         with self.db.write() as cur:
             self.leaves = _seq.recorded_leaves(cur, self.leaves)
-            return _retire_edges_touching(cur, node_id, leaves=self.leaves)
+            return _retire_edges_touching(cur, node_id, leaves=self.leaves, tomb=self.seq)
 
     # ── the context relation ─────────────────────────────────────────────────
     # A typed name over `add_edge` / `edges_of`, not a second write path: `add_context_edge`
@@ -893,10 +911,35 @@ def _edge_row_content(row: Any) -> Dict[str, Any]:
             "is_origin": row["is_origin"], "order_key": row["order_key"], **blob}
 
 
+def restamp_edges_of(cur: Any, node_id: str, leaves: int) -> int:
+    """Each edge touching ``node_id`` stamped for where its ends sit now: ``seq.LOCAL_LEAF`` while either end is a row
+    this node keeps local, else its own leaf, its hash moved out of the one leaf and into the other (B-9120). Called
+    in the vertex write that moved the row, so the tree never holds an edge whose end left it. Returns the edges
+    moved."""
+    moved = 0
+    for r in cur.execute("SELECT edge_key, src, dst, _leaf, force, propagate, is_origin, order_key, props "
+                         "FROM edge WHERE src = ? OR dst = ?", (node_id, node_id)).fetchall():
+        key = bytes(r["edge_key"])
+        local = cur.execute("SELECT 1 FROM vertex WHERE id IN (?, ?) AND _leaf = ? LIMIT 1",
+                            (r["src"], r["dst"], _seq.LOCAL_LEAF)).fetchone()
+        new = _seq.LOCAL_LEAF if local else K.leaf_of(key.hex(), leaves)
+        old = int(r["_leaf"]) if r["_leaf"] is not None else K.leaf_of(key.hex(), leaves)
+        if new == old:
+            continue
+        h = K.edge_hash(key, _edge_row_content(r))
+        _seq.xor_leaf(cur, old, h)
+        _seq.xor_leaf(cur, new, h)
+        cur.execute("UPDATE edge SET _leaf = ? WHERE edge_key = ?", (new, r["edge_key"]))
+        moved += 1
+    return moved
+
+
 def _retire_edge_row(cur: Any, key: bytes, label: str, prev: Any, *, leaves: int,
-                     step: bool = True) -> bool:
+                     step: bool = True, tomb: Any = None,
+                     tomb_at: Optional[Tuple[str, int]] = None) -> bool:
     """Delete one already-read edge row and account for it. `prev` must carry
-    `_origin, force, propagate, is_origin, order_key, props`.
+    `_origin, _seq, force, propagate, is_origin, order_key, props`. ``tomb_at`` is a peer's delete
+    applied here: the tombstone keeps that node's ``(_origin, _seq)``.
 
     The four things a deletion owes, in the caller's transaction:
 
@@ -905,6 +948,9 @@ def _retire_edge_row(cur: Any, key: bytes, label: str, prev: Any, *, leaves: int
     2. Drop the edge total.
     3. Drop the per-label extent, in the same transaction as the total so the two cannot drift.
     4. Vacate the origin's proper-time slot — an accounted removal.
+    5. With `tomb`, the writer's seq allocator, leave the edge's tombstone at a fresh seq
+       (`seq.tombstone`), so a reader of the change feed sees which edge went, marked `is_origin`
+       for a creation edge, which deletes its member at Origin.
 
     Single-sourced because there are now three callers (`delete_edge`, `delete_edges_touching`,
     and the vertex delete path through :func:`retire_edges_touching`) and an accounting that is
@@ -923,20 +969,22 @@ def _retire_edge_row(cur: Any, key: bytes, label: str, prev: Any, *, leaves: int
     if label == _journal.CONTAINS:
         _journal.record(_journal.unedge_entry(prev["src"], prev["dst"]),
                         f"edge:{prev['src']} {prev['dst']}")
-        if prev["is_origin"]:
-            # A creation edge removed deletes the member at Origin (review 15). Noted here, as
-            # Origin notes it, so this store's digest of reach reads a deleted node the same way.
-            cur.execute("INSERT OR REPLACE INTO authority_receipt(subject, kind, seq) "
-                        "VALUES(?, 'gone', 0)", (f"gone:{prev['dst']}",))
-    _seq.xor_leaf(cur, K.leaf_of(key.hex(), leaves),
+    held = prev["_leaf"] if "_leaf" in prev.keys() and prev["_leaf"] is not None else None
+    _seq.xor_leaf(cur, held if held is not None else K.leaf_of(key.hex(), leaves),
                   K.edge_hash(key, _edge_row_content(prev)))
     _seq.bump(cur, _schema.c_edge_total(), -1)
     _seq.bump(cur, _schema.c_edge_label(label), -1)
     _seq.vacate(cur, prev["_origin"])
+    if tomb is not None:
+        # A creation edge removed deletes the member at Origin (review 15). Its tombstone says so,
+        # as Origin's feed does, so this store's digest of reach reads a deleted node the same way.
+        _seq.tombstone(cur, tomb, "edge", key.hex(), src=prev["src"], dst=prev["dst"],
+                       label=label, is_origin=label == _journal.CONTAINS and bool(prev["is_origin"]),
+                       parent=(prev["_origin"], prev["_seq"]), at=tomb_at)
     return True
 
 
-def _retire_edges_touching(cur: Any, node_id: str, *, leaves: int) -> int:
+def _retire_edges_touching(cur: Any, node_id: str, *, leaves: int, tomb: Any = None) -> int:
     """Retire every edge with `node_id` on either side, in the caller's transaction.
 
     Reads the rows first and retires them by `edge_key`, rather than issuing one
@@ -951,7 +999,7 @@ def _retire_edges_touching(cur: Any, node_id: str, *, leaves: int) -> int:
     authorization edges the deletion exists to remove.
     """
     rows = cur.execute(
-        "SELECT edge_key, src, dst, label, _origin, force, propagate, is_origin, order_key, "
+        "SELECT edge_key, src, dst, label, _origin, _seq, _leaf, force, propagate, is_origin, order_key, "
         "props FROM edge WHERE src = ? OR dst = ?", (node_id, node_id)).fetchall()
     seen: set = set()
     gone = 0
@@ -960,13 +1008,14 @@ def _retire_edges_touching(cur: Any, node_id: str, *, leaves: int) -> int:
         if key in seen:
             continue                      # a self-edge matched both sides
         seen.add(key)
-        if _retire_edge_row(cur, key, r["label"], r, leaves=leaves):
+        if _retire_edge_row(cur, key, r["label"], r, leaves=leaves, tomb=tomb):
             gone += 1
     return gone
 
 
 @_seq.cosigned(lambda a: a[0])
-def retire_edges_touching(db: LatticeConn, node_id: str, *, leaves: int) -> int:
+def retire_edges_touching(db: LatticeConn, node_id: str, *, leaves: int,
+                          tomb: Any = None) -> int:
     """Retire every edge on either side of `node_id`. Module-level for the same reason
     :func:`edge_mark` is: the artifact store shares this `LatticeConn`, and its delete path must
     take the edges with the vertex without also being handed a graph store.
@@ -976,4 +1025,4 @@ def retire_edges_touching(db: LatticeConn, node_id: str, *, leaves: int) -> int:
     together" atomic rather than merely adjacent.
     """
     with db.write() as cur:
-        return _retire_edges_touching(cur, node_id, leaves=leaves)
+        return _retire_edges_touching(cur, node_id, leaves=leaves, tomb=tomb)

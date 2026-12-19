@@ -113,7 +113,7 @@ def test_an_export_and_import_round_trip_and_the_home_node_opens_with_its_own_ke
     assert not any(k.hex() in str(bundle) for k in keys.values())   # nothing leaves unsealed
 
     home_db, home = _node(0x5A)
-    assert import_bundle(home, bundle, identity) == {"written": 3, "unchanged": 0}
+    assert import_bundle(home, bundle, identity) == {"written": 3, "unchanged": 0, "replaced": 0}
     for key_id, key in keys.items():
         assert home.get(key_id) == key
     # the home node's rows are under its own KEK, not a copy of the source's rows
@@ -126,12 +126,30 @@ def test_an_export_and_import_round_trip_and_the_home_node_opens_with_its_own_ke
     assert row["content_type"] == LatticeMasterKeyStore.CONTENT_TYPE
 
 
+def test_an_owner_enrolled_before_any_write_holds_the_source_s_one_master_key_on_both_nodes():
+    """B-9249: a fresh owner has no master key on the source yet. The export mints it there, so the
+    home node takes that one, and a write on either node is under the same key."""
+    _src_db, src = _node(0x11)
+    oracle = orc.OracleService(src, grant_verifier=_OwnerReaches(), cache_ttl_s=0)
+    bundle, identity = _export(oracle, cols=())
+    assert src.get(OWNER) is not None and [e["id"] for e in bundle["keys"]] == ["master-key:" + OWNER]
+
+    _home_db, home = _node(0x5A)
+    import_bundle(home, bundle, identity)
+    write = orc.KeyRequest(requester_id=OWNER, purpose=orc.KeyPurpose.GRANT, requester_type="user",
+                           action="read", may_create=True)
+    at_home = orc.OracleService(home, grant_verifier=_OwnerReaches(), cache_ttl_s=0)
+    with _as(_acting()):
+        assert at_home.get_or_create_master_key(OWNER, write) == src.get(OWNER) == \
+            oracle.get_or_create_master_key(OWNER, write), "one master key, the source's, on both nodes"
+
+
 def test_a_second_import_changes_nothing(source):
     oracle, _keys = source
     bundle, identity = _export(oracle)
     _db, home = _node(0x5A)
     import_bundle(home, bundle, identity)
-    assert import_bundle(home, bundle, identity) == {"written": 0, "unchanged": 3}
+    assert import_bundle(home, bundle, identity) == {"written": 0, "unchanged": 3, "replaced": 0}
 
 
 def test_a_row_holding_a_different_key_refuses_the_whole_bundle(source):
@@ -186,6 +204,29 @@ def test_a_bad_recipient_is_refused(source):
     oracle, _keys = source
     with _as(_acting()), pytest.raises(EnrolRefused, match="recipient"):
         export_bundle(OWNER, "not-a-recipient", oracle=oracle, collection_ids=[])
+
+
+def test_a_home_node_takes_the_keys_of_what_the_owner_reaches_a_share_included(monkeypatch):
+    from mantle.db import access, typed_fetch
+
+    monkeypatch.setattr(typed_fetch, "list_by_content_type",
+                        lambda arts, ct: [{"id": "c1", "created_by": OWNER}])
+    monkeypatch.setattr(access, "reachable_collections", lambda db, owner: {"c1", "shared-by-ann"})
+    assert home_enrol.enrolled_collection_ids(_Db(), OWNER) == ["c1", "shared-by-ann"]
+
+
+def test_a_key_the_oracle_refuses_is_left_out_and_the_rest_export(source):
+    oracle, keys = source
+
+    class _DeniesB(_OwnerReaches):
+        def authorized(self, *, collection_id, **kw):
+            return collection_id != "col-b" and super().authorized(collection_id=collection_id, **kw)
+
+    oracle = orc.OracleService(oracle._store, grant_verifier=_DeniesB(), cache_ttl_s=0)
+    bundle, _ = _export(oracle)
+    ids = {e["id"] for e in bundle["keys"]}
+    assert "master-key:" + collection_key_id("col-a") in ids
+    assert "master-key:" + collection_key_id("col-b") not in ids
 
 
 def test_owned_collections_are_the_ones_the_owner_created(monkeypatch):
@@ -280,3 +321,53 @@ def test_a_refused_export_registers_no_lane(source, tmp_path):
         export_bundle(OWNER, str(identity.to_public()), oracle=oracle, collection_ids=[],
                       db=db, node="a/b")
     assert home_lane.registrations(db) == []
+
+
+#: The Key type as Crystal publishes it: its token is stamped on create.
+_KEY_CT = "application/vnd.agience.key+json"
+_KEY_DEF = {"content_type": _KEY_CT, "fields": {"token_hash": {"on_create": {
+    "stamp": "token", "prefix": "agk_", "hint": "hint", "acts": "agent", "reach": "collections",
+    "actions": "actions", "ends": "expires_at"}}}}
+
+
+def test_a_home_node_with_no_crystal_takes_its_types_from_the_source_at_enrolment(
+        source, tmp_path, monkeypatch):
+    """The Key type reaches a home node with no Crystal beside it in its enrolment bundle, as the
+    source's Crystal published it, so the home node knows the Key's token rule, which its device
+    credential needs (`system.device_credential`). The home node knew no type before."""
+    from mantle.db import lattice_api as la
+    from mantle.mesh import home_lane
+    from mantle.services import type_offers
+    from mantle.services.system_identity import system_acting_context
+
+    oracle, _keys = source
+    monkeypatch.setattr(type_offers, "_system_principal_id", lambda: "system-1")
+    monkeypatch.setenv("EMBER_NODE_ID", "test-source")
+    monkeypatch.delenv(home_lane.IDENTITY_ENV, raising=False)
+    src = _lattice(tmp_path)
+    home = la.open_database(str(tmp_path / "home.db"), origin="test-home")
+    before = dict(type_offers._definitions)
+    try:
+        with system_acting_context(scope="platform.types"):
+            assert type_offers.publish(src, "crystal", [_KEY_DEF])["stored"] == 1
+        type_offers.set_definitions({})
+        assert type_offers.load_definitions(home) == 0, "the home node knows no type yet"
+        assert type_offers.token_rule(_KEY_CT) is None
+
+        identity = pyrage.x25519.Identity.generate()
+        with _as(_acting()):
+            bundle = export_bundle(OWNER, str(identity.to_public()), oracle=oracle,
+                                   collection_ids=[], db=src, node="home-1")
+        assert [d["content_type"] for d in bundle["types"]["crystal"]] == [_KEY_CT]
+
+        assert home_enrol.import_types(home, bundle) == 1
+        assert type_offers.token_rule(_KEY_CT) is not None, "the Key's token rule is loaded"
+        assert home_enrol.import_types(home, bundle) == 1, "a second import stores nothing new"
+        assert type_offers.published(home) == {"crystal": [_KEY_DEF]}
+    finally:
+        type_offers.set_definitions(before)
+
+
+def test_an_export_without_a_node_carries_no_types(source):
+    bundle, _identity = _export(source[0])
+    assert "types" not in bundle

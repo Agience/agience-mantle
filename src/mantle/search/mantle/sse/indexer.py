@@ -411,8 +411,8 @@ class SseIndexer:
     def _has_legacy(self, principal_id: str) -> bool:
         """Whether ``principal_id`` may have a legacy whole-slot blob left: the store's answer, or
         True for a store that cannot say."""
-        ask = getattr(self._postings, "has_legacy_postings", None)
-        return True if ask is None else bool(ask(principal_id))
+        ask = getattr(self._postings, "legacy_owners", None)
+        return True if ask is None else principal_id in ask([principal_id])
 
     def _upsert_into_posting(
         self,

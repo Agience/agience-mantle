@@ -35,6 +35,9 @@ ALLOWED = {
     # Grant management: issue, revoke, list, invites and grant keys.
     "services/grant_service.py::_lookup_active_invite",
     "services/grant_key_service.py",
+    # A person lists the grants that name them or their groups: what is shared with them, shown,
+    # not a decision on access.
+    "routers/grants_router.py::_grants_to_list",
     # The collapse pass lists a person's own grants to revoke those containment covers; whether
     # each is covered is diamond's answer (`Visible`, `lightcone.held_up_chain`).
     "system/collapse_grants.py::_held",

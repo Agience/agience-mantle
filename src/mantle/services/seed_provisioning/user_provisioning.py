@@ -85,6 +85,10 @@ def person_artifact_id(user_id: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"agience://person/{user_id}"))
 
 
+#: The name of the workspace first login makes, and what marks an older account's oldest one.
+INBOX_NAME = "Inbox"
+
+
 def inbox_workspace_id(user_id: str) -> str:
     """Deterministic id for the workspace first login creates, alongside
     :func:`person_artifact_id`.
@@ -553,11 +557,16 @@ def _ensure_observations_container(store_db: Database, user_id: str) -> Optional
 
 
 def inbox_of(store_db: Database, user_id: str) -> Optional[str]:
-    """The user's Inbox: the oldest workspace they made, or None before first login.
+    """The user's Inbox: their derived Inbox (`inbox_workspace_id`) when they have it, else the
+    oldest workspace they made, or None before first login.
 
     Their own, not merely one they can reach: a workspace someone shared with them is never
-    their Inbox, however old. The workspace listing marks this one and provisioning fills it,
-    so both read it here.
+    their Inbox, however old. Provisioning fills it, so both read it here.
+
+    The oldest workspace is the Inbox only while its name reads Inbox: an account made before the
+    Inbox existed has its own workspaces and no Inbox among them, and gets one at its next sign-in
+    (`account_made` answers not made). A name that does not read is taken as the Inbox, so an
+    unreadable row never makes a second.
 
     Read from what the user made (`made_by`), oldest first, the first still in their reach:
     never by reading every workspace they reach, which for an owner of thousands is seconds of
@@ -566,19 +575,41 @@ def inbox_of(store_db: Database, user_id: str) -> Optional[str]:
     from mantle.services import workspace_service
     from mantle.entities.artifact import WORKSPACE_CONTENT_TYPE
 
+    derived = inbox_workspace_id(user_id)
     made = getattr(getattr(store_db, "artifacts", None), "made_by", None)
     if made is not None:
         from mantle.db import access
-        rows = made(content_type=WORKSPACE_CONTENT_TYPE, created_by=str(user_id))
-        for wid, _ in sorted(rows, key=lambda r: (r[1], r[0])):
+        rows = sorted(made(content_type=WORKSPACE_CONTENT_TYPE, created_by=str(user_id)),
+                      key=lambda r: (r[1], r[0]))
+        if any(wid == derived for wid, _ in rows) and access.may(store_db, derived, str(user_id),
+                                                                  "read"):
+            return derived
+        for wid, _ in rows:
             if access.may(store_db, wid, str(user_id), "read"):
-                return wid
+                return None if _named_otherwise(store_db, user_id, wid) else wid
         return None
     own = [w for w in workspace_service.list_workspaces(store_db, user_id)
            if str(getattr(w, "created_by", "") or "") == str(user_id)]
+    if any(w.id == derived for w in own):
+        return derived
     if not own:
         return None
-    return min(own, key=lambda w: getattr(w, "created_time", "") or "").id
+    oldest = min(own, key=lambda w: getattr(w, "created_time", "") or "").id
+    return None if _named_otherwise(store_db, user_id, oldest) else oldest
+
+
+def _named_otherwise(store_db: Database, user_id: str, workspace_id: str) -> bool:
+    """Whether the user's own workspace reads a name other than Inbox, read as them (its name is
+    sealed under their key). A name that does not read answers False."""
+    from mantle.services.acting_principal import acting_as
+    try:
+        with acting_as(str(user_id), principal_type="user"):
+            workspace = db_get_collection_by_id(store_db, workspace_id, strict=False)
+    except Exception:  # noqa: BLE001 — unread is not another name
+        logger.debug("inbox_of (%s): %s did not read", user_id, workspace_id, exc_info=True)
+        return False
+    name = str(getattr(workspace, "name", "") or "").strip()
+    return bool(name) and name.casefold() != INBOX_NAME.casefold()
 
 
 #: The accounts this process has found made (`account_made`): once made, an account stays made.
@@ -587,7 +618,7 @@ _made: set = set()
 
 def account_made(store_db: Database, user_id: str) -> bool:
     """Whether the account's first sign-in has made it: it holds its own Inbox, read from the
-    account's own record (its derived Inbox, else the oldest workspace it made), never from what
+    account's own record (its derived Inbox, else its Inbox by `inbox_of`), never from what
     it can read, so a person shared into before they first sign in is still made on their first
     request. Remembered for the process once true. A read that fails answers made, unremembered,
     so nothing is provisioned on an error."""
@@ -623,10 +654,10 @@ def _ensure_inbox_workspace(store_db: Database, user_id: str) -> Optional[str]:
     # That is last-writer-wins, which is safe only because both racers write identical
     # content here; it is NOT an arbiter, so do not build create-then-catch on it.
     #
-    # Existing users are untouched: this runs only when the user has no workspace of
-    # their own, so an Inbox already carrying a random UUID keeps it and needs no migration.
+    # An Inbox already carrying a random UUID keeps it: this runs only when the user has no
+    # Inbox (`inbox_of`), and an account made before the Inbox gets its derived one here.
     new_ws = workspace_service.create_workspace(
-        store_db, user_id, "Inbox", artifact_id=inbox_workspace_id(user_id),
+        store_db, user_id, INBOX_NAME, artifact_id=inbox_workspace_id(user_id),
     )
     return new_ws.id
 

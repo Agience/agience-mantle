@@ -39,7 +39,7 @@ def _edit(body: str, n: int) -> str:
 
 def _rows(core, nid):
     return core.store.connect().execute(
-        "SELECT version, base, length(sealed) FROM versions WHERE node_id = ?", (nid,)).fetchall()
+        "SELECT version, base, length(sealed) FROM chain WHERE node_id = ?", (nid,)).fetchall()
 
 
 def test_small_edits_keep_deltas_that_read_back_as_written(world):
@@ -152,7 +152,78 @@ def test_a_pruned_history_still_verifies_and_a_row_taken_by_hand_does_not(world,
         ann.update(nid, content=body)
     assert len(ann.chain(nid)) == 5                    # the current version and the four kept
     newest = ann.versions(nid)[0]["version"]
-    core.store.connect().execute("DELETE FROM versions WHERE node_id = ? AND version = ?",
+    core.store.connect().execute("DELETE FROM chain WHERE node_id = ? AND version = ?",
                                  (nid, newest))
     with pytest.raises(Tampered):
         ann.chain(nid)
+
+
+# -- a changed row reads as Tampered ------------------------------------------------------------
+
+def _delta_world(core, ann):
+    """A node with one version kept as a delta: (node id, the delta's version, its base)."""
+    nid = ann.create(content_type="text/markdown", context={"title": "Plan"}, content=BODY)["id"]
+    ann.update(nid, content=_edit(BODY, 1))
+    ann.update(nid, content=_edit(BODY, 2))
+    (v, base, _), = [r for r in _rows(core, nid) if r[1] is not None]
+    assert ann.version(nid, v)["content"] == _edit(BODY, 1), "the delta reads before it is changed"
+    return nid, v, base
+
+
+def _set_sealed(core, nid, version, sealed):
+    core.store.connect().execute("UPDATE chain SET sealed = ? WHERE node_id = ? AND version = ?",
+                                 (sealed, nid, version))
+
+
+def _flip_middle(blob: bytes) -> bytes:
+    mid = len(blob) // 2
+    return blob[:mid] + bytes([blob[mid] ^ 0xFF]) + blob[mid + 1:]
+
+
+def _changed(core, nid, version, base, how):
+    node = core.store.node(nid)
+    seal = core.session("ann").seal
+    if how == "base bytes flipped":
+        _set_sealed(core, nid, base, _flip_middle(core.store.version_row(nid, base)[1]))
+    elif how == "base resealed with other bytes":
+        _set_sealed(core, nid, base, seal.seal_raw(node.root_id, nid, b"not the record it was"))
+    elif how == "base row gone":
+        core.store.connect().execute("DELETE FROM chain WHERE node_id = ? AND version = ?",
+                                     (nid, base))
+    elif how == "delta bytes flipped":
+        _set_sealed(core, nid, version, _flip_middle(core.store.version_row(nid, version)[1]))
+    elif how == "delta resealed as no delta":
+        _set_sealed(core, nid, version,
+                    seal.seal_version(node.root_id, nid, version, b"\x00" * 8 + b"not a delta"))
+    elif how == "delta rebuilds no record":
+        _set_sealed(core, nid, version, seal.seal_version(
+            node.root_id, nid, version,
+            history.delta(seal.open_raw(node.root_id, nid, core.store.version_row(nid, base)[1]),
+                          b"{not json")))
+
+
+CHANGES = ("base bytes flipped", "base resealed with other bytes", "base row gone",
+           "delta bytes flipped", "delta resealed as no delta", "delta rebuilds no record")
+
+
+@pytest.mark.parametrize("how", CHANGES)
+def test_a_changed_base_or_delta_reads_as_tampered(world, how):
+    from mantle.core.seal import Tampered
+    core, ann, _ = world
+    nid, v, base = _delta_world(core, ann)
+    _changed(core, nid, v, base, how)
+    with pytest.raises(Tampered):
+        ann.version(nid, v)
+    with pytest.raises(Tampered):
+        ann.versions(nid)
+    with pytest.raises(Tampered):
+        ann.chain(nid)
+
+
+def test_a_whole_version_changed_in_place_reads_as_tampered(world):
+    from mantle.core.seal import Tampered
+    core, ann, _ = world
+    nid, _, base = _delta_world(core, ann)
+    _set_sealed(core, nid, base, _flip_middle(core.store.version_row(nid, base)[1]))
+    with pytest.raises(Tampered):
+        ann.version(nid, base)

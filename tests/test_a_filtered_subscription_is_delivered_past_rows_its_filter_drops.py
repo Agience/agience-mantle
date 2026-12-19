@@ -15,6 +15,7 @@ import pytest
 
 from mantle.entities.subscription import Subscription
 from mantle.events import event_bus
+from mantle.events.row_feed import KeptLog
 from mantle.routers import events_router as ev
 
 from .test_the_event_path_honours_revocation import (  # noqa: F401  (store is a fixture)
@@ -28,7 +29,7 @@ ELSEWHERE = 300
 @pytest.fixture
 def log(store):
     """A durable log of 300 events about other containers, then one about `CONTAINER`."""
-    log = event_bus.EventLog(store.conn, "node-a")
+    log = KeptLog(store.conn, "node-a")
     event_bus.set_event_log(log)
     for i in range(ELSEWHERE):
         log.append(_event(artifact_id="other-%d" % i, container_id="col-other"))

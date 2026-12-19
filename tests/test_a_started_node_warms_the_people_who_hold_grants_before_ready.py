@@ -177,3 +177,25 @@ def test_warm_one_times_each_of_its_stages(tmp_path):
     db = store.LatticeDatabase(str(tmp_path / "w.db"), origin="warm-test")
     stages = warmup.warm_one(db, "nobody")
     assert set(stages) == {"grants", "custody", "cone"} and all(s >= 0 for s in stages.values())
+
+
+def test_a_started_node_asks_the_kernel_to_read_the_search_index_ahead(tmp_path, monkeypatch):
+    """A first search probes the posting store a page per blind token, and a page not in the cache
+    is a disk read: the node asks the kernel to read every index file ahead as it starts, so the
+    first query finds them cached."""
+    import os
+    root = tmp_path / "sse"
+    root.mkdir()
+    for name in ("mantle-sse.db", "mantle-sse.db-wal", "mantle-sse-archived.db", "notes.txt"):
+        (root / name).write_bytes(b"x" * 10)
+    monkeypatch.setenv("MANTLE_SSE_DIR", str(root))
+    advised = []
+    monkeypatch.setattr(os, "posix_fadvise", lambda fd, off, n, how: advised.append((off, n, how)),
+                        raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_WILLNEED", 3, raising=False)
+    files = warmup.index_files()
+    assert [os.path.basename(f) for f in files] == [
+        "mantle-sse-archived.db", "mantle-sse.db", "mantle-sse.db-wal"]
+    assert warmup.start(object(), bound=60, principals=[]) is None
+    assert advised == [(0, 0, 3)] * 3, "each whole file, read ahead"
+    assert warmup.read_ahead([str(root / "gone.db")]) == 0, "a file that is not there is passed over"

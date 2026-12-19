@@ -47,7 +47,7 @@ async def test_tools_list_advertises_schemas(client):
                      "release_claim", "settle_claim",
                      "delete_artifact", "list_forks", "settle_fork", "list_links", "remove_links",
                      "search",
-                     "whoami", "list_grants", "issue_grant", "revoke_grant"}
+                     "whoami", "list_grants", "issue_grant", "revoke_grant", "list_read_receipts"}
     for t in tools:
         assert t["inputSchema"]["type"] == "object"
         # additionalProperties:false is what makes a client's argument typo an error rather than a
@@ -114,30 +114,30 @@ async def test_delete_artifact_erases_the_callers_note_on_the_core(client, core)
 
 
 @pytest.mark.anyio
-async def test_a_tool_on_the_current_store_dispatches_into_the_same_handler_as_rest(client):
-    """Patching the handler and asserting it was reached proves the dispatch is real."""
-    with patch("mantle.routers.grants_router.list_grants_endpoint") as handler:
-        async def _ok(**kwargs):
-            return {"items": []}
-        handler.side_effect = _ok
+async def test_a_tool_on_the_current_store_awaits_the_op_its_route_awaits(client):
+    """Patching the op and asserting it was reached proves the dispatch is real."""
+    with patch("mantle.routers.grants_router.grant_list") as op:
+        async def _ok(*args, **kwargs):
+            return [], False
+        op.side_effect = _ok
         r = await client.post("/mcp", json=_rpc(
             "tools/call", {"name": "list_grants", "arguments": {"resource_id": "art-1"}}))
 
     assert r.status_code == 200
-    assert handler.called, "list_grants did not reach the REST handler"
-    assert handler.call_args.kwargs["resource_id"] == "art-1"
+    assert op.called, "list_grants did not reach the op its route calls"
+    assert op.call_args.kwargs["resource_id"] == "art-1"
     # and the caller's identity was handed through rather than re-derived
-    assert handler.call_args.kwargs["auth"].principal_id == "user-123"
+    assert op.call_args.args[1].principal_id == "user-123"
 
 
 @pytest.mark.anyio
 async def test_every_tool_reaches_a_handler(client):
     """No tool may be advertised without a handler behind it — the manifest-vs-implementation gap.
-    A core tool's branch is in `core.artifacts.call`; every other tool's is in `_call_tool`."""
+    A core tool's branch is in `core.artifacts._call`; every other tool's is in `_call_tool`."""
     from mantle.core import artifacts as core_artifacts
     from mantle.routers import mcp_router as mcp
     import inspect
-    on_core = inspect.getsource(core_artifacts.call)
+    on_core = inspect.getsource(core_artifacts._call)
     on_store = inspect.getsource(mcp._call_tool)
     for name in (t["name"] for t in mcp.TOOLS):
         src = on_core if name in core_artifacts.TOOLS else on_store

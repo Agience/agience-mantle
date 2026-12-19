@@ -30,6 +30,7 @@ if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
 from mantle.events import event_bus                                       # noqa: E402
+from mantle.events.row_feed import KeptLog                               # noqa: E402
 from mantle.db import lattice_api                                  # noqa: E402
 from mantle.entities.artifact import Artifact                      # noqa: E402
 from mantle.entities.grant import Grant                            # noqa: E402
@@ -238,7 +239,7 @@ async def _replayed(store, auth, *, cursor=None):
 @pytest.fixture
 def logged(store):
     """A durable log on this store, holding one event about the artifact."""
-    log = event_bus.EventLog(store.conn, "node-a")
+    log = KeptLog(store.conn, "node-a")
     event_bus.set_event_log(log)
     log.append(_event())
     yield log

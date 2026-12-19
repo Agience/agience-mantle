@@ -59,10 +59,97 @@ IDENTITY_ENV = "MANTLE_HOME_LANE_IDENTITY"
 
 _LANE_PREFIX = "mesh/lane/"
 _PAGE = 5000
+#: Where an origin serves its plane to the home nodes its owners enrolled (`HttpPlane`).
+PLANE_PATH = "/mesh/plane/"
 
 
 class LaneRefused(RuntimeError):
     """A lane cannot be published or opened; the message says why."""
+
+
+class HttpPlane:
+    """An origin's plane over HTTPS, for a home node on a person's own machine, which holds no
+    credential for the bucket: the same `get`, `exists` and `put` on the same lane keys, on the
+    owner's own sign-in. The origin serves only the two lanes of a node its caller registered
+    (`plane_call`), and each lane is sealed to its receiver, so the transport adds no trust. Pharos,
+    peering a local shard with a hosted shard: Trust."""
+
+    def __init__(self, url: str, token, client=None) -> None:
+        import httpx
+
+        self.url = str(url).rstrip("/")
+        self.token = token if callable(token) else (lambda: token)
+        self.client = client if client is not None else httpx.Client(timeout=120.0)
+
+    def _call(self, method: str, key: str, content: Optional[bytes] = None):
+        token = self.token()
+        if not token:
+            raise LaneRefused("no sign-in for %s: mantle-login --url %s" % (self.url, self.url))
+        resp = self.client.request(method, self.url + PLANE_PATH + key, content=content,
+                                   headers={"Authorization": "Bearer " + token})
+        if resp.status_code not in (200, 204, 404):
+            raise LaneRefused("%s refused the lane %s (%s)" % (self.url, key, resp.status_code))
+        return resp
+
+    def get(self, key: str) -> Optional[bytes]:
+        resp = self._call("GET", key)
+        return None if resp.status_code == 404 else resp.content
+
+    def exists(self, key: str) -> bool:
+        return self._call("HEAD", key).status_code != 404
+
+    def put(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> None:
+        self._call("PUT", key, content=bytes(data))
+
+
+def _planes(store, plane=None):
+    """Which plane each registered lane goes through: `plane` when given; for an upstream that
+    names its URL, that origin over HTTPS (`HttpPlane`) on the sign-in `mantle-login` keeps; else
+    this node's own plane, opened once."""
+    from mantle.mesh import sync
+
+    own: Dict[str, Any] = {}
+
+    def of(reg: Dict[str, Any]):
+        if plane is not None:
+            return plane
+        if reg.get("upstream") and reg.get("url"):
+            from mantle.scripts import login
+
+            url = str(reg["url"])
+            return HttpPlane(url, lambda: login.current_token(url))
+        if "plane" not in own:
+            own["plane"] = sync._mesh_s3(store)
+        return own["plane"]
+    return of
+
+
+def plane_call(store, owner: str, key: str, data: Optional[bytes] = None, *, plane=None):
+    """The origin's side of `HttpPlane`, for `owner` on their own sign-in. With no `data`, the
+    object at `key`, or None; with `data`, it is put there. Only the two lanes of a home node
+    registered for `owner` are reached: the one this node seals to it, read only, and its lane up
+    to this node, read (whether it is there, before a put) and put. Any other key is refused."""
+    from mantle.mesh import sync
+
+    me, write = sync._node_id(), data is not None
+    ok = False
+    for reg in registrations(store):
+        if reg.get("upstream") or str(reg.get("owner")) != str(owner):
+            continue
+        try:
+            up = lane_key(reg["node"], me)
+            ok = key == up or (not write and key == lane_key(me, reg["node"]))
+        except LaneRefused:
+            continue
+        if ok:
+            break
+    if not ok:
+        raise LaneRefused("not a lane of a home node you enrolled here")
+    plane = plane if plane is not None else sync._mesh_s3(store)
+    if not write:
+        return plane.get(key)
+    plane.put(key, data)
+    return None
 
 
 def _plain(node: str) -> str:
@@ -88,11 +175,12 @@ def is_home_node(store) -> bool:
 
 
 def register(store, owner: str, node: str, recipient: str = "", *,
-             upstream: bool = False) -> Dict[str, Any]:
+             upstream: bool = False, url: str = "") -> Dict[str, Any]:
     """Record a lane for `owner` with `node`, sealed to `recipient`. `upstream` marks `node` as this
     box's origin, which makes this box the owner's home node; an upstream row may name no recipient
-    yet (an origin with no lane identity), and then nothing is published to it. Idempotent per
-    node."""
+    yet (an origin with no lane identity), and then nothing is published to it. `url` is that
+    origin's address: its lanes then go over HTTPS (`HttpPlane`), not this box's own plane.
+    Idempotent per node."""
     from mantle.mesh import sync
     from mantle.search.mantle.threshold_custody import check_recipient
 
@@ -104,6 +192,8 @@ def register(store, owner: str, node: str, recipient: str = "", *,
            else ""}
     if upstream:
         doc["upstream"] = True
+        if url:
+            doc["url"] = str(url).rstrip("/")
     sync._put_op(store, doc)
     return doc
 
@@ -146,8 +236,12 @@ def lane_rows(store, owner: str, *, written_by: Optional[str] = None) -> List[Di
                 break
     docs = store.artifacts.get_many(dict.fromkeys(ids)) if ids else {}
     rows = list(grants.values()) + [docs[i] for i in dict.fromkeys(ids) if i in docs]
+    from mantle.db import seq as _seq
+    local = _seq.local_collections(v.db.read()) if v is not None else frozenset()
+    # A collection this node keeps local stays here on the lane too (B-9120).
     rows = [d for d in rows if sync._is_replicated(d.get("content_type"))
             and not str(d.get("id")).startswith(sync._KEY_ROW_PREFIX)
+            and not (local and (str(d.get("id")) in local or _seq.is_local_in(local, d)))
             and (written_by is None or d.get("_origin") == written_by)]
     return rows + _edges_among(store, [str(d["id"]) for d in rows])
 
@@ -188,12 +282,10 @@ def publish_lanes(store, plane=None) -> Dict[str, Any]:
     regs = [r for r in registrations(store) if r.get("recipient")]
     if not regs:
         return {"lanes": 0, "put": 0}
-    plane = plane if plane is not None else sync._mesh_s3(store)
-    if plane is None:
-        return {"lanes": len(regs), "put": 0, "reason": "no plane"}
+    plane_of, out = _planes(store, plane), {"lanes": len(regs), "put": 0}
     akey, me = signing_key(), sync._node_id()
-    put = 0
     for reg in regs:
+        plane = plane_of(reg)
         own = sync._origin_of(store) if reg.get("upstream") else None
         rows = sorted(lane_rows(store, reg["owner"], written_by=own), key=_sort_key)
         body = "\n".join(json.dumps(sync._published(d, akey), separators=(",", ":"),
@@ -204,8 +296,8 @@ def publish_lanes(store, plane=None) -> Dict[str, Any]:
             continue
         plane.put(key, seal(body, reg["recipient"]))
         sync._put_op(store, {**reg, "lane_digest": digest})
-        put += 1
-    return {"lanes": len(regs), "put": put}
+        out["put"] += 1
+    return out
 
 
 def read_identity(path: str) -> str:
@@ -346,11 +438,9 @@ def pull_lanes(store, identity: Optional[str] = None, plane=None) -> Dict[str, A
         if not path:
             return {"lanes": "none"}
         identity = read_identity(path)
-    plane = plane if plane is not None else sync._mesh_s3(store)
-    if plane is None:
-        return {"lanes": "no plane"}
-    me, out = sync._node_id(), {}
+    plane_of, me, out = _planes(store, plane), sync._node_id(), {}
     for reg in regs:
+        plane = plane_of(reg)
         raw = plane.get(lane_key(reg["node"], me))
         if raw is None:
             out[reg["node"]] = {"lane": "absent"}
@@ -369,9 +459,57 @@ def pull_lanes(store, identity: Optional[str] = None, plane=None) -> Dict[str, A
         applied = sync._apply_artifacts(store, rows, stats=stats) if rows else 0
         edges = sync._apply_edges(store, rows) if rows else 0
         settled = settle_requests(store, rows) if reg.get("upstream") and rows else 0
+        dropped = {}
+        if reg.get("upstream"):
+            # The origins this lane has carried, kept on its registration: a shard enrolled with
+            # several origins drops, on each lane, only what that lane brought (B-9153).
+            origins = sorted(set(reg.get("origins") or ()) | {str(d["_origin"]) for d in rows if d.get("_origin")})
+            if origins != list(reg.get("origins") or ()):
+                sync._put_op(store, {**reg, "origins": origins})
+            dropped = drop_unreached(store, reg["owner"], origins)
         out[reg["node"]] = {"lane": "applied", "rows": len(rows), "applied": applied,
                             "edges": edges, "refused": refused, "granted": granted,
-                            "settled": settled, **stats}
+                            "settled": settled, **stats, **dropped}
+    return out
+
+
+def drop_unreached(store, owner: str, origins=None) -> Dict[str, int]:
+    """On a home node, once its origin's lane is applied: each collection that lane brought (its row
+    from one of `origins`, when given), whose key this node holds and that the owner no longer
+    reaches (a share revoked), loses that key and its rows here, the collection and its members
+    alike. A collection another origin's lane brought is that lane's to drop. Each goes by `evict_artifact`, a removal this node keeps to
+    itself: the lane carries up only rows this node wrote, so nothing of the sharer's is touched at
+    the origin. A collection the owner created or still reaches keeps both. Pharos, peering: a
+    revoke ends the lane, not what was already held, and the home node drops what it no longer
+    reaches when it applies the revoke."""
+    from mantle.db import access
+    from mantle.db.constants import COLLECTION_CONTENT_TYPE
+    from mantle.db.typed_fetch import list_by_content_type
+    from mantle.mesh import sync
+    from mantle.search.mantle.oracle import collection_key_id
+
+    arts = store.artifacts
+    reached = {str(c) for c in access.reachable_collections(store, owner) or ()}
+    out = {"dropped_collections": 0, "dropped_rows": 0}
+    v = sync._vertices(store)
+    for col in list_by_content_type(arts, COLLECTION_CONTENT_TYPE):
+        cid = str(col.get("id") or "")
+        key_row = "master-key:" + collection_key_id(cid)
+        if (not cid or cid in reached or str(col.get("created_by") or "") == str(owner)
+                or (origins is not None and str(col.get("_origin") or "") not in origins)
+                or arts.get_artifact(key_row) is None):
+            continue
+        members, after = [], ""
+        while v is not None:
+            page = v.page_by_origin_root(cid, after=after, limit=_PAGE)
+            members.extend(str(m) for m in page)
+            if len(page) < _PAGE:
+                break
+            after = page[-1]
+        for aid in members + [cid, key_row]:
+            arts.evict_artifact(aid)
+        out["dropped_collections"] += 1
+        out["dropped_rows"] += len(members) + 1
     return out
 
 

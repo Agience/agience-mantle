@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from mantle import key_provider as kp
 from mantle.db import open_lattice
 from mantle.db.content_cache import FileContentCache, shared_content_key
 from mantle.scripts import dev_init_keys
@@ -31,7 +32,7 @@ def _free_port() -> int:
 
 
 def _store_content(data: Path, keys: Path, bodies) -> None:
-    secret = hashlib.blake2b((keys / "content.key").read_bytes().strip(), digest_size=32).digest()
+    secret = hashlib.blake2b(kp.key_ref(keys, "content.key").read_bytes().strip(), digest_size=32).digest()
     cache = FileContentCache(str(data / "cas"), key=shared_content_key(secret))
     for body in bodies:
         cache.put("cas/" + hashlib.sha256(body).hexdigest(), body, collection="c")
@@ -80,6 +81,43 @@ def test_a_clean_shard_passes_every_line(shard, capsys):
     assert code == 0, lines
     assert set(lines) == {"PASS key files", "PASS bind", "PASS keys match the store",
                           "PASS schema", "PASS free disk"}, lines
+
+
+class DictStore:
+    """A key provider's secret store kept in a dict, as `key_provider.use` installs one."""
+
+    kind, service = "test store", kp.DEFAULT_SERVICE
+
+    def __init__(self):
+        self.items = {}
+
+    def get(self, name):
+        return self.items.get(name)
+
+    def put(self, name, value):
+        self.items[name] = bytes(value)
+
+    def forget(self):
+        pass
+
+
+def test_a_shard_whose_keys_are_in_the_keychain_passes_every_line(tmp_path, capsys, monkeypatch):
+    """B-9016: under MANTLE_KEY_PROVIDER=keychain no content.key file is on disk, and the doctor
+    read only the file, so the Windows quickstart's check step printed a FAIL on a sound shard. It
+    reads the key where the server does, through the provider."""
+    monkeypatch.setenv(kp.PROVIDER_ENV, "keychain")
+    kp.use(DictStore())
+    try:
+        keychain_shard = _shard(tmp_path / "k")
+        assert not (keychain_shard["keys"] / "content.key").exists()
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen()
+            code, lines = _doctor(keychain_shard, capsys, srv.getsockname()[1])
+    finally:
+        kp.use(None)
+    assert code == 0, lines
+    assert lines["PASS keys match the store"].startswith("PASS keys match the store: test store:"), lines
 
 
 @posix_only

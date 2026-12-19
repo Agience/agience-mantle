@@ -9,6 +9,7 @@ written under a loose umask, the core's own key (`core.key`) and store file are 
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import stat
 from pathlib import Path
@@ -68,16 +69,47 @@ def test_the_core_s_store_is_owner_only_under_the_server_s_umask(tmp_path, monke
 
 
 @posix
-def test_the_server_refuses_to_start_on_a_key_others_can_read(tmp_path, loose_umask):
+def test_the_server_refuses_to_start_on_a_key_others_can_read(tmp_path, loose_umask, monkeypatch):
+    """The app's own start-up, on a keyset whose `content.key` others can write: it stops before
+    it takes the server's lock or loads a key."""
+    from mantle import main
+    from mantle.services import server_lock
+
     keys = tmp_path / "keys"
     assert dev_init_keys.main(["--keys-dir", str(keys)]) == 0
     os.chmod(keys / "content.key", 0o646)
+    monkeypatch.setenv("KEYS_DIR", str(keys))
+    monkeypatch.setenv("MANTLE_LATTICE_PATH", str(tmp_path / "data" / "mantle.db"))
+    monkeypatch.delenv(key_files.MODE_ENV, raising=False)
+    taken = []
+    monkeypatch.setattr(server_lock, "take_for_server", lambda *a, **k: taken.append(a))
+
+    async def start():
+        async with main.lifespan(main.app):
+            pass
+
     with pytest.raises(key_files.KeyFilesExposed, match=r"content.key \(0646\)"):
-        key_files.check_key_modes([keys], env={})
+        asyncio.run(start())
+    assert not taken, "the start stopped before the server took its lock"
 
 
-def test_the_server_listens_on_this_machine_only_unless_told():
-    assert serve.DEFAULT_HOST == "127.0.0.1"
+def test_the_server_listens_on_this_machine_only_unless_told(monkeypatch):
+    """`mantle-serve` itself, with uvicorn stood in: it binds loopback, and another address only
+    when `--host` names it."""
+    from mantle.services import server_lock
+
+    monkeypatch.setattr(server_lock, "hold", lambda path=None: None)
+    monkeypatch.delenv(server_lock.PARENT_SETTING, raising=False)
+    monkeypatch.delenv("MANTLE_WORKERS", raising=False)
+    hosts = []
+    monkeypatch.setattr("uvicorn.run", lambda target, **options: hosts.append(options["host"]))
+    old = os.umask(0o022)
+    try:
+        assert serve.main(["--port", "0"]) == 0
+        assert serve.main(["--port", "0", "--host", "0.0.0.0"]) == 0
+    finally:
+        os.umask(old)
+    assert hosts == ["127.0.0.1", "0.0.0.0"]
 
 
 def test_a_second_server_on_the_same_data_says_so_in_one_line(monkeypatch, capsys):

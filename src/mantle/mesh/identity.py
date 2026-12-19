@@ -8,7 +8,6 @@ under a fresh one no peer can read, so the key must already be in the keys volum
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 
 class MeshIdentityError(RuntimeError):

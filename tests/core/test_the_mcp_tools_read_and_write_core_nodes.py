@@ -68,7 +68,9 @@ def test_a_key_writes_pages_reads_and_versions_notes_on_the_core(world):
                                           "content_type": NOTE})["structuredContent"]
     assert [i["id"] for i in page["items"]] == [made["id"]] and page["has_more"] is False
     got = _call(client, "get_artifact", {"artifact_id": made["id"]})["structuredContent"]
-    assert json.loads(got["context"]) == {"kind": "progress"} and got["content"] == "first"
+    ctx = json.loads(got["context"])
+    assert ctx.pop("writer")["via"] == "mcp", "the server names the MCP write (B-9221)"
+    assert ctx == {"kind": "progress"} and got["content"] == "first"
     moved = _call(client, "update_artifact", {"artifact_id": made["id"], "if_match": got["version"],
                                               "content": "second"})["structuredContent"]
     assert moved["version"] != got["version"]
@@ -79,13 +81,12 @@ def test_a_key_writes_pages_reads_and_versions_notes_on_the_core(world):
     assert core.session("ann").read(made["id"])["content"] == "second"
 
 
-def test_archiving_is_its_person_s_update_and_the_archived_page_holds_it(world):
-    client, key, _, ids = world
+def test_a_key_archives_and_restores_inside_its_reach_and_reads_the_archived_page(world):
+    """A credential held to a reach archives what it may update there, as its person would, and reads
+    a page by its state: a state filter on a read is not an archive."""
+    client, key, core, ids = world
     made = _call(client, "create_artifact", {"container_id": ids["ticket"], "content_type": NOTE,
                                              "context": {}})["structuredContent"]
-    refused = _call(client, "update_artifact", {"artifact_id": made["id"], "state": STATE_ARCHIVED})
-    assert refused["isError"] is True and refused["content"][0]["text"].startswith("403")
-    key(None)                                     # the person, signed in
     done = _call(client, "update_artifact", {"artifact_id": made["id"], "state": STATE_ARCHIVED})
     assert done["structuredContent"]["state"] == STATE_ARCHIVED
     live = _call(client, "get_children", {"artifact_id": ids["ticket"]})["structuredContent"]
@@ -93,6 +94,16 @@ def test_archiving_is_its_person_s_update_and_the_archived_page_holds_it(world):
                                           "state": STATE_ARCHIVED})["structuredContent"]
     assert made["id"] not in [i["id"] for i in live["items"]]
     assert [i["id"] for i in gone["items"]] == [made["id"]]
+    back = _call(client, "update_artifact", {"artifact_id": made["id"], "state": "live"})
+    assert back["structuredContent"]["state"] == "live"
+    outside = _call(client, "update_artifact", {"artifact_id": ids["other"], "state": STATE_ARCHIVED})
+    assert outside["isError"] is True and outside["content"][0]["text"].startswith("404")
+    key({"read"})
+    page = _call(client, "get_children", {"artifact_id": ids["ticket"], "state": STATE_ARCHIVED})
+    assert page["structuredContent"]["items"] == []
+    refused = _call(client, "update_artifact", {"artifact_id": made["id"], "state": STATE_ARCHIVED})
+    assert refused["isError"] is True and refused["content"][0]["text"].startswith("404")
+    assert core.session("ann").read(ids["other"])["state"] == "live"
 
 
 def test_a_key_is_held_to_its_reach_and_actions(world):
@@ -222,3 +233,12 @@ def test_a_key_appends_to_a_note_and_finalises_it_on_the_core(world):
     assert late["isError"] is True and late["content"][0]["text"].startswith("409")
     outside = _call(client, "append_to_artifact", {"artifact_id": ids["other"], "text": "x"})
     assert outside["isError"] is True, "a key appends only within its reach"
+
+
+def test_a_key_appends_a_second_of_transcript_as_one_call(world):
+    client, _, core, ids = world
+    added = _call(client, "append_to_artifact",
+                  {"artifact_id": ids["ticket"], "chunks": ["first line", "second line", "third"]})
+    assert added.get("isError") is not True, added
+    assert added["structuredContent"]["added"] == 3
+    assert core.session("ann").read(ids["ticket"])["content"] == "first line\nsecond line\nthird"

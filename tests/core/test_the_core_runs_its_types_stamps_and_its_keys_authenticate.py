@@ -26,7 +26,7 @@ NOTE = "application/vnd.example.message+json"
 ASK = "application/vnd.example.approval+json"
 ITEM = "application/vnd.example.item+json"
 RULE = {"stamp": "token", "prefix": "agk_", "hint": "hint", "acts": "agent",
-        "reach": "collections", "actions": "actions", "ends": "expires_at"}
+        "reach": "collections", "actions": "actions", "ends": "expires_at", "seals_to": "sealed_to"}
 
 #: The current store, holding none of the core's nodes.
 NONE_HERE = NS(artifacts=NS(versions_of=lambda root_id: []))
@@ -148,3 +148,50 @@ def test_a_key_made_in_the_core_authenticates_after_a_restart(world, tmp_path, m
     auth = artifact_tokens.auth_of(NONE_HERE, token)
     assert auth is not None and auth.user_id == "ann" and auth.actor == "agent-x"
     again.store.close()
+
+
+# -- a token sealed to a persona: the person hands it to that persona's host unread on the way ----
+
+def _persona_key(monkeypatch):
+    import base64
+
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from mantle.services import credential_sealing
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    nums = private.public_key().public_numbers()
+
+    def b64(n):
+        return base64.urlsafe_b64encode(n.to_bytes((n.bit_length() + 7) // 8, "big")).rstrip(
+            b"=").decode()
+    jwk = {"kty": "RSA", "kid": "iris-1", "n": b64(nums.n), "e": b64(nums.e)}
+    monkeypatch.setattr(credential_sealing, "_jwk", lambda p: jwk if p == "iris" else None)
+    return private
+
+
+def test_a_key_sealed_to_a_persona_answers_its_token_sealed_to_that_persona_alone(
+        world, monkeypatch):
+    from prism.trust import sealing
+    client, _, _ = world
+    private = _persona_key(monkeypatch)
+    ws = _post(client, "text/markdown", {"title": "Board"}).json()["id"]
+    r = _key(client, ws, sealed_to="iris")
+    assert r.status_code == 201, r.text
+    out = r.json()
+    token, sealed = out["issued"]["token_hash"], out["issued"]["sealed"]["token_hash"]
+    assert list(sealed) == ["iris"] and token not in str(sealed)
+    opened = sealing.open_sealed(sealed["iris"], private, kid="iris-1", context=out["id"])
+    assert opened.decode() == token
+    with pytest.raises(sealing.SealError):                  # bound to this key artifact
+        sealing.open_sealed(sealed["iris"], private, kid="iris-1", context="another")
+    stored = str(client.get(f"/core/nodes/{out['id']}").json())
+    assert not [v for v in sealed["iris"].values() if len(str(v)) > 16 and str(v) in stored]
+
+
+def test_a_key_sealed_to_no_known_persona_is_refused_and_nothing_is_written(world, monkeypatch):
+    client, _, core = world
+    _persona_key(monkeypatch)
+    ws = _post(client, "text/markdown", {"title": "Board"}).json()["id"]
+    assert _key(client, ws, sealed_to="mallory").status_code == 422
+    assert _key(client, ws, sealed_to="lumen").status_code == 422     # no enrolled key
+    assert _key(client, ws).json()["issued"].keys() == {"token_hash"}  # none named, none sealed
