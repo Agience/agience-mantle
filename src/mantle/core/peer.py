@@ -521,13 +521,18 @@ class CorePeer:
         """Index each node and segment applied, under this core's search key, as a write here
         would. One this core cannot open (it holds no custody of the owner) is counted."""
         from mantle.core.search import body_text, search_key
-        from mantle.core.seal import SealError
+        from mantle.core.seal import NODE_PRINCIPAL, SealError
         core, store = self.core, self.store
         seal, key = core.seal(), search_key(core.secret())
         with store.write():
             for row in rows:
                 node = store.node(row.get("id") or row.get("node_id"))
                 if node is None:
+                    continue
+                if seal.strict and store.owner_of(node.root_id) != NODE_PRINCIPAL:
+                    # Under principal custody a person's words are indexed only under their own
+                    # key, at their own write or open; a round runs with no one here.
+                    self.stats["unopened"] = self.stats.get("unopened", 0) + 1
                     continue
                 try:
                     if "seq" in row:

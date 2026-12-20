@@ -123,10 +123,10 @@ def test_a_missing_data_directory_is_refused(tmp_path):
         service.install(tmp_path / "nowhere", agents=tmp_path / "a", launchctl=Launchctl(), env={})
 
 
-def test_the_command_is_macos_and_windows_only(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(sys, "platform", "linux")
+def test_the_command_is_macos_windows_and_linux_only(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(sys, "platform", "freebsd14")
     assert service.main(["install", "--data-dir", str(tmp_path)]) == 2
-    assert "macOS and Windows only" in capsys.readouterr().err
+    assert "macOS, Windows and Linux only" in capsys.readouterr().err
 
 
 # --- live: launchd -----------------------------------------------------------------------------

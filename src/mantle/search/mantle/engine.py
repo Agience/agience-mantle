@@ -42,6 +42,7 @@ import numpy as np
 
 from . import cell as cell_mod
 from . import proximity
+from .indexer import open_cell
 from .oracle import KeyRequest, OracleService
 from .stores import CellStore
 
@@ -486,12 +487,9 @@ class MantleQueryEngine:
                 verdict(principal_id, collection_id, request)
             return cached, None
 
-        aad = cell_mod.cell_aad(collection_id, cluster_id)
         try:
-            key = self._oracle.derive_cell_key(
-                principal_id, collection_id, cluster_id, request
-            )
-            chunks = cell_mod.unpack_cell(blob, key, collection_id=aad)
+            chunks = open_cell(self._oracle, principal_id, collection_id, cluster_id, request,
+                               blob)
         except cell_mod.CellTampered:
             logger.warning(
                 "Cell (%s, %s, %s) failed GCM auth — skipping in search",

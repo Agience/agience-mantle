@@ -225,11 +225,22 @@ An edit rewrites the live version in place, so `search` finds the new content wi
 
 ### claim_next
 
-Take the top pending item of a collection that you may work (highest `priority`, then oldest) and hold it under a lease. Needs update on the collection; an item whose `operator` names a Role artifact needs a grant on the collection named for that Role. Returns `{artifact, lease}`, or `{"claimed": null}` when there is no item for you. Of concurrent claimers exactly one takes each item. Renew with `renew_lease` every `lease.renew_every_s` seconds; a lease that ends puts the item back on the queue.
+Take the top pending item of a collection that you may work (first by its type's queue `order`, else highest `priority`; then oldest) and hold it under a lease. `where` narrows the claim to items whose context holds each field at its value (a field the type's queue names in its `filter`, such as a role). Needs update on the collection; an item whose `operator` names a Role artifact needs a grant on the collection named for that Role. Returns `{artifact, lease}`, or `{"claimed": null}` when there is no item for you. Of concurrent claimers exactly one takes each item. Renew with `renew_lease` every `lease.renew_every_s` seconds; a lease that ends puts the item back on the queue.
 
 | input | type | required | description |
 |---|---|---|---|
 | `collection_id` | string | yes |  |
+| `where` | object | no | Take only an item whose context holds each of these fields at its value, for example {"role": "reviewer"}. |
+| `runtime` | string | no | Your runtime's name for itself (letters, digits, ._:-); a claim taken under it is renewed, released and settled only under it. |
+
+### claim_item
+
+Take this item of the collection's queue and hold it under a lease, as `claim_next` does. Fails 404 when it is not a work item of the collection, and 409 when it may not be taken now; the detail's `reason` says why: `claimed` (naming the holder and its lease), `not_pending`, `retry` or `role`. Of concurrent claimers of one item exactly one wins.
+
+| input | type | required | description |
+|---|---|---|---|
+| `collection_id` | string | yes |  |
+| `artifact_id` | string | yes | The item to claim, a member of the collection. |
 | `runtime` | string | no | Your runtime's name for itself (letters, digits, ._:-); a claim taken under it is renewed, released and settled only under it. |
 
 ### renew_lease
@@ -347,7 +358,7 @@ The reads others made of a collection's content through a grant, newest first: w
 
 ### issue_grant
 
-Grant a person, a provider group or an invite access to an artifact or collection. A user or group grant needs admin on the resource and is narrowed to what you hold; an invite needs share or admin and answers with its claim link. Name the actions with `role` (see GET /grants/roles) or the `can_*` flags. The grantee reaches the resource from the next check on.
+Grant a person, a provider group or an invite access to an artifact or collection. A user or group grant needs admin on the resource and is narrowed to what you hold; an invite needs share or admin and answers with its claim link. Name the actions with `role` (see GET /grants/roles) or the `can_*` flags. The grantee reaches the resource from the next check on. Made by an agent for a person, it goes through only on their signed `permission_slip` for this request; without one it is asked in their Inbox and refused with `slip_required`.
 
 | input | type | required | description |
 |---|---|---|---|
@@ -378,6 +389,9 @@ Grant a person, a provider group or an invite access to an artifact or collectio
 | `role` | string | no |  |
 | `grant_id` | string | no |  |
 | `proof` | string | no |  |
+| `permission_slip` | string | no | An agent's share: the person's signed permission slip for this request, as JSON. |
+| `via_person` | string | no | A share to a person: the person artifact. |
+| `via_link` | string | no | A share to a person: the caller's own same-as link that joins this grantee's verified sign-in to the person. |
 | `preview` | string | no |  |
 | `message` | string | no | A personal note for the invite mail, at most 500 characters. It arrives as plain text: anything in it shaped like a link is rewritten so no mail client links it. |
 

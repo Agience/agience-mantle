@@ -1,6 +1,7 @@
 """Run a local shard as a per-user service: installed once, started at login, and started again within
 seconds after a crash. On macOS it is a launchd agent; on Windows, a supervisor the user's Run key
-starts at logon.
+starts at logon; on Linux (a server, WSL, a Raspberry Pi), a systemd user unit, kept running with no
+one signed in. The command is the same on each.
 
     mantle-service install --data-dir ~/.agience/mantle [--port 8081]
     mantle-service start|stop|status|remove --data-dir ~/.agience/mantle
@@ -162,6 +163,107 @@ def control(op: str, data_dir: Path, *, agents: Optional[Path] = None,
     if got.returncode != 0:
         raise ServiceError("launchctl %s: %s" % (op, (got.stderr or got.stdout).strip()))
     return (got.stdout or "").strip()
+
+
+#: The systemd user unit's name prefix (Linux); one data directory, one unit, as with the agent's label.
+UNIT_PREFIX = "agience-mantle-"
+
+
+def units_dir(home: Optional[Path] = None) -> Path:
+    return Path(home or Path.home()) / ".config" / "systemd" / "user"
+
+
+def unit_name(data_dir: Path) -> str:
+    return UNIT_PREFIX + label_for(data_dir)[len(LABEL_PREFIX):] + ".service"
+
+
+def unit(data_dir: Path, port: int = _DEFAULT_PORT, python: Optional[str] = None,
+         env: Optional[Dict[str, str]] = None) -> str:
+    """The systemd user unit for the shard in `data_dir`: started again after a crash, left stopped after a
+    clean exit, as the launchd agent is."""
+    data = Path(data_dir).resolve()
+    carried = {k: v for k, v in (env if env is not None else os.environ).items() if k in CARRIED_ENV and v}
+    environment = {**carried, "AGIENCE_BASE_DIR": str(data)}
+    log = data / LOG
+    return "\n".join([
+        "[Unit]", "Description=Agience Mantle node for %s" % data, "",
+        "[Service]",
+        "ExecStart=%s" % " ".join(_quoted(a) for a in node_argv(port, python)),
+        "WorkingDirectory=%s" % data,
+        *("Environment=%s" % _quoted("%s=%s" % kv) for kv in sorted(environment.items())),
+        "Restart=on-failure", "RestartSec=%d" % THROTTLE_S,
+        "StandardOutput=append:%s" % log, "StandardError=append:%s" % log, "",
+        "[Install]", "WantedBy=default.target", ""])
+
+
+def _quoted(word: str) -> str:
+    return '"%s"' % word.replace("\\", "\\\\").replace('"', '\\"') if re.search(r'[\s"\\]', word) else word
+
+
+def _systemctl(args: List[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+
+
+def unit_for(data_dir: Path, units: Path) -> Optional[Path]:
+    """The unit already installed for `data_dir`, under any name, else None."""
+    line = "WorkingDirectory=%s" % Path(data_dir).resolve()
+    for p in sorted(units.glob(UNIT_PREFIX + "*.service")) if units.is_dir() else []:
+        try:
+            if line in p.read_text(encoding="utf-8").splitlines():
+                return p
+        except OSError:
+            continue
+    return None
+
+
+def linux_control(op: str, data_dir: Path, port: int = _DEFAULT_PORT, *, units: Optional[Path] = None,
+                  systemctl: Callable = _systemctl, linger: Optional[Callable] = None,
+                  env: Optional[Dict[str, str]] = None) -> str:
+    """install, start, stop, status or remove the systemd user unit for `data_dir`; what was done."""
+    data = Path(data_dir).resolve()
+    units = units or units_dir()
+    there = unit_for(data, units)
+    if op == "install":
+        if not data.is_dir():
+            raise ServiceError("%s is not a directory: make it and write its keys first (mantle-init-keys)" % data)
+        if there is not None:
+            raise ServiceError("a unit already serves %s: %s (mantle-service remove --data-dir %s first)"
+                               % (data, there, data))
+        (data / LOG).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        units.mkdir(parents=True, exist_ok=True)
+        path = units / unit_name(data)
+        path.write_text(unit(data, port, env=env), encoding="utf-8")
+        for step in (["daemon-reload"], ["enable", "--now", path.name]):
+            got = systemctl(step)
+            if got.returncode != 0:
+                path.unlink(missing_ok=True)
+                systemctl(["daemon-reload"])
+                raise ServiceError("systemctl %s: %s" % (" ".join(step), (got.stderr or got.stdout).strip()))
+        # Kept running with no one signed in, so a node on a server or a Pi starts at boot.
+        kept = (linger or _linger)()
+        return "installed %s; it serves %s on %s:%d%s" % (
+            path, data, DEFAULT_HOST, port, "" if kept else ", while its user is signed in (loginctl "
+            "enable-linger did not answer; run it to keep the node up at boot)")
+    if there is None:
+        raise ServiceError("no unit serves %s (mantle-service install --data-dir %s)" % (data, data))
+    if op == "remove":
+        systemctl(["disable", "--now", there.name])
+        there.unlink(missing_ok=True)
+        systemctl(["daemon-reload"])
+        return "removed %s; the data in %s stays" % (there, data)
+    if op not in ("start", "stop", "status"):
+        raise ServiceError("no such operation: %s" % op)
+    got = systemctl([op, there.name])
+    if got.returncode != 0 and op != "status":
+        raise ServiceError("systemctl %s: %s" % (op, (got.stderr or got.stdout).strip()))
+    return (got.stdout or got.stderr or "").strip()
+
+
+def _linger() -> bool:
+    try:
+        return subprocess.run(["loginctl", "enable-linger"], capture_output=True).returncode == 0
+    except OSError:
+        return False
 
 
 #: The supervisor's and the node's process ids, the stop file and the port and carried settings, under the
@@ -380,7 +482,8 @@ def _kill(pid: int) -> None:
 def main(argv: Optional[list] = None) -> int:
     ap = argparse.ArgumentParser(prog="mantle-service",
                                  description="Run a local shard as a per-user service: a launchd agent "
-                                             "on macOS, a logon supervisor on Windows.")
+                                             "on macOS, a logon supervisor on Windows, a systemd user unit "
+                                             "on Linux.")
     ap.add_argument("op", choices=("install", "start", "stop", "status", "remove", "run"))
     ap.add_argument("--data-dir", default=os.getenv("AGIENCE_BASE_DIR"),
                     help="the shard's data directory (default $AGIENCE_BASE_DIR)")
@@ -389,12 +492,18 @@ def main(argv: Optional[list] = None) -> int:
     args = ap.parse_args(argv)
     if not args.data_dir:
         ap.error("no data directory: pass --data-dir or set AGIENCE_BASE_DIR")
-    if sys.platform not in ("darwin", "win32"):
-        print("mantle-service: macOS and Windows only", file=sys.stderr)
+    if sys.platform not in ("darwin", "win32") and not sys.platform.startswith("linux"):
+        print("mantle-service: macOS, Windows and Linux only", file=sys.stderr)
         return 2
     try:
         if args.op == "run":
             supervise(Path(args.data_dir))
+        elif sys.platform.startswith("linux"):
+            said = linux_control(args.op, Path(args.data_dir), args.port)
+            if args.op == "install":
+                first_answer(Path(args.data_dir), args.port,
+                             lambda: linux_control("remove", Path(args.data_dir)))
+            print(said)
         elif sys.platform == "win32":
             said = win_control(args.op, Path(args.data_dir), args.port)
             if args.op == "install":

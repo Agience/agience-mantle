@@ -14,8 +14,9 @@ A home node holds its own key custody. It never takes custody rows through sync
 3. The home node opens the bundle and writes each key with its own store's `put`: under its own
    KEK, or split under its own custody.
 
-Only a person's own credential exports (`is_persons_own_credential`): never a grant key, an
-artifact's token, a persona, a narrowed delegation or background work. Import refuses the whole
+Only a person's own credential exports (`is_persons_own_credential`), or that sign-in narrowed to
+`HOME_SCOPE` (mantle-login's): never a grant key, an artifact's token, a persona, another narrowed
+delegation or background work. Import refuses the whole
 bundle when a row on the home node already holds a different key, and skips a row that already
 holds the same one, so running it twice changes nothing. The one row it replaces is the owner's
 master key the home node minted itself before it was enrolled: what the node wrote under that key
@@ -30,6 +31,9 @@ from typing import Iterable, Optional
 
 #: The bundle format. An import refuses any other.
 BUNDLE_VERSION = 1
+
+#: The scope Origin narrows a native client's sign-in to for the owner's home node (mantle-login's).
+HOME_SCOPE = "mantle:home"
 
 _KEY_ROW_PREFIX = "master-key:"
 
@@ -85,9 +89,10 @@ def export_bundle(owner: str, recipient: str, *, oracle=None,
     acting = current_acting_principal()
     if acting is None or acting.principal_id != owner:
         raise EnrolRefused("only the owner enrols their home node, acting as themselves")
-    if not is_persons_own_credential(acting):
-        raise EnrolRefused("a home node is enrolled on the owner's own sign-in only: not a grant "
-                           "key, an artifact's token, a persona or a narrowed delegation")
+    if not is_persons_own_credential(acting, scope=HOME_SCOPE):
+        raise EnrolRefused("a home node is enrolled on the owner's own sign-in only (or that "
+                           f"sign-in narrowed to {HOME_SCOPE}): not a grant key, an artifact's "
+                           "token, a persona or another narrowed delegation")
     try:
         recipient = check_recipient(recipient)
     except ValueError as exc:

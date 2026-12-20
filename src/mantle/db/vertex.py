@@ -149,7 +149,8 @@ PINNED_ORIGIN_PREFIX = "_local:"
 #: How often a claimer renews its lease, in seconds, and how many renew intervals a lease outlasts.
 #: A lease is `renew interval x factor` (`lease_seconds`): a claimer that misses `factor - 1`
 #: renewals in a row still holds it. `AGIENCE_LEASE_RENEW_S` and `AGIENCE_LEASE_FACTOR` override
-#: them, read on each call.
+#: them, read on each call. A type's workflow queue may set its own lease (`lease_s`,
+#: `services.workflow.lease_of`); its claimer renews it every `lease_s / factor` seconds.
 LEASE_RENEW_S = 20.0
 LEASE_FACTOR = 6
 
@@ -163,15 +164,26 @@ def renew_seconds() -> float:
         return LEASE_RENEW_S
 
 
-def lease_seconds() -> float:
-    """The length of a work-item lease: the renew interval times the lease factor
-    (`AGIENCE_LEASE_FACTOR`, else `LEASE_FACTOR`)."""
+def lease_factor() -> float:
+    """How many renew intervals a lease outlasts (`AGIENCE_LEASE_FACTOR`, else `LEASE_FACTOR`)."""
     import os
     try:
-        factor = float(os.getenv("AGIENCE_LEASE_FACTOR") or LEASE_FACTOR)
+        return max(float(os.getenv("AGIENCE_LEASE_FACTOR") or LEASE_FACTOR), 1.0)
     except ValueError:
-        factor = LEASE_FACTOR
-    return renew_seconds() * max(factor, 1.0)
+        return LEASE_FACTOR
+
+
+def lease_seconds() -> float:
+    """The length of the server's work-item lease: the renew interval times the lease factor."""
+    return renew_seconds() * lease_factor()
+
+
+def task_priority(doc: Dict[str, Any]) -> int:
+    """Where a work item stands on its queue, highest first: its rank by its type's queue `order`
+    (`services.workflow.queue_rank`), else its own `priority`."""
+    from mantle.services.workflow import queue_rank
+    rank = queue_rank(doc)
+    return int(doc.get("priority") or 0) if rank is None else rank
 
 
 def task_status(doc: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -615,7 +627,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
             " task_key=excluded.task_key, claimed_by=excluded.claimed_by,"
             " claimed_at=excluded.claimed_at, next_retry_at=excluded.next_retry_at,"
             " completed_at=excluded.completed_at",
-            (aid, str(ct), new_status, int(new.get("priority") or 0),
+            (aid, str(ct), new_status, task_priority(new),
              new.get("operator"), new.get("task_key"), new.get("claimed_by"),
              new.get("claimed_at"), new.get("next_retry_at"), new.get("completed_at")))
 
@@ -2186,19 +2198,18 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         return self._write_row(cur, new, self.origin, self.seq.allocate(cur))
 
     def _holds_too_many(self, cur: Any, collection_id: Optional[str], worker_id: str,
-                        candidate: str, limit_of: Optional[Callable[[str], Optional[int]]],
-                        held_since: Optional[str]) -> None:
+                        candidate: str, limit_of: Optional[Callable[[str], Optional[int]]]) -> None:
         """Raise `HoldsTooMany` when `worker_id` already holds, among the members of
-        `collection_id`, as many live claims as the smallest `limit_of(ct)` over the candidate's
-        type and the types it holds. A claim is live when it began at or after `held_since` (every
-        claim, when None). One statement over the collection's edges, as the pick is."""
+        `collection_id`, as many claims as the smallest `limit_of(ct)` over the candidate's type
+        and the types it holds. A claim whose lease ran out counts until the sweep returns it
+        (`sweep_lapsed`), which the queue runs before each claim. One statement over the
+        collection's edges, as the pick is."""
         if limit_of is None or not collection_id:
             return
         rows = cur.execute(
             "SELECT t.id, t.ct FROM edge e JOIN task t ON t.id = e.dst "
-            "WHERE e.src = ? AND t.status = 'claimed' AND t.claimed_by = ?%s"
-            % (" AND t.claimed_at >= ?" if held_since else ""),
-            [str(collection_id), worker_id, *([held_since] if held_since else [])]).fetchall()
+            "WHERE e.src = ? AND t.status = 'claimed' AND t.claimed_by = ?",
+            [str(collection_id), worker_id]).fetchall()
         if not rows:
             return
         found = cur.execute("SELECT ct FROM task WHERE id = ?", (candidate,)).fetchone()
@@ -2211,17 +2222,18 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                    operators: Optional[Iterable[Optional[str]]] = None,
                    fields: Optional[Dict[str, Any]] = None,
                    limit_of: Optional[Callable[[str], Optional[int]]] = None,
-                   held_since: Optional[str] = None) -> Optional[Dict[str, Any]]:
+                   where: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """Claim the top pending member of `collection_id` for `worker_id`; the doc as written, or
         None.
 
         A member is the far end of an outbound edge of the collection. The top one is the highest
-        `priority`, then the oldest `created_time`, then the lowest id, among the members whose
-        rows are `pending`, past any `next_retry_at`, and whose `operator` is in `operators`
-        (`None` in it admits an item that names no operator; `operators=None` admits every item).
-        `fields` are written with the claim (the queue it was taken from). With `limit_of`, a
-        caller already holding as many live claims in the collection as it allows is refused
-        (`HoldsTooMany`), in the same transaction, so nothing is written.
+        `priority` (`task_priority`), then the oldest `created_time`, then the lowest id, among the
+        members whose rows are `pending`, past any `next_retry_at`, whose `operator` is in
+        `operators` (`None` in it admits an item that names no operator; `operators=None` admits
+        every item), and whose context holds each field of `where` at its value (a field kept in
+        the open: its type's queue `filter`). `fields` are written with the claim (the queue it was
+        taken from). With `limit_of`, a caller already holding as many claims in the collection as
+        it allows is refused (`HoldsTooMany`), in the same transaction, so nothing is written.
 
         The pick is one statement over the collection's edges joined to the `task` rows, so a claim
         reads no member list and its statement count does not grow with the collection.
@@ -2234,6 +2246,9 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         if not collection_id or allowed == []:
             return None
         op_clause, op_params = _operator_clause(allowed)
+        for field, value in (where or {}).items():
+            op_clause += " AND json_extract(json_extract(v.doc, '$.context'), ?) = ?"
+            op_params += ['$."%s"' % field, value]
         with self.db.write() as cur:
             row = cur.execute(
                 "SELECT t.id FROM edge e JOIN task t ON t.id = e.dst "
@@ -2245,8 +2260,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                 [str(collection_id), now_iso, *op_params]).fetchone()
             if row is None:
                 return None
-            self._holds_too_many(cur, collection_id, worker_id, str(row["id"]), limit_of,
-                                 held_since)
+            self._holds_too_many(cur, collection_id, worker_id, str(row["id"]), limit_of)
             patch = dict(fields or {})
             patch.update({"status": "claimed", "claimed_by": worker_id, "claimed_at": now_iso})
             return self._move(cur, str(row["id"]), patch)
@@ -2255,7 +2269,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                    operators: Optional[Iterable[Optional[str]]] = None,
                    fields: Optional[Dict[str, Any]] = None,
                    limit_of: Optional[Callable[[str], Optional[int]]] = None,
-                   held_since: Optional[str] = None, collection_id: Optional[str] = None
+                   collection_id: Optional[str] = None
                    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
         """Claim the one item `item_id` for `worker_id`: `(doc as written, None)` when this caller
         won it, else `(None, its task row as found)`, or `(None, None)` when it is no work item.
@@ -2264,7 +2278,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         `operators` (as `claim_next` reads them). The compare and the claim are one write
         transaction under the store's single writer, so of any number of concurrent callers
         exactly one wins the item, and each loser is answered from the row it lost to. With
-        `limit_of`, a caller already holding as many live claims in `collection_id` as it allows is
+        `limit_of`, a caller already holding as many claims in `collection_id` as it allows is
         refused (`HoldsTooMany`), as `claim_next` refuses it."""
         allowed = None if operators is None else list(dict.fromkeys(operators))
         op_clause, op_params = _operator_clause(allowed) if allowed else ("", [])
@@ -2279,8 +2293,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                     "AND (t.next_retry_at IS NULL OR t.next_retry_at <= ?)%s" % op_clause,
                     [str(item_id), now_iso, *op_params]).fetchone() is None:
                 return None, dict(found)
-            self._holds_too_many(cur, collection_id, worker_id, str(item_id), limit_of,
-                                 held_since)
+            self._holds_too_many(cur, collection_id, worker_id, str(item_id), limit_of)
             patch = dict(fields or {})
             patch.update({"status": "claimed", "claimed_by": worker_id, "claimed_at": now_iso})
             return self._move(cur, str(item_id), patch), None
@@ -2305,8 +2318,9 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                      limit: int = 1000) -> List[Dict[str, Any]]:
         """Return every claim whose lease has run out to `pending`, and say which.
 
-        A lease runs `lease_s` seconds (default `lease_seconds()`) from its `claimed_at`, which a
-        renewal moves forward; a claim with no readable `claimed_at` has no lease left. Each
+        A lease runs `lease_s` seconds from its `claimed_at`, which a renewal moves forward; with no
+        `lease_s`, as long as the item's type's queue sets (`services.workflow.lease_of`), else
+        `lease_seconds()`; a claim with no readable `claimed_at` has no lease left. Each
         return is `lapse`, a compare-and-set on the lease that was read, so a claimer that renews
         in the gap keeps its item. `content_type` narrows the sweep to one pool.
 
@@ -2319,7 +2333,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         This is the one place a lapsed lease is returned; every pool sweeps through it."""
         import time
         from datetime import datetime, timezone
-        lease = lease_seconds() if lease_s is None else float(lease_s)
+        from mantle.services.workflow import lease_of
         at = time.time() if now is None else float(now)
         sql = "SELECT id, ct, claimed_by, claimed_at FROM task WHERE status = 'claimed'"
         params: List[Any] = []
@@ -2331,6 +2345,7 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         out: List[Dict[str, Any]] = []
         for r in rows:
             began = _epoch(r["claimed_at"])
+            lease = float(lease_s if lease_s is not None else lease_of(r["ct"]) or lease_seconds())
             if began is not None and at - began <= lease:
                 continue
             with self.db.write():
@@ -2348,10 +2363,11 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
         return out
 
     def resync_tasks(self, content_type: str, *, batch: int = 500) -> int:
-        """Bring every `content_type` row's `task` row in step with its task status as the type now
-        reads it (`task_status`), and its status counters with it; how many rows moved. Run when a
-        type's definition changes what queues it (a workflow `queue` declared or dropped), so the
-        artifacts written before the change are queued as those written after it are."""
+        """Bring every `content_type` row's `task` row in step with its task status and priority as
+        the type now reads them (`task_status`, `task_priority`), and its status counters with it;
+        how many rows moved. Run when a type's definition changes its workflow `queue` (declared,
+        dropped or reordered), so the artifacts written before the change are queued as those
+        written after it are."""
         ids = [r[0] for r in self.db.read().execute(
             "SELECT id FROM vertex WHERE ct = ? ORDER BY id", (content_type,)).fetchall()]
         moved = 0
@@ -2363,8 +2379,9 @@ class LatticeArtifactStore(_ArtifactStoreABC):  # type: ignore[misc,valid-type]
                         continue
                     doc = json.loads(r["doc"]) if r["doc"] else {}
                     want = task_status(doc)
-                    have = cur.execute("SELECT status FROM task WHERE id = ?", (aid,)).fetchone()
-                    if (have["status"] if have else None) == want:
+                    have = cur.execute("SELECT status, priority FROM task WHERE id = ?",
+                                       (aid,)).fetchone()
+                    if (tuple(have) if have else None) == ((want, task_priority(doc)) if want else None):
                         continue
                     if have:
                         _seq.bump(cur, _schema.c_task_status(str(r["ct"]), str(have["status"])), -1)

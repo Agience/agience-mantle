@@ -67,6 +67,13 @@ LISTING = {
          "finds a key's own grant by its token; what it reaches is resolved after, by diamond"),
     "mantle/services/grant_service.py::_lookup_active_invite":
         ({"get_active_grants_for_grantee"}, "finds an invite by its claim token"),
+    "mantle/routers/artifacts_router.py::use_credential":
+        ({"get_grants_for_collection"},
+         "names the grant request a persona's refused Read waits on; the Read is decided by "
+         "check_access"),
+    "mantle/services/seed_provisioning/platform_email.py::ask_for_read":
+        ({"get_grants_for_collection"},
+         "provisioning asks for a persona's Read only where none is held or asked for"),
     "mantle/services/seed_provisioning/platform_operators.py::_root_at_origin":
         ({"get_active_grants_for_principal_resource"},
          "provisioning makes a grant only where none is held"),

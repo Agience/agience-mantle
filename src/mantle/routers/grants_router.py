@@ -19,13 +19,14 @@ from mantle.db.store import Database
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status, Path
 from pydantic import BaseModel, Field
 
+from mantle.services import agent_slip
 from mantle.services.dependencies import get_store_db, get_auth, AuthContext, offload_sync
 from mantle.db.backend import (
     create_grant,
     get_grant_by_id,
     update_grant,
 )
-from mantle.entities.grant import Grant as GrantEntity
+from mantle.entities.grant import Grant as GrantEntity, grant_is_deny, mask_of
 from mantle.api.errors import ERROR_DESCRIPTIONS
 from mantle.api.unknown_fields import CountsUnknownFields
 
@@ -173,6 +174,17 @@ class CreateGrantRequest(CountsUnknownFields):
     #: a proof the authority accepts.
     grant_id: Optional[str] = None
     proof: Optional[str] = None
+    #: An agent acting for the person (any caller with an actor) shares only on the person's
+    #: permission slip for this very request (`services.agent_slip`): the signed slip, or its chain,
+    #: as JSON. Without one, the request goes to the person's Inbox to sign and the grant is refused.
+    permission_slip: Optional[str] = Field(None, description="An agent's share: the person's signed "
+                                           "permission slip for this request, as JSON.")
+    #: A share to a person (`services.person_share`): the person, and the caller's own same-as link
+    #: that names this grantee by a verified sign-in handle (`GET /grants/to-person/{id}`). Both or
+    #: neither; a pair that does not name the grantee is refused (400).
+    via_person: Optional[str] = Field(None, description="A share to a person: the person artifact.")
+    via_link: Optional[str] = Field(None, description="A share to a person: the caller's own same-as "
+                                    "link that joins this grantee's verified sign-in to the person.")
     #: For a node only the core holds: the digest of the preview the owner confirmed
     #: (`POST /grants/preview`); a make whose preview no longer matches is refused (409).
     preview: Optional[str] = None
@@ -454,6 +466,11 @@ def _invalidate_cache_for(store_db: Database, grant: GrantEntity) -> None:
         grant_key_service.invalidate_for(store_db, grant)
     except Exception:
         logger.warning("grant-cache invalidation failed for grant %s", grant.id, exc_info=True)
+    if grant.resource_id:
+        from mantle.search.mantle.wiring import _build_oracle
+        oracle = _build_oracle()
+        if oracle is not None:      # principal custody: the key's wraps follow the grant now
+            oracle.wrap_readers(str(grant.resource_id))
 
 
 def _require_admin(auth: AuthContext, resource_id: str, store_db: Database) -> None:
@@ -604,6 +621,32 @@ async def list_invites_sent_endpoint(
 
 #: Set while `POST /grants/prepare` runs the create path: it stops before the write.
 _preparing: contextvars.ContextVar[bool] = contextvars.ContextVar("grant_preparing", default=False)
+
+
+class RequireSlipRequest(BaseModel):
+    on: str = Field(..., description="The artifact the write is on: the resource, or the authorizer a send goes through.")
+    op: str = Field(..., description="The write: `send`, `grant` and the like.")
+    args: Dict = Field(default_factory=dict, description="The request's arguments, which the slip names by their digest.")
+    permission_slip: Optional[str] = Field(None, description="The person's signed slip for it, as JSON.")
+
+
+@router.post("/require-slip", status_code=status.HTTP_204_NO_CONTENT, responses=_errors(401, 403))
+async def require_slip_endpoint(body: RequireSlipRequest, auth: AuthContext = Depends(get_auth),
+                                store_db: Database = Depends(get_store_db)):
+    """Whether a write that leaves the person's store (a send) may go: always in their own session;
+    for an agent acting for them, only on their permission slip for this request
+    (`services.agent_slip`). Without one the request is put in their Inbox to sign and this answers
+    403 `slip_required`, naming it. A service asks this before such a write, and writes only on 204."""
+    from mantle.services import agent_slip
+    if not auth.user_id:
+        raise HTTPException(status_code=401, detail="User identification required")
+    try:
+        await offload_sync(agent_slip.require, store_db, auth, body.on, body.op, body.args,
+                           body.permission_slip)
+    except agent_slip.SlipRequired as refused:
+        raise HTTPException(status_code=403, detail={"error": "slip_required", "message": str(refused),
+                                                     "request": refused.request})
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/prepare", responses=_errors(400, 401, 403, ok=PreparedGrantResponse))
@@ -1065,6 +1108,93 @@ async def create_grant_endpoint(
     return await grant_issue(store_db, auth, body)
 
 
+def _require_agent_slip(store_db: Database, auth: AuthContext, body: Optional[CreateGrantRequest]) -> None:
+    """An agent's grant or invite goes through only on the person's slip for the request ``body``;
+    without one the request is put in the person's Inbox and refused (403, naming the request)."""
+    from mantle.services import agent_slip
+    if agent_slip.agent(auth) is None:
+        return
+    if body is None:
+        raise HTTPException(status_code=403, detail="an agent's grant goes through only on a request "
+                            "the person's slip can name")
+    try:
+        agent_slip.require(store_db, auth, body.resource_id, "grant",
+                           agent_slip.arguments(body, ("grant_id", "proof", "permission_slip")),
+                           body.permission_slip)
+    except agent_slip.SlipRequired as refused:
+        raise HTTPException(status_code=403, detail={"error": "slip_required", "message": str(refused),
+                                                     "request": refused.request})
+
+
+def _require_through_person(auth: AuthContext, body: CreateGrantRequest, grantee_id: str) -> None:
+    """A grant that says it came through a person names a grantee the caller's own same-as link
+    joins to that person by a verified sign-in handle; anything else is refused (400)."""
+    from mantle.services import person_share
+    ok = (body.grantee_type == GrantEntity.GRANTEE_USER and body.via_person and body.via_link
+          and (body.via_link, grantee_id) in person_share.signed_in_principals(auth.user_id,
+                                                                               body.via_person))
+    if not ok:
+        raise HTTPException(status_code=400, detail="via_person and via_link name a person and the "
+                            "caller's own same-as link that joins this grantee's verified sign-in")
+
+
+class ToPersonGrantee(BaseModel):
+    principal: str = Field(..., description="The principal a verified sign-in handle names.")
+    via_link: str = Field(..., description="The caller's own same-as link it comes through.")
+
+
+class ToPersonHandle(BaseModel):
+    channel: str
+    value: str
+    via_link: str = Field(..., description="The caller's own same-as link that joins it.")
+
+
+class ToPersonOwed(BaseModel):
+    resource_id: str
+    principal: str
+    via_link: str
+    flags: Dict[str, bool] = Field(..., description="The actions the share gave, as can_* flags.")
+
+
+class ToPersonResponse(BaseModel):
+    person: str
+    grantees: List[ToPersonGrantee]
+    invitable: List[ToPersonHandle] = Field(..., description="The person's handles the caller's joins "
+                                            "give that no proof has verified: an invite goes to one, "
+                                            "and its claim joins the claimant's sign-in.")
+    owed: List[ToPersonOwed] = Field(..., description="The caller's shares to this person that a "
+                                     "sign-in joined since does not hold yet: one grant each.")
+
+
+@router.get("/to-person/{person_id}", responses=_errors(401, 404, ok=ToPersonResponse))
+async def to_person_endpoint(
+    person_id: Annotated[str, Path(description="The person artifact a share is made to.")],
+    auth: AuthContext = Depends(get_auth),
+    store_db: Database = Depends(get_store_db),
+):
+    """Whom a share to this person reaches: each principal a verified sign-in handle names
+    through the caller's own same-as links, with that link, and each unverified handle an invite
+    can go to. The web makes one grant to each
+    (`POST /grants` with `via_person` and `via_link`), on the person's proof as for any grant, and
+    makes each owed grant the same way: a sign-in joined after a share extends it."""
+    if not auth.user_id:
+        raise HTTPException(status_code=401, detail="User identification required")
+    from mantle.core.service import NotFound
+    from mantle.services import person_share
+    try:
+        joined = await offload_sync(person_share.joined_handles, auth.user_id, person_id)
+    except (NotFound, LookupError):
+        raise HTTPException(status_code=404, detail="no such person")
+    found = person_share.signed_in(joined)
+    invitable = [{"channel": str(h["channel"]), "value": str(h["value"]), "via_link": link}
+                 for link, h in joined if h.get("verified") is not True
+                 and h.get("channel") != person_share.SIGN_IN and h.get("value") and h.get("channel")]
+    owed = await offload_sync(lambda: person_share.owed(store_db, sharer=auth.user_id,
+                                                        person_id=person_id))
+    return {"person": person_id, "grantees": [{"principal": p, "via_link": link} for link, p in found],
+            "invitable": invitable, "owed": owed}
+
+
 async def grant_issue(store_db: Database, auth: AuthContext, body: CreateGrantRequest):
     """The grant or invite `POST /grants` makes: the op its route and the `issue_grant` tool both
     call."""
@@ -1102,11 +1232,14 @@ async def grant_issue(store_db: Database, auth: AuthContext, body: CreateGrantRe
         asked = {f: bool(getattr(body, f)) for f in _INVITE_FLAGS}
         flags = asked if role is None and any(asked.values()) else None
         role, flags = _within_key(auth, store_db, role, flags)
+        # Last of the checks, so the person is asked only for what would otherwise go through.
+        await offload_sync(_require_agent_slip, store_db, auth, body)
         invite = dict(user_id=auth.user_id, resource_id=body.resource_id,
                       role=role or "viewer", flags=flags,
                       target_email=target_email, target_digest=digest,
                       max_claims=body.max_claims if body.max_claims is not None else 1,
-                      name=body.name, notes=body.notes, expires_at=body.expires_at)
+                      name=body.name, notes=body.notes, expires_at=body.expires_at,
+                      via_person=body.via_person, via_link=body.via_link)
         try:
             if _preparing.get():
                 grant, _ = await offload_sync(grant_service.invite_grant, store_db,
@@ -1127,17 +1260,9 @@ async def grant_issue(store_db: Database, auth: AuthContext, body: CreateGrantRe
         response["email_sent"] = email_sent
         return response
 
-    # Direct user->user grant: requires can_admin on the resource, and names its grantee. An
-    # artifact's grant on another is the ledger's own rule instead (`_require_artifact_grant`).
+    # A direct grant names its grantee, and is issued as every direct grant is (`issue`).
     if not (body.grantee_id or "").strip():
         raise HTTPException(status_code=400, detail="a direct grant names its grantee (grantee_id)")
-    if body.grantee_type == GrantEntity.GRANTEE_ARTIFACT:
-        await offload_sync(_require_artifact_grant, auth, body, store_db)
-    else:
-        await offload_sync(_require_admin, auth, body.resource_id, store_db)
-
-    from mantle.services import grant_service
-
     grantee_id = body.grantee_id or ""
     if body.grantee_type == GrantEntity.GRANTEE_GROUP:
         # A provider group, named within its issuer tenant: its members reach the resource while
@@ -1150,14 +1275,10 @@ async def grant_issue(store_db: Database, auth: AuthContext, body: CreateGrantRe
         grantee_id = group_claims.group_id(tenant, grantee_id.strip())
     elif body.grantee_issuer:
         grantee_id = _issued_person(body.grantee_issuer, grantee_id)
+    if (body.via_person or body.via_link) and body.grantee_type != GrantEntity.GRANTEE_INVITE:
+        await offload_sync(_require_through_person, auth, body, grantee_id)
 
     now = _now_iso()
-    # On a node that does not sign grants, a share is a request: pending here until the origin
-    # signs it (`mesh.home_lane.signed_requests`), so nobody here acts on reach it has not granted.
-    from mantle.mesh.authority import signs_elsewhere
-    state = body.state
-    if state == GrantEntity.STATE_ACTIVE and signs_elsewhere():
-        state = GrantEntity.STATE_PENDING
     grant = GrantEntity(
         id=body.grant_id or str(uuid.uuid4()),
         resource_id=body.resource_id,
@@ -1178,41 +1299,61 @@ async def grant_issue(store_db: Database, auth: AuthContext, body: CreateGrantRe
         target_entity=body.target_entity,
         target_entity_type=body.target_entity_type,
         max_claims=body.max_claims,
-        state=state,
+        state=body.state,
         name=body.name,
         notes=body.notes,
+        via_person=body.via_person,
+        via_link=body.via_link,
         granted_at=now,
         expires_at=body.expires_at,
         created_time=now,
         modified_time=now,
     )
-    # Narrowed to what the issuer holds, after the entity is built and before it is stored.
-    # `_require_admin` above answers whether this caller may manage grants here and says nothing
-    # about how much they may hand out. Without this clamp, `can_admin` mints every other right —
-    # to the caller or to anyone they name — while the invite path in this same handler refuses the
-    # identical request against the same ledger.
-    # An artifact's grant was checked above action by action against what the caller reaches
-    # (`_require_artifact_grant`); the clamp reads only grants sitting on the resource itself, so it
-    # would cut an action the caller holds through the resource's container.
-    if body.grantee_type != GrantEntity.GRANTEE_ARTIFACT:
-        grant = await offload_sync(grant_service.clamp_grant_to_issuer, store_db, grant,
-                                   auth.user_id)
-
+    with reach_journal.proof(**({"person": body.proof} if body.proof else {})):
+        grant = await offload_sync(issue, store_db, auth, grant, body)
     if _preparing.get():
         return {"grant_id": grant.id, "entry": reach_journal.grant_entry(grant)}
-    with reach_journal.proof(**({"person": body.proof} if body.proof else {})):
-        created = await offload_sync(create_grant, store_db, grant)
+    return _grant_response(grant)
 
-    # A grant nobody can see yet is a grant that does not work yet. `LightConeGrantVerifier`
-    # memoizes (requester, type, action) → authorized-contexts for its TTL, so a person refused
-    # the resource within that window stays refused after being granted it unless this cache
-    # entry is dropped. Every grant mutation in this file ends this way, including this one.
-    #
-    # Scoped to the affected principals rather than global: `principal_ids_for` names them, and
-    # clearing every entry would throw away the memoization the cache exists for.
+
+def issue(store_db: Database, auth: AuthContext, grant: GrantEntity,
+          asked: Optional[CreateGrantRequest] = None) -> GrantEntity:
+    """Issue the direct grant ``grant`` as ``auth``: the one path every direct grant takes, a
+    person's request (`grant_issue`, which passes it as ``asked``) and a sharing zone's
+    (`services.zones`, as its maker) alike.
+
+    Refused (403) unless ``auth`` administers the resource (`_require_admin`); an artifact's grant
+    on another is the ledger's own rule instead (`_require_artifact_grant`). An agent's is refused
+    without the person's slip for ``asked`` (`_require_agent_slip`). Then narrowed to what
+    ``auth`` holds there, pending on a node whose origin signs grants until the origin signs it
+    (`mesh.home_lane.signed_requests`), and written, its grantee's cached reach dropped. While a
+    grant is only prepared (`_preparing`) it is returned unwritten."""
+    if grant.grantee_type == GrantEntity.GRANTEE_ARTIFACT:
+        _require_artifact_grant(auth, grant, store_db)
+    else:
+        _require_admin(auth, grant.resource_id, store_db)
+    _require_agent_slip(store_db, auth, asked)
+
+    from mantle.mesh.authority import signs_elsewhere
+    from mantle.services import grant_service
+    if grant.state == GrantEntity.STATE_ACTIVE and signs_elsewhere():
+        grant.state = GrantEntity.STATE_PENDING
+    # `_require_admin` answers whether this caller may manage grants here and says nothing about
+    # how much they may hand out: without this clamp, `can_admin` mints every other right. An
+    # artifact's grant was checked action by action against what the caller reaches; the clamp
+    # reads only grants on the resource itself, so it would cut an action held through a container.
+    if grant.grantee_type != GrantEntity.GRANTEE_ARTIFACT:
+        grant = grant_service.clamp_grant_to_issuer(store_db, grant, auth.user_id)
+    if not grant_is_deny(grant) and not mask_of(grant):
+        raise HTTPException(status_code=403, detail="the issuer holds none of the actions asked")
+    if _preparing.get():
+        return grant
+    created = create_grant(store_db, grant)
+    # `LightConeGrantVerifier` memoizes (requester, type, action) for its TTL, so a person refused
+    # the resource within that window stays refused after being granted it unless their entry is
+    # dropped: scoped to the affected principals (`principal_ids_for`), not the whole cache.
     _invalidate_cache_for(store_db, created)
-
-    return _grant_response(created)
+    return created
 
 
 #: The actions an invite may carry, as the request's flags.
@@ -1301,7 +1442,7 @@ def _require_key_owner(grant: GrantEntity, auth: AuthContext) -> None:
 
 
 @router.post("/keys", status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(keys_are_minted_at_origin)],
+    dependencies=[Depends(keys_are_minted_at_origin), Depends(agent_slip.needed("grant key", "resource_id"))],
     responses=_errors(400, 401, 403, ok=GrantKeyCreatedResponse, ok_code=201),
 )
 async def create_grant_key_endpoint(
@@ -1416,7 +1557,7 @@ async def revoke_grant_key_endpoint(
 
 
 @router.post("/keys/{key_id}/members", status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(keys_are_minted_at_origin)],
+    dependencies=[Depends(keys_are_minted_at_origin), Depends(agent_slip.needed("grant key member", "key_id"))],
     responses=_errors(400, 401, 404, ok=GrantResponse, ok_code=201),
 )
 async def add_bundle_member_endpoint(
@@ -1549,7 +1690,8 @@ async def grant_revoke(store_db: Database, auth: AuthContext, grant_id: str,
     return {"id": grant_id, "state": "revoked"}
 
 
-@router.patch("/{grant_id}", responses=_errors(401, 403, 404, 409, ok=GrantResponse))
+@router.patch("/{grant_id}", responses=_errors(401, 403, 404, 409, ok=GrantResponse),
+              dependencies=[Depends(agent_slip.needed("change grant", "grant_id"))])
 async def change_grant_endpoint(
     grant_id: Annotated[str, Path(description=_GRANT_PARAM)],
     body: ChangeGrantRequest,
@@ -1568,6 +1710,7 @@ async def change_grant_endpoint(
 
 @router.post("/{grant_id}/resend",
     responses=_errors(401, 403, 404, 410, ok=GrantWithClaimResponse),
+    dependencies=[Depends(agent_slip.needed("resend invite", "grant_id"))],
 )
 async def resend_invite(
     grant_id: Annotated[str, Path(description=_GRANT_PARAM)],

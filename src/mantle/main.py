@@ -69,6 +69,7 @@ import os
 # same artifact.
 from datetime import datetime, timezone
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
@@ -96,6 +97,7 @@ from mantle.routers.operator_definitions_router import router as operator_defini
 from mantle.routers.mcp_router import mcp_router  # noqa: E402
 from mantle.routers.credentials_router import router as credentials_router  # noqa: E402
 from mantle.routers.device_seal_router import router as device_seal_router  # noqa: E402
+from mantle.routers.custody_router import router as custody_router  # noqa: E402
 from mantle.routers.push_router import router as push_router  # noqa: E402
 from mantle.routers.home_enrol_router import plane_router as home_plane_router  # noqa: E402
 from mantle.routers.home_enrol_router import router as home_enrol_router  # noqa: E402
@@ -496,15 +498,15 @@ async def lifespan(app: FastAPI):
     # configured in the environment the whole time. A provisioner that is never invoked fails in
     # the one way nothing reports: it logs nothing, because it does not run.
     #
-    # It self-heals rotated credentials by re-writing the values each boot, which is only true
-    # while it is actually called each boot.
+    # With it, the platform's OAuth clients, by which a person connects a source
+    # (`seed_provisioning/platform_oauth`). Both write as the operator, so on a fresh node, where the
+    # first admin is made after this start, the admin's platform seed runs them again
+    # (`seed_provisioning/operator_seeds`).
     try:
-        from mantle.services.seed_provisioning.platform_email import ensure_platform_email_sender
-        from mantle.services.system_identity import system_acting_context
-        with system_acting_context(scope="platform.email-seed"):
-            ensure_platform_email_sender(store_db)
+        from mantle.services.seed_provisioning import operator_seeds
+        operator_seeds.start(store_db)
     except Exception:
-        logger.warning("Platform email provisioning failed (non-fatal)", exc_info=True)
+        logger.warning("Platform operator seeds failed (non-fatal)", exc_info=True)
 
     # The platform's own operators: granted artifacts, one grant per operator per account
     # (`seed_provisioning/platform_operators`). Idempotent, non-fatal, every startup.
@@ -1036,6 +1038,12 @@ async def add_seal_pending(request: Request, exc: AddSealPending):
                         headers={"Retry-After": "300"})
 
 
+from mantle.core.router import key_closed as _core_key_closed  # noqa: E402
+from mantle.search.mantle.principal_custody import KeyClosed as _KeyClosed  # noqa: E402
+
+app.add_exception_handler(_KeyClosed, _core_key_closed)
+
+
 def _cors_for(request: Request) -> dict:
     """The CORS headers an allowed browser origin gets. The catch-all handler below answers from
     Starlette's outermost error middleware, outside the CORS middleware, so without these a server
@@ -1224,7 +1232,7 @@ def _is_trusted_proxy(host) -> bool:
 
 
 def _rate_limit_client(request: Request) -> str:
-    """The identity the sliding window is kept against.
+    """The address the sliding window is kept against for a request with no accepted credential.
 
     The socket peer, unless the socket peer is a configured trusted proxy — in which case the
     right-most address in `X-Forwarded-For` that is not itself a trusted proxy, which is the
@@ -1251,6 +1259,21 @@ def _rate_limit_client(request: Request) -> str:
         return candidate
     # A trusted proxy that forwarded nothing usable is still a real peer to limit.
     return peer or "unknown"
+
+
+def _rl_credential(request: Request) -> "str | None":
+    """The window key of the credential a request presents in `Authorization` (a digest of it,
+    never the credential itself), or None when it presents none.
+
+    A request is counted in its credential's window only while that window exists, and only
+    `_rate_limit` opens one, after Mantle accepted the credential. An unknown or refused
+    credential is counted against its address, so inventing tokens buys no windows.
+    """
+    _, _, credential = (request.headers.get("authorization") or "").partition(" ")
+    credential = credential.strip()
+    if not credential:
+        return None
+    return "credential:" + hashlib.sha256(credential.encode()).hexdigest()
 
 
 def _rl_evict_expired(cutoff: float) -> None:
@@ -1367,7 +1390,10 @@ async def _page_policy(request: Request, call_next):
 async def _rate_limit(request: Request, call_next):
     if _RL_MAX <= 0 or request.url.path in _RL_EXEMPT:
         return await call_next(request)
-    if not _rl_admit(_rate_limit_client(request)):
+    credential = _rl_credential(request)
+    _rl_evict_expired(time.monotonic() - _RL_WINDOW_S)
+    counted = credential if credential in _RL_HITS else _rate_limit_client(request)
+    if not _rl_admit(counted):
         # Its own CORS headers as well as the CORS middleware's, so the web app reads a 429 as a 429
         # whatever order the middlewares are in.
         return JSONResponse(
@@ -1375,7 +1401,15 @@ async def _rate_limit(request: Request, call_next):
             content={"detail": "Rate limit exceeded"},
             headers={"Retry-After": str(int(_RL_WINDOW_S)), **_cors_for(request)},
         )
-    return await call_next(request)
+    response = await call_next(request)
+    if credential:
+        if response.status_code == 401:
+            # A credential Mantle refuses is counted against its address again.
+            _RL_HITS.pop(credential, None)
+        elif counted != credential and getattr(request.state, "credential_accepted", False):
+            # Accepted: this credential's own window opens with this request.
+            _rl_admit(credential)
+    return response
 
 
 @app.middleware("http")
@@ -1462,6 +1496,7 @@ app.include_router(operator_definitions_router)
 app.include_router(mcp_router)
 app.include_router(credentials_router)
 app.include_router(device_seal_router)
+app.include_router(custody_router)
 app.include_router(push_router)
 app.include_router(home_enrol_router)
 app.include_router(home_plane_router)

@@ -106,11 +106,16 @@ WORKFLOW_KEYS = ("field", "initial", "states", "transitions", "rules", "queue", 
 #: The keys of a workflow's ``queue``: the state an item waits in, is held in, and is done in.
 QUEUE_KEYS = ("open", "held", "done")
 #: The other keys a queue may carry: ``per_holder``, the most items one holder holds at once in a
-#: collection.
-QUEUE_OPTIONS = ("per_holder",)
+#: collection; ``order`` (``{"field": F, "values": [...]}``), the context field its items are taken
+#: by, its values listed first to last; ``filter`` (``[F, ...]``), the context fields a claimer may
+#: narrow a claim by; ``lease_s``, how many seconds a claim on its items lasts from its last renewal.
+#: The ``order`` and ``filter`` fields stay unsealed, as the state field does: the store reads them.
+QUEUE_OPTIONS = ("per_holder", "order", "filter", "lease_s")
 TRANSITION_KEYS = ("from", "to", "guard", "name")
 GUARD_KEYS = ("required", "matches", "grant", "holder", "none_linked", "within",
               "content_lines", "unique")
+#: A field a queue orders or filters by: letters, digits, ``_`` and ``-``.
+FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,79}")
 #: The clock a ``within`` guard reads (a test sets its own).
 _now = time.time
 #: The most links a ``none_linked`` guard reads, and the most items of its type in its collection a
@@ -299,6 +304,18 @@ def _queue_problems(queue: Any, states: dict, transitions: list) -> List[str]:
     per = queue.get("per_holder")
     if "per_holder" in queue and (not isinstance(per, int) or isinstance(per, bool) or per < 1):
         problems.append("workflow.queue.per_holder is a whole number of at least 1")
+    order = queue.get("order")
+    if "order" in queue and not (isinstance(order, dict) and set(order) == {"field", "values"}
+                                 and _distinct(order["values"], str, bool)
+                                 and _distinct([order["field"]], str, FIELD_NAME.fullmatch)):
+        problems.append("workflow.queue.order is {field, values}: a field name and its values "
+                        "as text, first to last")
+    if "filter" in queue and not _distinct(queue["filter"], str, FIELD_NAME.fullmatch):
+        problems.append("workflow.queue.filter is a list of field names")
+    lease = queue.get("lease_s")
+    if "lease_s" in queue and (not isinstance(lease, (int, float)) or isinstance(lease, bool)
+                               or lease <= 0):
+        problems.append("workflow.queue.lease_s is a number of seconds above 0")
     for key in ("open", "held"):
         if queue.get(key) not in states:
             problems.append(f"workflow.queue.{key} is a state of the workflow")
@@ -317,6 +334,12 @@ def _queue_problems(queue: Any, states: dict, transitions: list) -> List[str]:
             problems.append(f"workflow.queue moves {frm} to {to}, so the workflow needs that "
                             "transition with no guard")
     return problems
+
+
+def _distinct(items: Any, kind: type, ok: Any) -> bool:
+    """Whether ``items`` is a non-empty list of distinct values of ``kind``, each passing ``ok``."""
+    return (isinstance(items, list) and bool(items)
+            and all(isinstance(i, kind) and ok(i) for i in items) and len(set(items)) == len(items))
 
 
 def _guard_problems(where: str, guard: Any) -> List[str]:
@@ -572,21 +595,45 @@ def _require_admin(db: Any, entity: Any, home: str) -> None:
 _STATUS_OF = {"open": "pending", "held": "claimed", "done": "done"}
 
 
-def queue_of(content_type: Any) -> Optional[Dict[str, str]]:
-    """``{"field", "open", "held"[, "done"]}`` for a type whose workflow declares a queue; None
-    for any other type."""
+def queue_of(content_type: Any) -> Optional[Dict[str, Any]]:
+    """The workflow's ``queue`` with its state ``field`` beside it (``{"field", "open", "held"[,
+    "done"]}`` and any of `QUEUE_OPTIONS`) for a type whose workflow declares a queue; None for any
+    other type."""
     flow = workflow_of(content_type)
     if not flow or not isinstance(flow.get("queue"), dict):
         return None
-    return {"field": flow["field"], **{k: v for k, v in flow["queue"].items() if k in QUEUE_KEYS}}
+    return {**flow["queue"], "field": flow["field"]}
 
 
 def per_holder(content_type: Any) -> Optional[int]:
     """The most items of ``content_type`` one holder holds at once in a collection, as its
     workflow's queue sets it; None when it sets none."""
-    flow = workflow_of(content_type)
-    queue = flow.get("queue") if flow else None
-    return queue.get("per_holder") if isinstance(queue, dict) else None
+    return (queue_of(content_type) or {}).get("per_holder")
+
+
+def lease_of(content_type: Any) -> Optional[float]:
+    """How many seconds a claim on an item of ``content_type`` lasts from its last renewal, as its
+    workflow's queue sets it (``lease_s``); None when it sets none, and the server's lease holds."""
+    return (queue_of(content_type) or {}).get("lease_s")
+
+
+def open_fields(content_type: Any) -> set:
+    """The context fields of ``content_type`` the store reads and so keeps unsealed: its queue's
+    state field, ``order`` field and ``filter`` fields; none for a type its workflow does not queue."""
+    queue = queue_of(content_type) or {}
+    order = queue.get("order") or {}
+    return {f for f in (queue.get("field"), order.get("field"), *(queue.get("filter") or ())) if f}
+
+
+def queue_rank(doc: Optional[Dict[str, Any]]) -> Optional[int]:
+    """Where a doc stands on a queue whose type names an ``order``: the count of the order's values
+    from the doc's own value to the last, so the first value ranks highest, and 0 for a value the
+    order does not list. None for a doc whose type's queue names no order."""
+    order = (queue_of(_type_of_doc(doc)) or {}).get("order") if doc else None
+    if not order:
+        return None
+    values, value = order["values"], _doc_ctx(doc)[0].get(order["field"])
+    return len(values) - values.index(value) if value in values else 0
 
 
 def _doc_ctx(doc: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:

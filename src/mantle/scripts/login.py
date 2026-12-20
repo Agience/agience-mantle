@@ -208,7 +208,8 @@ def browser_login(client, url: str, client_id: str = DEFAULT_CLIENT_ID, *,
 def current_token(url: str, client=None, *, now: Callable[[], float] = time.time,
                   home: Optional[Path] = None) -> Optional[str]:
     """An access token for the node at `url` from the kept sign-in, refreshed when it is within
-    `EARLY_S` of expiry; None when no sign-in is kept for it."""
+    `EARLY_S` of expiry; None when no sign-in is kept for it. A refresh the issuer refuses because
+    another process sharing the sign-in refreshed first takes the token that process kept."""
     path = kept_path(url, home)
     try:
         kept = json.loads(path.read_text(encoding="utf-8"))
@@ -231,6 +232,13 @@ def current_token(url: str, client=None, *, now: Callable[[], float] = time.time
             client.close()
     answer = _json(r)
     if r.status_code != 200 or not answer.get("access_token"):
+        try:
+            now_kept = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            now_kept = {}
+        if now_kept.get("refresh_token") != kept["refresh_token"] and \
+                now() < float(now_kept.get("expires_at") or 0) - EARLY_S:
+            return now_kept["access_token"]
         raise LoginError(f"{kept['issuer']} refused the refresh ({answer.get('error') or r.status_code}); "
                          f"run mantle-login again")
     answer.setdefault("refresh_token", kept["refresh_token"])

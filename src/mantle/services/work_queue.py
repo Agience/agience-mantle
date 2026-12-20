@@ -10,8 +10,10 @@ a Role artifact. A caller may take an item when it may update the collection and
 the collection, allowing update, whose `name` is that Role id. An item that names no role needs
 only the update.
 
-    claim(db, auth, collection_id)   the top pending item it may take (priority, then age, then
-                                     id), now claimed by it under a lease; None when there is none
+    claim(db, auth, collection_id, where=None)
+                                     the top pending item it may take (priority, then age, then
+                                     id), whose context holds each field of `where` at its value,
+                                     now claimed by it under a lease; None when there is none
     claim_item(db, auth, collection_id, artifact_id)
                                      that one item, now claimed by it; 409 naming the holder when
                                      another won it
@@ -38,8 +40,14 @@ transaction under the store's single writer (SQLite), so of any number of concur
 exactly one takes each item. Claims are not coordinated across nodes, and need not be: a
 collection's queue is claimed where the collection is written.
 
-A lease lasts `lease_seconds()` (the renew interval times the lease factor) from its last
-renewal. `sweep` runs on every claim and on its own loop (`run_sweep_loop`), every renew interval.
+**The order and the narrowing.** A type's workflow queue may name an `order` and a `filter`
+(`services.workflow`): its items are taken by the order's field in their context, its values first
+to last, and a claimer narrows its claim by the filter fields (`where`, for example the item's
+role). Both are read from the item; neither grants anything, so who may claim is decided as above.
+
+A lease lasts as long as the item type's queue sets (`lease_s`), else `lease_seconds()` (the renew
+interval times the lease factor), from its last renewal. `sweep` runs on every claim and on its own
+loop (`run_sweep_loop`), every renew interval.
 
 **A collection the core holds** is claimed there, by the same calls (`_on_core`): an item is a
 member whose context records `status` (and, as above, `operator`, `priority`), and each move is one
@@ -60,7 +68,7 @@ from typing import Any, Dict, List, Optional, Set
 from fastapi import HTTPException
 
 from mantle.db import doc_boundary as _boundary
-from mantle.db.vertex import PINNED_ORIGIN_PREFIX, lease_seconds, renew_seconds
+from mantle.db.vertex import PINNED_ORIGIN_PREFIX, lease_factor, lease_seconds, renew_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -147,14 +155,20 @@ def _is_member(db: Any, collection_id: str, artifact_id: str) -> bool:
 
 
 def _lease(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """An item's lease: its holder, when it began and ends, and how often to renew it, by its type's
+    queue `lease_s` (`workflow.lease_of`) or the server's lease."""
+    from mantle.services import workflow
+    own = workflow.lease_of(workflow._type_of_doc(doc))
+    lease = float(own) if own else lease_seconds()
     began = doc.get("claimed_at")
     ends = None
     try:
-        ends = (datetime.fromisoformat(str(began)) + timedelta(seconds=lease_seconds())).isoformat()
+        ends = (datetime.fromisoformat(str(began)) + timedelta(seconds=lease)).isoformat()
     except (TypeError, ValueError):
         pass
     return {"claimed_by": doc.get("claimed_by"), "claimed_at": began, "lease_ends": ends,
-            "claimed_in": doc.get("claimed_in"), "renew_every_s": renew_seconds()}
+            "claimed_in": doc.get("claimed_in"),
+            "renew_every_s": lease / lease_factor() if own else renew_seconds()}
 
 
 def _view(doc: Dict[str, Any]) -> Dict[str, Any]:
@@ -200,10 +214,22 @@ def _check(auth: Any, artifact_id: str, action: str, db: Any) -> None:
 
 def _limits() -> Dict[str, Any]:
     """The per-holder limit a claim is held to: each item type's ``per_holder`` (`workflow.per_holder`),
-    counted over the claims whose lease is still live."""
+    counted over the claims left once `sweep` has returned the lapsed ones."""
     from mantle.services import workflow
-    since = (_now() - timedelta(seconds=lease_seconds())).isoformat()
-    return {"limit_of": workflow.per_holder, "held_since": since}
+    return {"limit_of": workflow.per_holder}
+
+
+def _where(where: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The fields a claim is narrowed by, checked: each a field name (`workflow.FIELD_NAME`) and a
+    text, number or true/false value. 422 otherwise."""
+    from mantle.services.workflow import FIELD_NAME
+    where = where or {}
+    if not isinstance(where, dict) or not all(
+            isinstance(k, str) and FIELD_NAME.fullmatch(k) and isinstance(v, (str, int, float, bool))
+            for k, v in where.items()):
+        raise HTTPException(status_code=422, detail="where maps field names (letters, digits, _ "
+                                                    "and -) to a text, number or true/false")
+    return where
 
 
 def _too_many(e: Any) -> HTTPException:
@@ -213,17 +239,21 @@ def _too_many(e: Any) -> HTTPException:
         "held": e.held, "per_holder": e.limit})
 
 
-def claim(db: Any, auth: Any, collection_id: str, runtime: str = "") -> Optional[Dict[str, Any]]:
-    """Claim the top pending item of `collection_id` that `auth` may take.
+def claim(db: Any, auth: Any, collection_id: str, runtime: str = "",
+          where: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Claim the top pending item of `collection_id` that `auth` may take, among those whose context
+    holds each field of `where` at its value.
 
     Returns `{"artifact": ..., "lease": ...}`, or None when there is no item it may take. Refused
     (404, as every denial is) unless `auth` may update the collection; nothing about its items is
     read before that. 409, naming the items held, when the caller (`holder_of`) already holds as
-    many live leases in the collection as the item type's queue allows (`per_holder`)."""
+    many live leases in the collection as the item type's queue allows (`per_holder`). 422 for a
+    `where` that is not field names to values."""
     from mantle.db.vertex import HoldsTooMany
+    where = _where(where)
     core = _core_holding(collection_id)
     if core is not None:
-        return _CoreQueue(db, auth, core, runtime).claim(collection_id)
+        return _CoreQueue(db, auth, core, runtime).claim(collection_id, where=where)
     _check(auth, collection_id, "update", db)
     sweep(db)
     operators: List[Optional[str]] = sorted(roles_held(db, auth, collection_id))
@@ -232,7 +262,7 @@ def claim(db: Any, auth: Any, collection_id: str, runtime: str = "") -> Optional
     try:
         doc = _change(db, lambda: db.artifacts.claim_next(
             str(collection_id), worker_id=holder_of(auth, runtime), now_iso=now,
-            operators=operators, fields={"claimed_in": collection_id}, **_limits()))
+            operators=operators, fields={"claimed_in": collection_id}, where=where, **_limits()))
     except HoldsTooMany as e:
         raise _too_many(e) from None
     if doc is None:
@@ -435,9 +465,11 @@ class _CoreQueue:
             return not (ctx.get("next_retry_at") and str(ctx["next_retry_at"]) > now)
         return ctx.get("status") == "claimed" and str(_lease(ctx).get("lease_ends") or now) < now
 
-    def claim(self, collection_id: str, item_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """The top item the caller may take (or `item_id` alone), claimed; None when none is open.
-        404 unless the caller may update the collection; 409 when `item_id` may not be taken."""
+    def claim(self, collection_id: str, item_id: Optional[str] = None,
+              where: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        """The top item the caller may take (or `item_id` alone) whose context holds each field of
+        `where` at its value, claimed; None when none is open. 404 unless the caller may update
+        the collection; 409 when `item_id` may not be taken."""
         from mantle.core.service import NotFound, Stale
         if not self.session.reach.can(str(collection_id), "update"):
             raise HTTPException(status_code=404, detail="Not found")
@@ -448,7 +480,8 @@ class _CoreQueue:
         while True:
             page = self.session.list(str(collection_id), after=after or "", limit=1000)
             items += [i for i in page["items"] if isinstance(i.get("context"), dict)
-                      and "status" in i["context"] and (item_id is None or i["id"] == item_id)]
+                      and "status" in i["context"] and (item_id is None or i["id"] == item_id)
+                      and all(i["context"].get(k) == v for k, v in (where or {}).items())]
             if not page.get("next"):
                 break
             after = page["next"]

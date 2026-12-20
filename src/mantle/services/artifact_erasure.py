@@ -252,6 +252,9 @@ def erase_artifact(db: Any, artifact_id: str, *, collection_id: Optional[str] = 
     others_live = [r for r in rows
                    if r.get("id") != artifact_id and state_of(r) != "archived"]
     doomed = [r for r in rows if r.get("id") == artifact_id] if others_live or tomb_at else rows
+    from mantle.services import zones
+    if not others_live and any(r.get("content_type") == zones.ZONE for r in rows):
+        zones.dropped(db, root, by="zone-deleted")       # what came only through the zone goes with it
 
     # Read everything the rows say before they go.
     column_refs: Set[str] = set()

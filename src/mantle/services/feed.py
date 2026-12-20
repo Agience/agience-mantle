@@ -18,7 +18,7 @@ short page and a cursor to go on from, never a scan of the store.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from mantle.db import access
 
@@ -90,3 +90,40 @@ def page(store, principal: Optional[str], *, cursor: Optional[Dict[str, int]] = 
         more = more or (left and low > 1)
     items = [{"id": h["id"], "why": h["why"]} for h in hits]
     return {"items": items, "cursor": nxt, "more": more}
+
+
+#: The named link from an agent's output to the prompt that asked for it.
+PROMPTED_BY = "prompted-by"
+
+
+def maker(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Who made ``row``, from its server-kept provenance: ``{"kind": "person"|"agent", "person",
+    "agent", "slip"}``. A write by an agent names the agent and the person it acts for (`minted`
+    on a store row, `writer` on a core node); any other write is the person's own."""
+    from mantle.services.needs import _object
+    ctx = _object(row.get("context"))
+    minted, writer = _object(ctx.get("minted")), _object(ctx.get("writer"))
+    person = str(minted.get("principal_id") or row.get("created_by") or "")
+    agent = str(minted.get("actor") or writer.get("client") or "")
+    if not agent or agent == person:
+        return {"kind": "person", "person": person}
+    return {"kind": "agent", "person": person, "agent": agent,
+            **({"slip": str(minted["slip"])} if minted.get("slip") else {})}
+
+
+def rank(items: List[Dict[str, Any]], distance: Callable[[str], Optional[int]],
+         prompt_of: Callable[[Dict[str, Any]], Optional[str]]) -> List[Dict[str, Any]]:
+    """The page as the reader reads it (design/feed.md, "Who wrote it, and how far you trust them"):
+    each item given its ``maker``, the reader's trust ``distance`` to the person it was made by or
+    for (0 the reader, 1, 2, or None unknown) and its ``prompt`` when one asked for it; then Needs
+    you before For you, and within each band a known maker before an unknown one, newest first.
+    Nothing here reads engagement, and a vouch changes the order only, never what is in the page."""
+    for item in items:
+        made = item["maker"] = maker(item)
+        item["distance"] = distance(made["person"]) if made["person"] else None
+        prompt = prompt_of(item)
+        if prompt:
+            item["prompt"] = prompt
+    items.sort(key=lambda d: str(d.get("modified_time") or d.get("created_time") or ""), reverse=True)
+    items.sort(key=lambda d: (not d.get("needs"), d["distance"] is None))
+    return items

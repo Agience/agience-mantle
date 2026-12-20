@@ -33,6 +33,7 @@ from typing import AbstractSet, Iterable, List, Optional, Set
 
 from . import cell as cell_mod
 from .oracle import KeyRequest, OracleService
+from .sse.keys import each_version
 from .stores import CellStore
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,21 @@ RECORD_LABEL = "~artifact-cells~"
 # The record id of the collection's marker: every artifact indexed here has a record.
 COLLECTION_MARKER = "collection"
 
+
+
+def open_cell(oracle, principal_id: str, collection_id: str, cluster_id: str,
+              request: KeyRequest, blob: bytes) -> List[dict]:
+    """A cell's chunk records, under the version of the collection's key it was written with,
+    tried newest first (`each_version`); a cell written again is written under the newest."""
+    aad = cell_mod.cell_aad(collection_id, cluster_id)
+    refused = None
+    for key in each_version(oracle, collection_id, lambda **v: oracle.derive_cell_key(
+            principal_id, collection_id, cluster_id, request, **v)):
+        try:
+            return cell_mod.unpack_cell(blob, key, collection_id=aad)
+        except cell_mod.CellTampered as exc:
+            refused = refused or exc
+    raise refused
 
 class MantleIndexer:
     """Commit-path indexer for MANTLE encrypted search."""
@@ -159,7 +175,8 @@ class MantleIndexer:
         with _atomic_slot_writes(self._cells, principal_id):
             existing_blob = self._cells.get(principal_id, collection_id, cluster_id)
             existing_chunks = (
-                cell_mod.unpack_cell(existing_blob, key, collection_id=aad) if existing_blob else []
+                open_cell(self._oracle, principal_id, collection_id, cluster_id, request,
+                          existing_blob) if existing_blob else []
             )
             held = {str(c.get("artifact_id")) for c in existing_chunks}
             for record in records:
@@ -213,7 +230,8 @@ class MantleIndexer:
                     principal_id, collection_id, cluster_id, request
                 )
                 aad = cell_mod.cell_aad(collection_id, cluster_id)
-                chunks = cell_mod.unpack_cell(blob, key, collection_id=aad)
+                chunks = open_cell(self._oracle, principal_id, collection_id, cluster_id,
+                                   request, blob)
                 before = len(chunks)
                 if scanned and any(c.get("artifact_id") == artifact_id for c in chunks):
                     found.add(cluster_id)
@@ -391,11 +409,7 @@ class MantleIndexer:
         blob = self._cells.get(principal_id, collection_id, cluster_id)
         if blob is None:
             return []
-        key = self._oracle.derive_cell_key(
-            principal_id, collection_id, cluster_id, request
-        )
-        aad = cell_mod.cell_aad(collection_id, cluster_id)
-        return cell_mod.unpack_cell(blob, key, collection_id=aad)
+        return open_cell(self._oracle, principal_id, collection_id, cluster_id, request, blob)
 
     def collection_chunks(
         self, principal_id: str, collection_id: str,

@@ -590,8 +590,12 @@ def put_bytes_encrypted(content_key: str, data: bytes, content_type: str,
     callback is advisory bookkeeping over a write that has already succeeded, so it is never
     allowed to turn that success into a failure; omitting it changes nothing.
 
-    Raises `ContentStoreUnavailable` when neither tier could take the bytes.
+    Raises `ContentStoreUnavailable` when neither tier could take the bytes, and `ValueError` for a
+    credential's, whose secret is stored only sealed to its personas (`doc_boundary.is_credential`).
     """
+    from mantle.db import doc_boundary
+    if doc_boundary.is_credential_type(content_type):
+        raise ValueError(f"{content_key!r} is a credential's; its secret has no stored bytes")
     body = data
     if owner_id:
         try:

@@ -2,8 +2,8 @@
   "version": 1,
   "disable_existing_loggers": false,
   "filters": {
-    "redact_access_query": {
-      "()": "mantle.system.logging_utils.RedactAccessQueryFilter"
+    "redact_access": {
+      "()": "mantle.system.logging_utils.RedactAccessFilter"
     }
   },
   "formatters": {
@@ -22,13 +22,13 @@
     "default": {
       "class": "logging.StreamHandler",
       "formatter": "default",
-      "filters": ["redact_access_query"],
+      "filters": ["redact_access"],
       "stream": "ext://sys.stdout"
     },
     "access": {
       "class": "logging.StreamHandler",
       "formatter": "access",
-      "filters": ["redact_access_query"],
+      "filters": ["redact_access"],
       "stream": "ext://sys.stdout"
     }
   },

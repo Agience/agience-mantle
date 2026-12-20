@@ -56,11 +56,13 @@ async def test_an_operators_failure_is_reported_and_the_seed_still_answers(monke
     def boom(db):
         raise RuntimeError("no key")
     monkeypatch.setattr(P, "ensure_platform_operators", boom)
+    import mantle.services.seed_provisioning.operator_seeds as OS
+    monkeypatch.setattr(OS, "on_request", lambda db: [])
     import mantle.db.backend as B0
     monkeypatch.setattr(B0, "get_artifact", lambda db, i: None)
     out = await _applied(S, tmp_path)
     assert out.applied and out.errors == ["platform operators: RuntimeError: no key"]
-    assert out.summary.endswith("| operators: not provisioned | errors 1 in all"), out.summary
+    assert out.summary.endswith("| operators: not provisioned | platform secrets: sealed and recorded | errors 1 in all"), out.summary
 
     # The call that creates the operators grants them to every account, once.
     import mantle.db.backend as B
@@ -73,11 +75,11 @@ async def test_an_operators_failure_is_reported_and_the_seed_still_answers(monke
                         lambda db: granted.append(1) or {"accounts": 2, "granted": 2})
     monkeypatch.setattr(B, "get_artifact", lambda db, i: None)
     out = await _applied(S, tmp_path)
-    assert out.errors == [] and out.summary.endswith("| operators granted 2 of 2")
+    assert out.errors == [] and out.summary.endswith("| operators granted 2 of 2 | platform secrets: sealed and recorded")
     # A later call converges them and grants nothing: a withheld grant stays withheld (review).
     monkeypatch.setattr(B, "get_artifact", lambda db, i: object())
     out = await _applied(S, tmp_path)
-    assert out.errors == [] and out.summary.endswith("| operators converged") and granted == [1]
+    assert out.errors == [] and out.summary.endswith("| operators converged | platform secrets: sealed and recorded") and granted == [1]
 
 
 async def test_one_call_repeats_the_seed_while_each_pass_clears_errors(monkeypatch, tmp_path):

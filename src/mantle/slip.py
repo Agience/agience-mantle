@@ -178,7 +178,15 @@ def attach(slip: Dict, credential_id: str, authenticator_data: str, client_data_
 
 
 def _verify_webauthn(slip: Dict, key, rp_id: str) -> None:
-    a = (slip.get("sig") or {}).get("webauthn") or {}
+    assertion_verifies((slip.get("sig") or {}).get("webauthn") or {}, challenge(slip), key, rp_id,
+                       str(slip.get("grantor")))
+
+
+def assertion_verifies(a: Dict, expected: str, key, rp_id: str, who: str) -> None:
+    """A person's passkey assertion ``a`` (``{"credential_id", "authenticator_data",
+    "client_data_json", "signature"}``, each base64url) signs the challenge ``expected`` for
+    ``rp_id``, with the person present and verified, by ``key`` (``who``'s passkey). Else
+    `SlipRefused`. A slip and any other statement a person signs (a vouch) are checked by it."""
     try:
         auth = _unb64url(a["authenticator_data"])
         client = _unb64url(a["client_data_json"])
@@ -186,7 +194,7 @@ def _verify_webauthn(slip: Dict, key, rp_id: str) -> None:
         data = json.loads(client.decode("utf-8"))
     except (KeyError, ValueError, TypeError) as e:
         raise SlipRefused("a slip's assertion does not read") from e
-    if data.get("type") != "webauthn.get" or data.get("challenge") != challenge(slip):
+    if data.get("type") != "webauthn.get" or data.get("challenge") != expected:
         raise SlipRefused("a slip's assertion is not for this slip")
     if len(auth) < 37 or auth[:32] != hashlib.sha256(rp_id.encode("utf-8")).digest():
         raise SlipRefused(f"a slip's assertion is not for {rp_id}")
@@ -199,7 +207,7 @@ def _verify_webauthn(slip: Dict, key, rp_id: str) -> None:
         else:
             key.verify(sig, signed)
     except (InvalidSignature, ValueError, TypeError) as e:
-        raise SlipRefused(f"a slip does not verify as {slip.get('grantor')!r}'s passkey") from e
+        raise SlipRefused(f"a slip does not verify as {who!r}'s passkey") from e
 
 
 def sign(slip: Dict, key: Ed25519PrivateKey) -> Dict:
@@ -319,12 +327,13 @@ def verify(chain: Sequence[Dict], public_key_of: Callable[[str, Optional[str]], 
 def allows(chain: Sequence[Dict], public_key_of: Callable[[str, Optional[str]], object], rp_id: str, who: str,
            action: str, on: str, now: Optional[datetime] = None, *, request: Optional[Dict] = None,
            revokes: Iterable[Dict] = ()) -> bool:
-    """Whether ``chain`` lets ``who`` do ``action`` on ``on`` now, for ``request`` (`does`) when the
-    slip names one, with none of it ended by a revoke in ``revokes``."""
+    """Whether ``chain`` lets ``who`` do ``action`` on ``on`` now, with none of it ended by a revoke in
+    ``revokes``. Asked for a ``request`` (`does`), only a slip that names that request permits it;
+    a slip that names one permits nothing else."""
     try:
         last = verify(chain, public_key_of, rp_id, now, revokes)
     except SlipRefused:
         return False
-    if last.get("does") is not None and last["does"] != request:
+    if (request is not None or last.get("does") is not None) and last.get("does") != request:
         return False
     return last["grantee"] == who and last["on"] == on and action in last["actions"]

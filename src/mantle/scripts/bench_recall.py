@@ -145,12 +145,14 @@ def _root() -> Path:
 
 
 def _commit() -> str:
+    """The checkout's commit, marked -dirty when src has changes; empty outside a checkout."""
     root = _root()
-    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True,
-                         check=True).stdout.strip()
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True)
+    if sha.returncode:
+        return ""
     dirty = subprocess.run(["git", "status", "--porcelain", "--", "src"], cwd=root,
-                           capture_output=True, text=True, check=True).stdout.strip()
-    return sha + ("-dirty" if dirty else "")
+                           capture_output=True, text=True).stdout.strip()
+    return sha.stdout.strip() + ("-dirty" if dirty else "")
 
 
 def _corpus(root: Path, limit: int) -> list:

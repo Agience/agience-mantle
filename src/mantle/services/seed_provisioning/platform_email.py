@@ -28,13 +28,14 @@ the caller. There is NO token-minting op on any user-facing artifact (the banned
 ``invoke → provide_access_token`` is not used).
 
 All artifacts are created_by + granted to the platform operator. Deterministic ids (uuid5
-by slug) so the graph is stable and re-runs are idempotent. The credential VALUE is
-re-injected from env on every run so rotated creds self-heal; structure is created once.
+by slug) so the graph is stable and re-runs are idempotent. Structure is created once.
 Types stay declarative; this provisions the one platform instance.
 
-Idempotent, non-fatal, runs every startup. No-op until the operator is designated
-and ``EMAIL_PROVIDER=gmail`` with creds is configured. Rotate creds by updating
-the env and restarting (the value is re-written each boot).
+Idempotent, non-fatal; runs at startup and on the admin's platform seed. No-op until the
+operator is designated and ``EMAIL_PROVIDER=gmail`` with creds is configured. Rotate creds by
+updating the env and running the platform seed as the admin: a secret sealed again has new
+digests, which Origin holds only once the admin's seed records them (`record_seals`), so a
+startup run keeps the sealed copy Origin knows.
 """
 from __future__ import annotations
 
@@ -53,7 +54,6 @@ from mantle.db.backend import (
     upsert_user_collection_grant as db_upsert_user_collection_grant,
 )
 from mantle.entities.artifact import Artifact as ArtifactEntity
-from mantle.services.acting_principal import acting_as
 from mantle.services import mint_context as _mc
 from mantle.services.bootstrap_types import CREDENTIAL_CONTENT_TYPE
 from mantle.services.platform_topology import register_id
@@ -98,6 +98,11 @@ def _ensure_artifact(
     "agnostic to what exists"). Returns True if it already existed."""
     now = datetime.now(timezone.utc).isoformat()
     ctx_json = json.dumps(context, separators=(",", ":"))
+    # A credential's secret is sealed to the personas that use it and stored nowhere else
+    # (`doc_boundary.is_credential`), for the endpoints its context names.
+    from mantle.services.workspace_service import _persona_sealed, credential_endpoints
+    endpoints = credential_endpoints(content_type, context)
+    sealed = _persona_sealed(content_type, artifact_id, content, endpoints)
     existing = db_get_artifact(db, artifact_id)
     if existing is not None:
         # Reconcile content/context/labels to current; preserve identity + provenance. The
@@ -105,6 +110,11 @@ def _ensure_artifact(
         # (`mint_context.with_client_keys`).
         existing.context = _mc.with_client_keys(getattr(existing, "context", None), context)
         existing.content = content
+        # A copy sealed again has new digests, and a use verdict needs Origin to hold them, which it
+        # does only once they are recorded on a credential (`record_seals`): a run with none keeps the
+        # copy Origin knows, and the operator's own seed run seals the current value again.
+        if endpoints is not None and (carries_credential() or not getattr(existing, "persona_sealed", None)):
+            existing.persona_sealed, existing.credential_endpoints = sealed, endpoints
         existing.name = name
         existing.description = description
         existing.modified_by = owner
@@ -119,8 +129,83 @@ def _ensure_artifact(
         content_type=content_type,
         name=name, description=description,
         created_by=owner, created_time=now,
+        persona_sealed=sealed, credential_endpoints=endpoints,
     ))
     return False
+
+
+def as_operator(operator: str):
+    """Act as the operator for a seed's writes. When the operator is already acting, on their own
+    request through the admin seed route, keep that principal and the credential it carries: under
+    custody a bare principal of the same id is given no key, and the seals are recorded on it."""
+    from contextlib import nullcontext
+
+    from mantle.services.acting_principal import acting_as, current_acting_principal
+
+    current = current_acting_principal()
+    if (current is not None and str(getattr(current, "principal_id", "")) == str(operator)
+            and getattr(current, "principal_type", "") == "user"):
+        return nullcontext()
+    return acting_as(operator, principal_type="user", scope="platform.operators-provisioning")
+
+
+def carries_credential() -> bool:
+    """The acting principal carries a credential of its own that Origin can verify."""
+    from mantle.services.acting_principal import current_acting_principal
+    return getattr(current_acting_principal(), "credential", None) is not None
+
+
+def record_seals(db: Database, ids) -> list:
+    """Record at Origin, on the acting credential, the digests of the sealed copies of each
+    credential in `ids` that exists: a use verdict needs them. The ids not recorded; none on a store
+    with no Origin, which gives no verdict to need them."""
+    from mantle.services.credential_sealing import _seal_custodian, record_at_origin
+
+    if _seal_custodian() is None:
+        return []
+    missing = []
+    for cid in ids:
+        art = db_get_artifact(db, cid)
+        if art is not None and not record_at_origin(cid, getattr(art, "persona_sealed", None),
+                                                    getattr(art, "credential_endpoints", None)):
+            missing.append(cid)
+    return missing
+
+
+def persona_principal() -> str:
+    """The principal of the persona that uses an authorizer's secrets (`type_offers.secrets_used_by`),
+    "" when no type names one. The release of a secret to it takes its own Read on the credential
+    (`artifacts_router.use_credential`); Read opens nothing, since a credential's value is stored
+    nowhere but sealed to the persona's own key."""
+    from mantle.services.dependencies import _SERVER_PREFIX
+    from mantle.services.type_offers import secrets_used_by
+    persona = secrets_used_by(_AUTHORIZER_CT)
+    return _SERVER_PREFIX + persona if persona else ""
+
+
+def ask_for_read(db: Database, persona: str, resource: str, operator: str, name: str) -> None:
+    """A persona's own Read on a credential, which its release to the persona takes; it opens
+    nothing. A grant to a persona is made by an Admin in their Origin session, so a seed asks for
+    it as one grant request (`grant_requests_router`), which the operator approves. Nothing is
+    asked while the persona holds that Read or a request for it waits."""
+    from datetime import datetime, timezone
+    import uuid
+
+    from mantle.db.backend import create_grant
+    from mantle.db.lattice_api import get_grants_for_collection
+    from mantle.entities.grant import Grant
+
+    if any(g.grantee_id == persona and g.grantee_type == Grant.GRANTEE_USER and g.can_read
+           and g.state in (Grant.STATE_ACTIVE, Grant.STATE_REQUESTED)
+           for g in get_grants_for_collection(db, resource)):
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    create_grant(db, Grant(
+        id=str(uuid.uuid4()), resource_id=resource, grantee_type=Grant.GRANTEE_USER,
+        grantee_id=persona, granted_by=operator, effect=Grant.EFFECT_ALLOW,
+        state=Grant.STATE_REQUESTED, can_read=True, name=name,
+        notes="Read on this credential, which its release to the persona takes; it opens "
+              "nothing.", created_time=now, modified_time=now))
 
 
 def _credential_content(value: str) -> str:
@@ -181,7 +266,7 @@ def ensure_platform_email_sender(db: Database) -> bool:
     # anyone else here would be asking for a key nobody has yet issued a grant for. The id
     # is resolved server-side by `_operator_id`, never supplied by a caller.
     try:
-        with acting_as(operator, principal_type="user", scope="platform.email-provisioning"):
+        with as_operator(operator):
             _provision(db, operator, op_id, authz_id, cs_id, rt_id,
                        coll_id=coll_id, client_id=client_id, client_secret=client_secret,
                        refresh_token=refresh_token, sender=sender)
@@ -207,15 +292,15 @@ def _provision(
             context={"content_type": COLLECTION_CT, "title": "Platform Email credentials"},
             content="", owner=operator,
         )
-    # 1. Credential artifacts. The value IS the content, so the envelope encrypts it
-    #    at rest; it is re-written every run so rotated creds self-heal. `context` is
-    #    plaintext and carries only what is safe to read without the grant.
+    # 1. Credential artifacts. The value is sealed to the personas that use it, for Google's token
+    #    endpoint, and stored nowhere else; the admin's platform seed seals it again, so a
+    #    rotated one is taken up there. `context` carries only what is safe to read without the grant.
     _ensure_artifact(
         db, cs_id, content_type=_CREDENTIAL_CT, name="Platform Email — Gmail client secret",
         description="OAuth2 client secret for the platform Gmail sender.",
         context={"content_type": _CREDENTIAL_CT, "kind": "oauth_client_secret",
                  "provider": "google", "label": "Platform Email — Gmail client secret",
-                 "is_default": True},
+                 "is_default": True, "allowed_endpoints": [_GMAIL_TOKEN_ENDPOINT]},
         content=_credential_content(client_secret), owner=operator,
     )
     _ensure_artifact(
@@ -223,7 +308,7 @@ def _provision(
         description="OAuth2 refresh token for the platform Gmail sender.",
         context={"content_type": _CREDENTIAL_CT, "kind": "oauth_refresh_token",
                  "provider": "google", "label": "Platform Email — Gmail refresh token",
-                 "is_default": True},
+                 "is_default": True, "allowed_endpoints": [_GMAIL_TOKEN_ENDPOINT]},
         content=_credential_content(refresh_token), owner=operator,
     )
 
@@ -295,15 +380,22 @@ def _provision(
     if system_principal:
         grantees.append(system_principal)
         register_id("platform-system-principal", system_principal)
+    persona = persona_principal()
+    if persona:
+        grantees.append(persona)
 
     # The system principal USES the credentials and never reads them: `invoke` on the authorizer
     # and its two credentials, `read` only on the authorizer (its settings are not secret). The
     # secrets reach Iris sealed to Iris's own key (`POST /artifacts/{id}/use`), in clear only at
     # the send. 2026-10-19: it held `read` on both credentials, which handed the secrets to anyone
     # acting as it.
+    # Iris's own principal holds Read on the two credentials and nothing else: the release of a
+    # secret to Iris takes it, and it opens nothing. The seed asks for it (`ask_for_read`).
     def flags(grantee: str, resource: str) -> tuple[bool, bool]:
         if grantee == operator:
             return True, True
+        if grantee == persona:
+            return resource in (cs_id, rt_id), False
         if resource == coll_id:
             return False, False
         return resource in (op_id, authz_id), True
@@ -316,11 +408,16 @@ def _provision(
     for grantee in grantees:
         for resource in resources:
             read, invoke = flags(grantee, resource)
+            if grantee == persona:
+                if read:
+                    ask_for_read(db, persona, resource, operator, "Platform email sender")
+                continue
             db_upsert_user_collection_grant(
                 db, user_id=grantee, collection_id=resource, granted_by=operator,
                 can_read=read, can_invoke=invoke,
-                # The operator rotates the secrets (from the environment, each start), so their
-                # record of the seals stands only while they may Update them (review 26, M1).
+                # The operator rotates the secrets (from the environment, on their platform
+                # seed), so their record of the seals stands only while they may Update them
+                # (review 26, M1).
                 can_update=(grantee == operator),
                 # ⛔ THE OPERATOR NEEDS `can_admin` OR THIS GRAPH CAN NEVER BE CHANGED.
                 #
@@ -346,7 +443,7 @@ def _provision(
 
 def platform_mail_ids() -> dict:
     """The platform mail authorizer and its two credentials, by their derived ids; {} when the
-    instance namespace is unavailable. What a `platform.email.send` token may reach."""
+    instance namespace is unavailable. What a `platform.credential.use` token may reach, with the platform OAuth clients."""
     ns = get_instance_namespace()
     if not ns:
         return {}

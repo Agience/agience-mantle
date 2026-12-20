@@ -149,6 +149,12 @@ WRITE_SITES: dict[tuple[str, str], tuple[str, str]] = {
         OFF_FEED, "the grant and containment planes: applies the operator's revocations and "
                   "edge removals from Origin's ledger, which grant_service's vocabulary does not "
                   "announce either."),
+    ("services/authority_ledger.py", "_apply_job_grant"): (
+        OFF_FEED, "a job grant as Origin's ledger records it, and the job's key it takes when the "
+                  "grant ends (architecture §61). Authority and key material, never content."),
+    ("search/mantle/principal_custody.py", "approve_job"): (
+        OFF_FEED, "a job's custody public key and its key sealed to the device (architecture §61). "
+                  "Key material, never content: the feed names no key row."),
     ("services/authority_ledger.py", "_apply_session"): (
         OFF_FEED, "the grant and containment planes: applies the authority changes people made in "
                   "their Origin sessions, from Origin's ledger (review 12)."),
@@ -161,6 +167,15 @@ WRITE_SITES: dict[tuple[str, str], tuple[str, str]] = {
     ("search/mantle/oracle.py", "put"): (
         OFF_FEED, "encrypted-search cell writes. Derived from artifacts already on the feed; "
                   "announcing the derivation as well would double every indexed change."),
+    ("search/mantle/principal_custody.py", "_write"): (
+        OFF_FEED, "a principal's master key, wrapped under their own secrets (architecture §61). "
+                  "Key material, never content: the feed names no key row."),
+    ("search/mantle/principal_custody.py", "open_token"): (
+        OFF_FEED, "an agent Key's custody public key and the bounds it acts within (architecture "
+                  "§61). Key material, never content: the feed names no key row."),
+    ("search/mantle/principal_custody.py", "_write_collection"): (
+        OFF_FEED, "a collection key, sealed to each principal it reaches (architecture §61). "
+                  "Key material, never content: the feed names no key row."),
     ("search/mantle/threshold_custody.py", "_split_whole"): (
         OFF_FEED, "replaces a whole master-key row with this node's share of it, on its owner's "
                   "call (review 25). Key material, never content: the feed names no key row."),
@@ -225,6 +240,12 @@ WRITE_SITES: dict[tuple[str, str], tuple[str, str]] = {
     ("services/workflow.py", "notify"): (
         BOUNDARY, "a workflow notify rule's notice, made in the Inbox of the person it tells on "
                   "the store path. Emits artifact.created for the notice."),
+    ("services/agent_slip.py", "request"): (
+        BOUNDARY, "the unsigned permission slip an agent's share or send asks for, made in the "
+                  "Inbox of the person who signs it. Emits artifact.created for the slip."),
+    ("services/agent_slip.py", "_use"): (
+        BOUNDARY, "one use of a person's slip, counted on the Inbox request it answers. Emits "
+                  "artifact.updated for the request."),
     ("services/schedules.py", "record"): (
         BOUNDARY, "a schedule's firing: the work item it creates in the schedule's collection and "
                   "the schedule's own last_fired_at and count. Emits artifact.created for the item "
@@ -263,6 +284,10 @@ WRITE_SITES: dict[tuple[str, str], tuple[str, str]] = {
         OFF_FEED, "KEK rotation, a cutover migration: it rewrites only the stored form of key rows, "
                   "node-sealed fields and secret settings (wrapped under the old KEK to the new). "
                   "No reader sees a different artifact, so there is nothing to announce."),
+    ("system/drop_credential_bodies.py", "drop_credential_bodies"): (
+        OFF_FEED, "a release migration that removes the stored body of a credential, which no "
+                  "reader is served (`doc_boundary.is_credential`). Every reader sees the same "
+                  "artifact before and after, so there is nothing to announce."),
     ("system/seal_titles.py", "seal_stored_titles"): (
         OFF_FEED, "title sealing, a release migration: it rewrites only the stored form of a title "
                   "(plain to sealed) on rows as they are. No reader sees a different artifact, and "
@@ -662,7 +687,7 @@ def content_key(monkeypatch):
     # Collection-scoped content is keyed under the collection's own key; stubbed the same way.
     monkeypatch.setattr(
         content_crypto, "_default_collection_key",
-        lambda principal_id, collection_id, *, may_create=False, creator_id=None: b"\x02" * 32,
+        lambda *_a, **_k: (b"\x02" * 32, 1),
     )
 
 

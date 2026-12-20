@@ -82,6 +82,16 @@ class Tampered(SealError):
     """A version whose signature does not verify, or that does not name its parent."""
 
 
+#: The node's own principal: the owner of its shard root (`shard.PRINCIPAL`).
+NODE_PRINCIPAL = "core"
+
+
+def principal_only() -> bool:
+    """Whether people's keys are in their own custody (`MANTLE_MASTER_KEY_CUSTODY=principal`), so
+    nothing of theirs is sealed or indexed under the node's `core.key`."""
+    return (os.getenv("MANTLE_MASTER_KEY_CUSTODY") or "").strip().lower() == "principal"
+
+
 def read_secret(keys_dir: str) -> bytes:
     """The custodian's secret, through the node's key provider."""
     from mantle.key_provider import key_ref
@@ -109,7 +119,11 @@ class Seal:
     from it, and a writer whose key it holds signs with a key derived from it, so another node
     holding a custody of the same person opens and verifies what this one wrote. Without them, or
     for a person the node holds no key of, the node's `core.key` serves, as it does for every
-    blob that starts `MAGIC` and every record that is not `KEYED`."""
+    blob that starts `MAGIC` and every record that is not `KEYED`.
+
+    Under principal custody (`principal_only`) a person's root is sealed under their own key or
+    not at all: with it closed, a seal raises `KeyClosed`, and only the node's own roots (owned by
+    `shard.PRINCIPAL`) are sealed under `core.key`. Blobs sealed under it before still open."""
 
     def __init__(self, secret: Callable[[], bytes], keyring: Any = None,
                  owner: Optional[Callable[[str], Optional[str]]] = None) -> None:
@@ -122,6 +136,7 @@ class Seal:
         self._person_keys: Dict[str, Optional[AESGCM]] = {}
         self._signers: Dict[str, Ed25519PrivateKey] = {}
         self._person_signers: Dict[str, Ed25519PrivateKey] = {}
+        self.strict = principal_only()
 
     def master(self, principal: Optional[str]) -> Optional[bytes]:
         """``principal``'s master key, where this node holds a custody of it."""
@@ -264,6 +279,11 @@ class Seal:
         person = self._person_key(root_id)
         if person is not None:
             return PERSON + nonce + person.encrypt(nonce, body, aad)
+        owner = self._owner(root_id) if self._owner is not None else None
+        if self.strict and owner != NODE_PRINCIPAL:
+            from mantle.search.mantle.principal_custody import KeyClosed
+            raise KeyClosed("%r's records seal only under their own key, open while they are here"
+                            % (owner or root_id))
         return MAGIC + nonce + self._key(root_id).encrypt(nonce, body, aad)
 
     @staticmethod
@@ -287,5 +307,5 @@ class Seal:
             raise SealError(f"the blob does not open for {node_id!r}") from e
 
 
-__all__ = ["KEYED", "KEY_NAME", "MAGIC", "PERSON", "SIGNED", "Seal", "SealError", "Tampered", "digest",
+__all__ = ["KEYED", "KEY_NAME", "MAGIC", "NODE_PRINCIPAL", "PERSON", "principal_only", "SIGNED", "Seal", "SealError", "Tampered", "digest",
            "make_secret", "read_secret"]

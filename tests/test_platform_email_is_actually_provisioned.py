@@ -20,15 +20,17 @@ import ast
 import pathlib
 
 MAIN = pathlib.Path(__file__).resolve().parents[1] / "src" / "mantle" / "main.py"
+#: Startup runs the seeds that write as the operator from here (`operator_seeds.start`).
+SEEDS = MAIN.parent / "services" / "seed_provisioning" / "operator_seeds.py"
 
 
-def _called_names() -> set[str]:
+def _called_names(path: pathlib.Path = MAIN) -> set[str]:
     """Every function name called anywhere in `main.py`, read from the source.
 
     Parsed rather than imported: importing `mantle.main` runs module-level work and needs the
     whole service environment, which a unit test should not require to answer "is this called".
     """
-    tree = ast.parse(MAIN.read_text(encoding="utf-8-sig"))
+    tree = ast.parse(path.read_text(encoding="utf-8-sig"))
     out: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -49,8 +51,10 @@ def test_the_parse_is_not_vacuous():
 
 
 def test_the_email_provisioner_is_called_at_startup():
-    """⛔ THE REGRESSION. Defined, documented, and invoked by nothing."""
-    assert "ensure_platform_email_sender" in _called_names(), (
+    """⛔ THE REGRESSION. Defined, documented, and invoked by nothing. Startup runs the operator
+    seeds, and they name the email provisioner among them."""
+    assert "start" in _called_names() and "operator_seeds" in MAIN.read_text(encoding="utf-8-sig")
+    assert "ensure_platform_email_sender" in SEEDS.read_text(encoding="utf-8-sig"), (
         "mantle.main never calls ensure_platform_email_sender, so the platform email "
         "operator/authorizer/credential graph is never created and iris:send_email has no "
         "authorizer to resolve"
@@ -61,10 +65,10 @@ def test_it_runs_under_a_system_acting_context():
     """It writes artifacts through the ordinary path, which needs an identity to get a content
     key. Startup has no request context, so the call must be inside `system_acting_context` —
     the same requirement the issuer seed beside it has."""
-    src = MAIN.read_text(encoding="utf-8-sig")
-    i = src.index("ensure_platform_email_sender(")
+    src = SEEDS.read_text(encoding="utf-8-sig")
+    i = src.index("done = seed(db)", src.index("def run("))
     window = src[max(0, i - 600):i]
-    assert "system_acting_context" in window, (
+    assert "with system_acting_context(" in window, (
         "the call is not inside a system_acting_context block — it will fail to obtain a "
         "content key and the graph will not be written"
     )

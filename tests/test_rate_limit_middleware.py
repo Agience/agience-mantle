@@ -15,9 +15,10 @@ from __future__ import annotations
 import sys
 from collections import OrderedDict
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -144,3 +145,71 @@ def test_the_exempt_paths_are_never_counted(app, store, monkeypatch):
     for _ in range(_LIMIT * 3):
         assert client.get("/status").status_code == 200
     assert not store
+
+
+_ACCEPTED = {"agk_one", "agk_two"}
+
+
+@pytest.fixture()
+def authed_app(store, monkeypatch):
+    """A route that accepts two keys the way `get_auth` does: an accepted credential is marked on
+    the request, anything else is a 401."""
+
+    monkeypatch.setattr(main, "_RL_TRUSTED_PROXIES", ())
+    app = FastAPI()
+    app.middleware("http")(main._rate_limit)
+
+    @app.get("/thing")
+    def thing(request: Request):
+        token = (request.headers.get("authorization") or "").partition(" ")[2]
+        if token not in _ACCEPTED:
+            raise HTTPException(status_code=401)
+        request.state.credential_accepted = True
+        return {"ok": True}
+
+    return app
+
+
+def _as(token: str) -> dict:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_two_keys_from_one_address_each_get_their_own_window(authed_app, store):
+    """Each accepted key is counted in its own window, not in its address's shared one."""
+    client = _client(authed_app, "127.0.0.1")
+    # The first request of each key is counted against the address and opens the key's window.
+    assert client.get("/thing", headers=_as("agk_one")).status_code == 200
+    assert client.get("/thing", headers=_as("agk_two")).status_code == 200
+
+    for _ in range(_LIMIT - 1):
+        assert client.get("/thing", headers=_as("agk_one")).status_code == 200
+        assert client.get("/thing", headers=_as("agk_two")).status_code == 200
+    assert client.get("/thing", headers=_as("agk_one")).status_code == 429
+    assert client.get("/thing", headers=_as("agk_two")).status_code == 429
+    # The address's own window holds only the two opening requests.
+    assert client.get("/thing").status_code == 401
+
+
+def test_a_credential_mantle_refuses_is_counted_against_its_address(authed_app, store):
+    """Inventing tokens buys no windows: every refused one lands in the address's window."""
+    client = _client(authed_app, "127.0.0.1")
+
+    codes = [client.get("/thing", headers=_as(f"agk_made_up_{i}")).status_code
+             for i in range(_LIMIT + 2)]
+
+    assert codes == [401] * _LIMIT + [429, 429]
+    assert list(store) == ["127.0.0.1"]
+
+
+def test_a_credential_refused_later_goes_back_to_its_address(authed_app, store):
+    client = _client(authed_app, "127.0.0.1")
+    assert client.get("/thing", headers=_as("agk_one")).status_code == 200
+    assert main._rl_credential(SimpleNamespace(headers={"authorization": "Bearer agk_one"})) in store
+
+    _ACCEPTED.discard("agk_one")
+    try:
+        assert client.get("/thing", headers=_as("agk_one")).status_code == 401
+    finally:
+        _ACCEPTED.add("agk_one")
+
+    assert list(store) == ["127.0.0.1"]

@@ -223,11 +223,19 @@ def test_a_write_through_the_local_shard_while_the_hosted_node_is_down_reaches_i
                         str(token_file), "--identity-file", str(local.root / "lane.id"),
                         "--node", "local"))
         local.start()
+        # A credential reaches the roots the owner holds on the core when it is issued, and the
+        # round may bring the owner's first root before the workspace: issued until one reads it.
         device = tmp_path / "device.token"
-        _until("the shard's round brings the owner's workspace and it issues a credential",
-               lambda: local.run("mantle.system.device_credential", "--out", str(device))
-               and device.exists(), timeout=90, every=3)
-        credential = device.read_text().strip()
+
+        def issued_reaching_the_workspace():
+            local.run("mantle.system.device_credential", "--out", str(device))
+            token = device.read_text().strip()
+            local.tool("get_artifact", {"artifact_id": space}, token)
+            return token
+
+        credential = _until("the shard's round brings the owner's workspace and a credential "
+                            "issued then reaches it", issued_reaching_the_workspace,
+                            timeout=90, every=3)
         assert credential.startswith("agk_")
 
         # The hosted node goes down; the client signs in to the shard and writes.

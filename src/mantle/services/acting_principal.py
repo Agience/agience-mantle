@@ -109,11 +109,25 @@ class SystemPrincipalUnavailable(NoActingPrincipal):
     """
 
 
-class ForwardedCredential:
-    """The caller's own bearer, held only to be forwarded to Origin for a key-share release.
+def _claims(raw: str) -> dict:
+    """A JWT's claims, unverified: read only from a bearer `resolve_auth` already verified."""
+    import base64
+    import json
 
-    Nothing in Mantle reads it for a decision. `repr` and `str` show a short hash, so an acting
-    principal logged or put in an exception message does not carry the token."""
+    try:
+        seg = raw.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))
+    except (ValueError, TypeError, IndexError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
+
+
+class ForwardedCredential:
+    """The caller's own bearer, held to be forwarded to Origin for a key-share release.
+
+    Mantle reads one thing from it: which sign-in or delegation it belongs to
+    (`ActingPrincipal.holder`). `repr` and `str` show a short hash, so an acting principal logged
+    or put in an exception message does not carry the token."""
 
     __slots__ = ("_token",)
 
@@ -145,9 +159,6 @@ def forwardable_credential(token: Optional[str], auth, authority_issuer: str
     before it releases anything. A grant key, an external sign-in (another issuer would only be
     refused, and Origin need not see it), a platform service or an mcp_client token is not
     carried."""
-    import base64
-    import json
-
     raw = (token or "").strip()
     if raw[:7].lower() == "bearer ":
         raw = raw[7:].strip()
@@ -155,12 +166,8 @@ def forwardable_credential(token: Optional[str], auth, authority_issuer: str
         return None
     if (getattr(auth, "principal_type", "") or "") != "user":
         return None
-    try:
-        seg = raw.split(".")[1]
-        claims = json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(claims, dict) or claims.get("iss") != authority_issuer:
+    claims = _claims(raw)
+    if claims.get("iss") != authority_issuer:
         return None
     if claims.get("principal_type", "user") not in ("user", "delegation"):
         return None
@@ -225,6 +232,25 @@ class ActingPrincipal:
     #: key-share release. Excluded from repr and equality.
     key_credential: Optional[ForwardedCredential] = field(default=None, repr=False,
                                                           compare=False)
+
+    @property
+    def holder(self) -> Optional[str]:
+        """The sign-in or delegation this work comes from, which a key opened for it is bound to
+        (`principal_custody`): the Origin session its token names (`sid`, the same through every
+        renewal), else the token's own `jti`. None without an Origin-issued credential."""
+        claims = _claims(self.credential.token) if self.credential else {}
+        for name in ("sid", "jti"):
+            if isinstance(claims.get(name), str) and claims[name]:
+                return f"{name}:{claims[name]}"
+        return None
+
+    @property
+    def job_grant(self) -> Optional[str]:
+        """The job grant a job's delegation was minted under (its `job_grant` claim): it opens keys
+        with that job's own key alone (`principal_custody`). None for any other credential."""
+        claims = _claims(self.credential.token) if self.credential else {}
+        grant = claims.get("job_grant")
+        return grant if isinstance(grant, str) and grant else None
 
     def __post_init__(self) -> None:
         if not self.principal_id:

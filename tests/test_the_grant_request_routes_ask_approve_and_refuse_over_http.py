@@ -100,3 +100,29 @@ async def test_a_stranger_is_refused_at_each_route(client, world):
     assert (await client.post(f"/grants/requests/{rid}/refuse")).status_code == 404
     assert _states(origin, rid) == ["requested"]
     assert not grant_service.user_has_any_action(db, "bob", RESOURCE, "update")
+
+
+async def test_an_admin_lists_the_requests_they_may_answer_with_the_entry_to_prove(client, world):
+    db, origin, as_ = world
+
+    as_("bob")
+    rid = (await client.post("/grants/requests", json={"resource_id": RESOURCE, "can_update": True,
+                                                       "notes": "to edit the plan"})).json()["id"]
+    r = await client.get("/grants/requests")
+    assert r.status_code == 200, r.text
+    assert r.json()["items"] == [], "one who administers nothing there answers nothing"
+
+    as_("carol")
+    assert (await client.get("/grants/requests")).json()["items"] == []
+
+    as_("alice")
+    items = (await client.get("/grants/requests")).json()["items"]
+    assert [i["id"] for i in items] == [rid]
+    assert items[0]["notes"] == "to edit the plan"
+    assert items[0]["entry"] == {
+        "kind": "grant", "grant_id": rid, "grantee_id": "bob", "grantee_type": "user",
+        "resource_id": RESOURCE, "actions": ["update"], "effect": "allow", "state": "active",
+        "expires_at": None, "target": None, "max_claims": None}
+
+    await client.post(f"/grants/requests/{rid}/approve")
+    assert (await client.get("/grants/requests")).json()["items"] == [], "an answered one is gone"

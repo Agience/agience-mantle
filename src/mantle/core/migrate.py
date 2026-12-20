@@ -247,6 +247,9 @@ def migrate(db, core: Core, principal: str, *, dry_run: bool = False) -> Report:
                                 None), ctx, body_text(str(ctype), d.get("content"))))
         _in_one(store, lambda: [(store.put_node(n), core.index.put(skey, n.id, ctx, body))
                                 for n, ctx, body in sealed])
+        # One line per committed batch, so a run stopped at a time limit shows how far it got.
+        print(json.dumps({"person": principal, "nodes_done": rep.skipped + at + len(part), "nodes": rep.nodes}),
+              flush=True)
     _in_one(store, lambda: [store.put_edge(a, b, origin=o, propagate=p) for a, b, o, p in edges])
     _in_one(store, lambda: [store.put_link(a, name, b) for a, name, b in links])
     rep.grants_kept = _in_one(store, lambda: _collapse(core, principal, held))

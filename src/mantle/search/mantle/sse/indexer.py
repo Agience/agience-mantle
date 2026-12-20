@@ -72,7 +72,7 @@ import threading
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Mapping, Optional
 
-from mantle.search.mantle.sse.keys import collection_sse_key
+from mantle.search.mantle.sse.keys import collection_sse_key, collection_sse_keys
 from .blind_tokens import (
     FIELD_CONTENT,
     FIELD_DESCRIPTION,
@@ -301,10 +301,13 @@ class SseIndexer:
             manifest_blob = self._postings.get_manifest(principal_id, slot)
             old_tokens: set[str] = set()
             if manifest_blob is not None:
-                old_tokens = set(unpack_manifest(
-                    manifest_blob, manifest_key,
-                    aad=manifest_aad(principal_id, artifact_id),
-                ))
+                held = self._open_manifest(principal_id, collection_id, artifact_id,
+                                           manifest_blob, request)
+                if held[0] == owner_sse_key:
+                    old_tokens = set(held[1])
+                else:       # indexed under an older version of the key: moves to the newest
+                    for tok in held[1]:
+                        self._strip_entry(principal_id, held[0], tok, artifact_id, collection_id)
 
             # ---- 3. Diff: drop tokens that left, write tokens that arrive -------
             # A token the manifest already names has its entry already: the entry is keyed by
@@ -372,11 +375,6 @@ class SseIndexer:
         if not principal_id or not artifact_id:
             raise ValueError("principal_id and artifact_id are required")
 
-        owner_sse_key = (sse_key if sse_key is not None else
-                         collection_sse_key(self._oracle, principal_id, request, collection_id)
-                         if collection_id else self._oracle.derive_sse_key(principal_id, request))
-        manifest_key = derive_manifest_key(owner_sse_key, artifact_id)
-
         # One transaction, for the reason `index_artifact` states: a deletion that dropped the
         # manifest but not every posting entry leaves entries no later call can find, because the
         # manifest was the only record of where they were.
@@ -387,10 +385,16 @@ class SseIndexer:
             if manifest_blob is None:
                 return 0
 
-            old_tokens = unpack_manifest(
-                manifest_blob, manifest_key,
-                aad=manifest_aad(principal_id, artifact_id),
-            )
+            if sse_key is not None or not collection_id:
+                owner_sse_key = (sse_key if sse_key is not None
+                                 else self._oracle.derive_sse_key(principal_id, request))
+                old_tokens = unpack_manifest(
+                    manifest_blob, derive_manifest_key(owner_sse_key, artifact_id),
+                    aad=manifest_aad(principal_id, artifact_id),
+                )
+            else:
+                owner_sse_key, old_tokens = self._open_manifest(
+                    principal_id, collection_id, artifact_id, manifest_blob, request)
 
             touched = 0
             for tok in old_tokens:
@@ -407,6 +411,19 @@ class SseIndexer:
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
+
+    def _open_manifest(self, principal_id: str, collection_id: str, artifact_id: str,
+                       blob: bytes, request: Any):
+        """The artifact's manifest, and the SSE key it opened under: the version of the
+        collection's key it was written with, tried newest first."""
+        keys = collection_sse_keys(self._oracle, principal_id, request, collection_id)
+        for key in keys:
+            try:
+                return key, unpack_manifest(blob, derive_manifest_key(key, artifact_id),
+                                            aad=manifest_aad(principal_id, artifact_id))
+            except PostingError:
+                if key is keys[-1]:
+                    raise
 
     def _has_legacy(self, principal_id: str) -> bool:
         """Whether ``principal_id`` may have a legacy whole-slot blob left: the store's answer, or

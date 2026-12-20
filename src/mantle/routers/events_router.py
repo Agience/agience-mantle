@@ -1025,12 +1025,13 @@ async def events_ws(websocket: WebSocket) -> None:
     Accepts JSON messages matching the protocol documented at the top of
     this module.
     """
+    # Accepted before authentication, so each refusal reaches the client as its own close code and
+    # reason; a close before accept is answered as a bare HTTP 403 whatever the cause.
+    await websocket.accept()
     session = await _authenticate_ws(websocket)
     if session is None:
         return
     store_db = session.store_db
-
-    await websocket.accept()
 
     subscriptions: Dict[str, _Subscription] = {}
     send_lock = asyncio.Lock()

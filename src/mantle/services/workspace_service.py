@@ -33,6 +33,7 @@ from mantle.entities.collection import (
 import mantle.db.backend as store
 from mantle.db.backend import after_key, mid_key
 from mantle.db.constants import state_of
+from mantle.db import doc_boundary as _boundary
 from mantle.services import mint_context as _mc
 from mantle.services import storage_room as _room
 import mantle.events.event_bus as event_bus
@@ -1139,9 +1140,10 @@ def _safe_content_key(ctx: dict, artifact_id: str, *, default_prefix: str = "art
     return derived
 
 
-def _record_content_address(context_str: str, content_key: str,
+def _record_content_address(context_str: str, content_key: Optional[str],
                             cas_ref: Optional[str]) -> str:
-    """Stamp `content_key` and `content_cas_ref` onto a context JSON string.
+    """Stamp `content_key` and `content_cas_ref` onto a context JSON string; an absent one is
+    removed.
 
     The ref goes in two places because two readers look in different ones:
     `routers/artifacts_router` serves `GET /artifacts/{id}/content` from
@@ -1162,7 +1164,10 @@ def _record_content_address(context_str: str, content_key: str,
             ctx = {}
     except (json.JSONDecodeError, TypeError):
         ctx = {}
-    ctx["content_key"] = content_key
+    if content_key:
+        ctx["content_key"] = content_key
+    else:
+        ctx.pop("content_key", None)
     if cas_ref:
         ctx["content_cas_ref"] = cas_ref
     else:
@@ -1307,6 +1312,49 @@ def _link_to_target_collections(
                 "Failed to link artifact %s to target_collection %s",
                 artifact.id, target_id, exc_info=True,
             )
+
+
+def _write_content(target: ArtifactEntity, content: str) -> Tuple[Optional[str], bool]:
+    """Set ``content`` as ``target``'s body, and return the CAS ref this stored (None when it
+    stored none or the same one) and whether it sealed a credential's secret again.
+
+    A credential's secret is sealed to its personas and stored nowhere else: no bytes, and no
+    address an earlier write left in its context. Its new secret replaces the old sealed copy, so
+    the old one is never served again (review 23, M3)."""
+    stored_ref = None
+    if content and not _boundary.is_credential_type(target.content_type):
+        with _seal_for(target.root_id or target.id):
+            content_key, stored_content, cas_ref = _store_content_in_s3(
+                target.id, content, target.context, owner_id=target.created_by,
+                collection_id=target.content_key_scope or target.collection_id)
+        stored_ref = cas_ref if cas_ref != target.content_ref else None
+        target.content_ref = cas_ref or target.content_ref
+        target.context = _record_content_address(target.context, content_key, cas_ref)
+        target.content_dropped = _sealed_to_drop() or None
+        target.content = stored_content
+    elif _boundary.is_credential_type(target.content_type):
+        target.content, target.content_ref = "", None
+        target.context = _record_content_address(target.context, None, None)
+    else:
+        target.content = content
+    # The mint's `addressing` follows the bytes (`mint_context.readdressed`).
+    target.context = _mc.readdressed(target.context, content)
+    resealed = _persona_sealed(target.content_type, target.root_id or target.id, content,
+                               getattr(target, "credential_endpoints", None))
+    if resealed is None and not getattr(target, "persona_sealed", None):
+        return stored_ref, False
+    target.persona_sealed = resealed
+    return stored_ref, True
+
+
+def _record_seals(target: ArtifactEntity) -> None:
+    """Send a credential's new seals to Origin on the writer's own credential. Origin keeps them
+    from a subject who may update the credential now (review 24), so a writer Origin would refuse
+    leaves no record that matches, and the credential gets no verdict until one who may writes it."""
+    if target.persona_sealed:
+        from mantle.services.credential_sealing import record_at_origin
+        record_at_origin(target.root_id or target.id, target.persona_sealed,
+                         getattr(target, "credential_endpoints", None))
 
 
 def _persona_sealed(content_type: Optional[str], artifact_id: str, content: str,
@@ -1537,9 +1585,10 @@ def create_workspace_artifact(
                or not _reads(db, user_id, workspace_id, _reach_now))
 
     # Store content in the CAS; update context with content_key.
-    resolved_content = content
+    # A credential's secret is sealed to its personas below and stored nowhere else.
+    resolved_content = "" if _boundary.is_credential_type(content_type) else content
     cas_ref: Optional[str] = None      # an artifact with no content has no bytes to address
-    if content:
+    if resolved_content:
         with _cc.content_key_artifact(root):
             content_key, resolved_content, cas_ref = _store_content_in_s3(
                 artifact_id, content, context, owner_id=user_id,
@@ -2014,28 +2063,7 @@ def update_artifact(
             dirty = True
     stored_ref = None
     if content is not None and content != target.content:
-        # Store new content in S3; update target.context with content_key.
-        if content:
-            with _seal_for(target.root_id or target.id):
-                content_key, stored_content, cas_ref = _store_content_in_s3(
-                    target.id, content, target.context, owner_id=target.created_by,
-                    collection_id=target.content_key_scope or target.collection_id)
-            stored_ref = cas_ref if cas_ref != target.content_ref else None
-            target.content_ref = cas_ref or target.content_ref
-            target.context = _record_content_address(target.context, content_key, cas_ref)
-            target.content_dropped = _sealed_to_drop() or None
-            target.content = stored_content
-        else:
-            target.content = content
-        # The mint's `addressing` follows the bytes (`mint_context.readdressed`).
-        target.context = _mc.readdressed(target.context, content)
-        # A credential's new secret is sealed again to its personas, so the old copy is never
-        # served again (review 23, M3).
-        resealed = _persona_sealed(target.content_type, target.root_id or target.id, content,
-                                   getattr(target, "credential_endpoints", None))
-        if resealed is not None or getattr(target, "persona_sealed", None):
-            target.persona_sealed = resealed
-            resealed_now = True
+        stored_ref, resealed_now = _write_content(target, content)
         dirty = True
     if not dirty and vector is None:
         return target
@@ -2052,14 +2080,8 @@ def update_artifact(
     except BaseException:
         _room.undo_blob(db, stored_ref)
         raise
-    if resealed_now and target.persona_sealed:
-        # Its new seals go to Origin on the updater's own credential. Origin keeps them from a
-        # subject who may update the credential now (review 24), so an updater Origin would refuse
-        # leaves no record that matches, and the credential gets no verdict until one who may
-        # writes it.
-        from mantle.services.credential_sealing import record_at_origin
-        record_at_origin(target.root_id or target.id, target.persona_sealed,
-                         getattr(target, "credential_endpoints", None))
+    if resealed_now:
+        _record_seals(target)
 
     if reindex:
         try:
@@ -2162,26 +2184,13 @@ def upsert_identity_member(
     if context is not None:
         target.context = _mc.merge_caller_update(target.context, context)
     if content_type is not None:
-        # The context's `content_type` key follows the field, before the bytes below are stored
-        # and typed by it (`mint_context.with_content_type`).
+        # The context's `content_type` key and the field, before the bytes below are stored and
+        # typed by them (`mint_context.with_content_type`).
         target.context = _mc.with_content_type(target.context, content_type)
-    stored_ref = None
-    if content is not None and content != target.content:
-        if content:
-            with _seal_for(target.root_id or target.id):
-                content_key, stored_content, cas_ref = _store_content_in_s3(
-                    target.id, content, target.context, owner_id=target.created_by,
-                    collection_id=target.content_key_scope or target.collection_id)
-            stored_ref = cas_ref if cas_ref != target.content_ref else None
-            target.content_ref = cas_ref or target.content_ref
-            target.context = _record_content_address(target.context, content_key, cas_ref)
-            target.content_dropped = _sealed_to_drop() or None
-            target.content = stored_content
-        else:
-            target.content = content
-        target.context = _mc.readdressed(target.context, content)
-    if content_type is not None:
         target.content_type = content_type
+    stored_ref, resealed = None, False
+    if content is not None and content != target.content:
+        stored_ref, resealed = _write_content(target, content)
     if name is not None:
         target.name = name
     if description is not None:
@@ -2194,6 +2203,8 @@ def upsert_identity_member(
     except BaseException:
         _room.undo_blob(db, stored_ref)
         raise
+    if resealed:
+        _record_seals(target)
     _index_identity_member(target, user_id, vector, replace=True)
     _emit_event(workspace_id, "artifact.updated", {"artifact": target.to_dict()}, actor_id=user_id)
     if report is not None:

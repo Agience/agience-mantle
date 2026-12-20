@@ -29,6 +29,8 @@ empty, it records no change for an authority and makes no call to one.
    - The authority ledger: each change to grants or containment is submitted, a feed is read every
      5 seconds and a check runs every 5 minutes, from start.
    - Key-share custody, when keys are held by the authority.
+   - A person's published passkey keys (`/auth/passkey/keys/{person}`), when an agent's share or
+     send for them carries their permission slip to check.
    - The sign-out poller (`/auth/not-before`, every `AGIENCE_NOT_BEFORE_POLL_SECONDS`, 15), from the
      first token the authority issued. It reads `ORIGIN_URI` (or `EMBER_ORIGIN_URI`) from the
      environment.
@@ -105,7 +107,7 @@ that imports one and is not named here, and on a module named here that no longe
 
 - 1, the authority: `src/mantle/clients/origin_client.py`,
   `src/mantle/clients/origin_key_share_client.py`, `src/mantle/services/person_service.py` (a
-  person's profile), and `src/mantle/system/pace.py` (its `/health` probe, while a release job
+  person's profile), `src/mantle/services/agent_slip.py` (a person's passkey keys), and `src/mantle/system/pace.py` (its `/health` probe, while a release job
   loads production).
 - 2, an issuer's keys: `src/mantle/services/oidc.py`.
 - 3, the content bucket: `src/mantle/services/content_service.py`, and

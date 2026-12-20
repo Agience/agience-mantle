@@ -63,6 +63,7 @@ from mantle.search.lazy import INDEX_HINTS
 #: is not this route's call to take.
 from mantle.entities.artifact import WORKSPACE_CONTENT_TYPE, Artifact as _ArtifactStates
 from mantle.db.constants import LEGACY_LIVE_STATES as _LEGACY_LIVE_STATES
+from mantle.db.doc_boundary import content_address, is_credential
 from mantle.services.mint_context import client_part as _mc_client_part
 from mantle.services import new_titles
 from mantle.services import type_offers
@@ -1457,9 +1458,13 @@ def _artifact_body(doc: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     The result is that every key the document carries survives, and the declared ones are
     guaranteed present so a caller can rely on them without testing for existence.
     """
+    from mantle.said_outside import said_outside
     d = new_titles.name_as_shown(_without_seal(_public_state(dict(doc or {}))))
     for k in _ARTIFACT_KEYS:
         d.setdefault(k, None)
+    channel = said_outside(d)
+    if channel:
+        d["said_outside"] = channel
     return d
 
 
@@ -1790,28 +1795,91 @@ async def list_trash(
     return _page(await offload_sync(_named, items), total=len(items), has_more=len(docs) >= trash.LIST_LIMIT)
 
 
+def _mark_needs(store_db: Database, principal: str, items: List[Dict[str, Any]]) -> None:
+    """Give each row that waits on the person its reason under ``needs`` (`services.needs`): the
+    feed's Needs you band, decided once here for the rows of both stores."""
+    from mantle.services import needs
+    from mantle.services.seed_provisioning.user_provisioning import inbox_of
+    inbox = inbox_of(store_db, principal)
+    for item in items:
+        reason = needs.why(item, [principal], inbox)
+        if reason:
+            item["needs"] = reason
+
+
 async def _changed_page(store_db: Database, auth: AuthContext, cursor: Optional[str], limit: int,
                         bodies: bool) -> Dict[str, Any]:
-    """`/visible?order=changed`: one page of the feed (`services.feed.page`), opened by the batch
-    reader and named as every list is, merged across origins newest first by `modified_time`. The
-    cursor is the feed's `{origin: seq}`, as urlsafe base64 JSON."""
+    """`/visible?order=changed`: one page of the feed, from both stores a node holds artifacts in:
+    the current store's (`services.feed.page`, opened by the batch reader) and the core's
+    (`Session.changed`), named as every list is, each row that waits on the person marked with its
+    reason under ``needs``, and ordered as `services.feed.rank` orders it: each with its maker,
+    the reader's trust distance and its prompt, Needs you first, a known maker before an unknown
+    one, newest first. ``caught_up`` is true on the page after which nothing new is left. An
+    artifact both hold is read from the current store, as `GET /artifacts/{id}` reads it. The
+    cursor is urlsafe base64 JSON: the feed's `{origin: seq}`, with the core's `(updated_at, id)`
+    under `core`."""
+    from mantle.core import bridge
+    from mantle.core.artifacts import as_artifact
     from mantle.services import feed
 
     if not auth.user_id:
         raise HTTPException(status_code=400, detail="order=changed lists a person's own light cone")
     try:
-        after = json.loads(base64.urlsafe_b64decode(cursor.encode())) if cursor else None
+        after = json.loads(base64.urlsafe_b64decode(cursor.encode())) if cursor else {}
+        core_after = after.pop("core", None) if isinstance(after, dict) else None
+        core_after = (float(core_after[0]), str(core_after[1])) if core_after else None
         after = {str(k): int(v) for k, v in (after or {}).items()} or None
-    except (ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError, IndexError):
         raise HTTPException(status_code=400, detail="cursor is not a feed cursor")
-    got = await offload_sync(feed.page, store_db, auth.user_id, cursor=after, limit=limit)
+    fresh = cursor is None
+    got = await offload_sync(feed.page, store_db, auth.user_id, cursor=after, limit=limit) \
+        if fresh or after else {"items": [], "cursor": {}, "more": False}
     why = {i["id"]: i["why"] for i in got["items"]}
     docs = await offload_sync(_hydrate_batch, store_db, list(why), bodies=bodies)
     items = [dict(docs[i], why=w) for i, w in why.items() if i in docs]
-    items.sort(key=lambda d: str(d.get("modified_time") or d.get("created_time") or ""), reverse=True)
     await offload_sync(_attach_allowed_actions, store_db, auth, items)
-    nxt = base64.urlsafe_b64encode(json.dumps(got["cursor"]).encode()).decode() if got["more"] else None
-    return _page(await offload_sync(_named, items), total=None, has_more=got["more"], next_cursor=nxt)
+    core = await offload_sync(bridge._session, auth) if fresh or core_after else None
+    on_core = (await offload_sync(core.changed, after=core_after, limit=limit)
+               if core is not None else {"items": [], "next": None})
+    items += [dict(as_artifact(n, n["why"]), why=n["why"]) for n in on_core["items"]
+              if n["id"] not in why]
+    await offload_sync(_mark_needs, store_db, auth.user_id, items)
+    await offload_sync(_rank_feed, store_db, auth.user_id, core, set(why), items)
+    more = got["more"] or on_core["next"] is not None
+    state = dict(got["cursor"]) if got["more"] else {}
+    if on_core["next"] is not None:
+        state["core"] = list(on_core["next"])
+    nxt = base64.urlsafe_b64encode(json.dumps(state).encode()).decode() if more else None
+    return dict(_page(await offload_sync(_named, items), total=None, has_more=more, next_cursor=nxt),
+                caught_up=not more)
+
+
+def _rank_feed(store_db: Database, reader: str, core, in_store: set, items: List[Dict[str, Any]]) -> None:
+    """Order a feed page for ``reader`` (`services.feed.rank`): the trust distance read once from
+    the vouches the reader can read (`services.vouches.graph`), and each item's prompt from its
+    ``prompted-by`` link, read in the store that holds the item."""
+    from mantle import vouch
+    from mantle.db import access
+    from mantle.services import feed, vouches
+    try:
+        known = vouches.graph(reader)
+    except Exception as exc:  # noqa: BLE001 - no graph ranks every maker unknown, never fails the page
+        logger.warning("feed: no vouch graph for the reader (%s); every maker reads unknown",
+                       type(exc).__name__)
+        known = {}
+
+    def prompt_of(item: Dict[str, Any]) -> Optional[str]:
+        if item["id"] in in_store:
+            ends = [e for e in store.list_links(store_db, item["id"], direction="out",
+                                                relationship=feed.PROMPTED_BY)
+                    if access.can_read(store_db, e, reader)]
+        elif core is not None:
+            ends = [e for e in core.links(item["id"], "out") if e.get("relationship") == feed.PROMPTED_BY]
+        else:
+            ends = []
+        return str(ends[0]["id"]) if ends else None
+
+    feed.rank(items, lambda who: vouch.trust_distance(reader, who, known), prompt_of)
 
 
 @router.get(
@@ -3019,6 +3087,12 @@ async def use_credential(
         await offload_sync(check_access, persona_auth, artifact_id, "read", store_db,
                            consult_origin=False)
     except HTTPException:
+        from mantle.db.lattice_api import get_grants_for_collection
+        waiting = [g.id for g in await offload_sync(get_grants_for_collection, store_db, artifact_id)
+                   if g.grantee_id == actor and g.state == "requested" and g.can_read]
+        if waiting:
+            raise HTTPException(status_code=403, detail=f"the credential's Admin has not approved "
+                                f"{signer}'s Read on it yet: grant request {waiting[0]} waits")
         raise HTTPException(status_code=403, detail=f"{signer} holds no Read on this credential: "
                             "the collection's Admin grants it when sharing the credential")
     sealed = (doc.get("persona_sealed") or {}).get(signer)
@@ -3743,12 +3817,19 @@ async def _queue_version(store_db: Database, artifact: Dict[str, Any]) -> Option
 
 
 async def queue_claim(store_db: Database, auth: AuthContext, collection_id: str,
-                      runtime: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """The item the caller takes from the collection's queue, its lease and its version; None when
-    none is pending. The op `POST /{id}/claim` and the `claim_next` tool both call."""
+                      runtime: Optional[str] = None, item_id: Optional[str] = None,
+                      where: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """The item the caller takes from the collection's queue (`item_id` alone, when named; else
+    the top one whose context holds each field of `where`), its lease and its version; None when
+    none is pending. The ops `POST /{id}/claim` and `POST /{id}/claim/{item_id}` and the
+    `claim_next` and `claim_item` tools all call."""
     from mantle.services import work_queue
-    got = await offload_sync(work_queue.claim, store_db, auth, collection_id,
-                             work_queue.runtime_of(runtime))
+    if item_id is not None:
+        got = await offload_sync(work_queue.claim_item, store_db, auth, collection_id, item_id,
+                                 work_queue.runtime_of(runtime))
+    else:
+        got = await offload_sync(work_queue.claim, store_db, auth, collection_id,
+                                 work_queue.runtime_of(runtime), where)
     if got is None:
         return None
     return {"artifact": got["artifact"], "lease": got["lease"],
@@ -3774,10 +3855,8 @@ async def claim_item(
     store_db: Database = Depends(get_store_db),
     runtime: Optional[str] = _RUNTIME_HEADER,
 ):
-    from mantle.services import work_queue
-    got = await offload_sync(work_queue.claim_item, store_db, auth, artifact_id, item_id,
-                             work_queue.runtime_of(runtime))
-    _set_etag(response, await _queue_version(store_db, got["artifact"]))
+    got = await queue_claim(store_db, auth, artifact_id, runtime, item_id=item_id)
+    _set_etag(response, got["version"])
     return {"artifact": got["artifact"], "lease": got["lease"]}
 
 
@@ -5252,8 +5331,7 @@ async def content_url(
     # target does not use would be a broken pointer rather than a stricter one — it would answer
     # "no content" for every artifact whose bytes are in the local CAS without a `content_key`.
     # A `source_uri` passes too: `GET /content` answers it with the reference.
-    content_key = ctx.get("content_key")
-    cas_ref = ctx.get("content_cas_ref")
+    content_key, cas_ref = content_address(doc, ctx)
     if not content_key and not cas_ref and not ctx.get("source_uri"):
         raise HTTPException(status_code=404, detail="No downloadable content for this artifact")
 
@@ -5352,11 +5430,11 @@ async def get_artifact_content(
             logger.warning("artifact %s has a context that is not JSON; treating it as empty",
                            artifact_id, exc_info=True)
             ctx = {}
-    content_key = ctx.get("content_key")
-    # The local address of the same bytes, recorded by the PUT below. Validated, never trusted:
-    # `is_cas_ref` is the shape gate and `get_bytes_decrypted` demands an envelope this route's
-    # own writes carry, so a context edited to name another object yields an error, not bytes.
-    cas_ref = ctx.get("content_cas_ref")
+    # The object-store key, and the local address of the same bytes, recorded by the PUT below; a
+    # credential has neither (`content_address`). Validated, never trusted: `is_cas_ref` is the
+    # shape gate and `get_bytes_decrypted` demands an envelope this route's own writes carry, so a
+    # context edited to name another object yields an error, not bytes.
+    content_key, cas_ref = content_address(doc, ctx)
     if not content_key and not cas_ref:
         if ctx.get("source_uri"):
             # Content held by reference: this node stores no bytes, so the answer is the
@@ -5503,7 +5581,8 @@ async def put_artifact_content(
 ):
     """Proxied content upload — Mantle receives the bytes and **encrypts them on the
     byte path** before storing them (no presigned S3 PUT; storage never receives plaintext).
-    Requires update access. This is the target of `upload-initiate`.
+    Requires update access. This is the target of `upload-initiate`. A credential takes no bytes:
+    its secret is sent as its `content` on PATCH, which seals it to its personas.
 
     **Local first, mirror second.** The bytes land in this node's own encrypted CAS — the same
     `TieredContentStore` the ingest path writes and `shard/content_tier.py` drains — and then, on a
@@ -5525,6 +5604,9 @@ async def put_artifact_content(
     doc = await offload_sync(_find_artifact, store_db, artifact_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Not found")
+    if is_credential(doc):
+        raise HTTPException(status_code=400, detail="A credential takes no bytes: send its secret "
+                                                    "as its content on PATCH /artifacts/{id}.")
 
     ctx: Dict[str, Any] = {}
     craw = doc.get("context")

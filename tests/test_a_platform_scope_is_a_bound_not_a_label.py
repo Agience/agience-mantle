@@ -3,7 +3,7 @@
 Origin issues system delegations under a named purpose and stamps the matching scope, and its
 purpose table says why:
 
-    "platform-mail": {"scope": "platform.email.send", "audience": "mantle"}
+    "platform-credential": {"scope": "platform.credential.use", "audience": "mantle"}
     "platform-stripe": {"scope": "platform.stripe.resolve", "audience": "mantle"}
     # "Scoped to one capability, like every entry here, so it cannot be widened into a
     # general secret-reader."
@@ -11,7 +11,7 @@ purpose table says why:
 This closes a real gap. Measured 2026-08-26: `payload.get("scope")` appeared nowhere in
 `agience-mantle/src`. The delegation branch of `get_auth` returns `principal_type="user"`, so a
 scoped platform token became an ordinary user principal carrying `platform-system`'s full grants —
-a `platform-mail` token authenticated identically to a `platform-stripe` one, and both reached
+a `platform-credential` token authenticated identically to a `platform-stripe` one, and both reached
 whatever that principal reached.
 
 `aud` and `act.sub` sit inside the same Core-signed token, so a stolen delegation carries both
@@ -63,17 +63,31 @@ def mail_ids(monkeypatch):
     monkeypatch.setattr(platform_email, "platform_mail_ids", lambda: dict(_MAIL))
 
 
-def test_the_mail_scope_reaches_the_platform_authorizer_and_its_two_secrets_only(mail_ids):
-    """2026-10-19: Iris sends platform mail as itself. Its token reads the platform authorizer's
-    settings and has its two credentials released for use; it allowed only `.../op/invoke`, a
-    route Mantle does not serve, so it reached nothing."""
-    _enforce_token_scope(_auth("platform.email.send"), _req("GET", "/artifacts/authz-1"))
-    _enforce_token_scope(_auth("platform.email.send"), _req("POST", "/artifacts/cs-1/use"))
-    _enforce_token_scope(_auth("platform.email.send"), _req("POST", "/artifacts/rt-1/use"))
-    for method, path in (("GET", "/artifacts/cs-1"), ("POST", "/artifacts/other/use"),
-                         ("GET", "/artifacts/other"), ("POST", "/artifacts/x/op/invoke")):
+_OAUTH = [{"authorizer": "g-authz", "client_secret": "g-cs"}, {"authorizer": "h-authz", "client_secret": "h-cs"}]
+
+
+@pytest.fixture
+def oauth_ids(monkeypatch):
+    from mantle.services.seed_provisioning import platform_oauth
+    monkeypatch.setattr(platform_oauth, "platform_oauth_ids", lambda: [dict(i) for i in _OAUTH])
+
+
+def test_the_credential_scope_reaches_each_platform_client_and_nothing_else(oauth_ids, mail_ids):
+    """Iris exchanges a person's consent with the platform's own client for the provider: its token
+    reads each client's authorizer and has each client secret released for use, and reaches no
+    other artifact: not a person's credential, not a secret's read, not an authorizer's use."""
+    for authz, cs in (("g-authz", "g-cs"), ("h-authz", "h-cs")):
+        _enforce_token_scope(_auth("platform.credential.use"), _req("GET", f"/artifacts/{authz}"))
+        _enforce_token_scope(_auth("platform.credential.use"), _req("POST", f"/artifacts/{cs}/use"))
+    # The platform's mail sender is one of its credentials too.
+    _enforce_token_scope(_auth("platform.credential.use"), _req("GET", "/artifacts/authz-1"))
+    _enforce_token_scope(_auth("platform.credential.use"), _req("POST", "/artifacts/cs-1/use"))
+    _enforce_token_scope(_auth("platform.credential.use"), _req("POST", "/artifacts/rt-1/use"))
+    for method, path in (("GET", "/artifacts/g-cs"), ("POST", "/artifacts/g-authz/use"),
+                         ("POST", "/artifacts/persons-refresh-token/use"), ("GET", "/artifacts/other"),
+                         ("GET", "/artifacts/cs-1"), ("POST", "/artifacts/authz-1/use")):
         with pytest.raises(HTTPException):
-            _enforce_token_scope(_auth("platform.email.send"), _req(method, path))
+            _enforce_token_scope(_auth("platform.credential.use"), _req(method, path))
 
 
 def test_the_stripe_scope_may_reach_the_secret_route():
@@ -84,11 +98,11 @@ def test_the_stripe_scope_may_reach_the_secret_route():
 
 # ── the bound itself: each scope refused on the OTHER one's destination ──────────────────────────
 
-def test_the_mail_scope_may_not_read_a_secret():
+def test_the_credential_scope_may_not_read_a_secret():
     """Asserted directly: this is exactly the call that must be refused — platform automation
     reading a credential."""
     with pytest.raises(HTTPException) as e:
-        _enforce_token_scope(_auth("platform.email.send"), _req("POST", "/secrets/reveal"))
+        _enforce_token_scope(_auth("platform.credential.use"), _req("POST", "/secrets/reveal"))
     assert e.value.status_code == 403, e.value.status_code
 
 
@@ -108,10 +122,10 @@ def test_the_stripe_scope_may_not_invoke_an_operator():
     ("GET", "/system"),
 ])
 def test_a_platform_scope_reaches_nothing_else(method, path):
-    """The general form. Before this, a `platform-mail` token reached all 66 mounted routes as an
+    """The general form. Before this, a `platform-credential` token reached all 66 mounted routes as an
     ordinary user; now it reaches one shape."""
     with pytest.raises(HTTPException):
-        _enforce_token_scope(_auth("platform.email.send"), _req(method, path))
+        _enforce_token_scope(_auth("platform.credential.use"), _req(method, path))
 
 
 # ── the fail-closed defaults ─────────────────────────────────────────────────────────────────────
@@ -128,7 +142,7 @@ def test_an_unknown_platform_scope_is_refused_everywhere():
 def test_a_scoped_token_with_no_request_is_refused():
     """A scoped token whose target cannot be determined is exactly the case this exists to refuse."""
     with pytest.raises(HTTPException):
-        _enforce_token_scope(_auth("platform.email.send"), None)
+        _enforce_token_scope(_auth("platform.credential.use"), None)
 
 
 # ── the boundary: what is NOT governed ───────────────────────────────────────────────────────────
@@ -181,7 +195,7 @@ def test_enforcement_precedes_the_acting_principal():
 def test_the_allowlist_is_a_function_of_scope_and_not_a_wildcard(mail_ids):
     """A guard against the check being softened into a no-op: at least one real path must be
     refused for each known scope, or `_scope_allows` has become `return True`."""
-    assert _scope_allows("platform.email.send", "POST", "/artifacts/cs-1/use")
-    assert not _scope_allows("platform.email.send", "POST", "/secrets/reveal")
+    assert _scope_allows("platform.credential.use", "POST", "/artifacts/cs-1/use")
+    assert not _scope_allows("platform.credential.use", "POST", "/secrets/reveal")
     assert _scope_allows("platform.stripe.resolve", "POST", "/secrets/reveal")
     assert not _scope_allows("platform.stripe.resolve", "GET", "/secrets/reveal")

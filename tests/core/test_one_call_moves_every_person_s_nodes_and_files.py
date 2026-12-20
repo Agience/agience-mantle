@@ -60,8 +60,8 @@ async def test_one_call_moves_each_person_s_nodes_and_files(db, tmp_path, monkey
     core.store.close()
 
 
-async def test_a_file_that_does_not_open_is_named_and_the_call_reads_the_same_each_run(  # noqa: F811
-        db, tmp_path, monkeypatch, capsys):
+async def test_a_file_that_does_not_open_is_named_and_the_call_reads_the_same_each_run(
+        db, tmp_path, monkeypatch, capsys):  # noqa: F811
     _, broken = _old_store_files(monkeypatch)
     await _home_with_a_file(db, ANN, b"fine")
     _, lost = await _home_with_a_file(db, BOB, b"lost")
@@ -202,3 +202,19 @@ def test_a_listed_row_whose_key_is_refused_drops_its_content_and_stays_flagged(m
     strict = dict(row, content="TUVDMQ==")
     with pytest.raises(GrantDenied):
         doc_boundary._decrypt_body(strict, strict=True)
+
+
+async def test_each_committed_batch_prints_how_far_the_person_s_run_has_got(db, tmp_path, monkeypatch,  # noqa: F811
+                                                                             capsys):
+    """A run stopped at a time limit has printed one line per committed batch, so the caller sees
+    its progress: the person, the nodes done so far and the nodes in all."""
+    _old_store_files(monkeypatch)
+    await _home_with_a_file(db, ANN, b"ann's photo")
+    monkeypatch.setattr(migration, "BATCH", 1)
+    core = Core(Store(str(tmp_path / "core.db")), lambda: b"k" * 32, blobs=lambda: _Tier())
+    rep = migration.migrate_all(db, core)[ANN]
+    said = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith("{")]
+    done = [x["nodes_done"] for x in said if x.get("person") == ANN]
+    assert done == list(range(1, rep.nodes + 1)), said
+    assert {x["nodes"] for x in said if x.get("person") == ANN} == {rep.nodes}
+    core.store.close()

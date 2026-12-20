@@ -199,6 +199,10 @@ def _strip_nones(obj: Any) -> Any:
 
 #: A grant's fields sealed under the node's key (`db/node_seal`).
 GRANT_SEALED_FIELDS = ("target_entity", "name", "notes")
+#: Under principal custody, a grant's fields sealed to its grantor and grantee instead
+#: (`principal_custody.seal_to`), kept in the doc under `PRINCIPAL_SEALED`.
+PRINCIPAL_SEALED_FIELDS = ("name", "notes")
+PRINCIPAL_SEALED = "principal_sealed"
 
 
 def to_lattice_doc(entity: Any) -> Dict[str, Any]:
@@ -239,8 +243,27 @@ def to_lattice_doc(entity: Any) -> Dict[str, Any]:
             # An invite applied from Origin's ledger carries its target as the digest alone (no
             # address ever reaches Mantle): kept as Origin stated it (review 19).
             doc["target_digest"] = entity.target_digest
+        _seal_to_principals(doc, getattr(entity, "_principal_sealed", None))
         node_seal.seal_fields(doc, GRANT_SEALED_FIELDS)
     return doc
+
+
+def _seal_to_principals(doc: dict, kept: Optional[dict]) -> None:
+    """Under principal custody, seal a grant's name and notes to its grantor and grantee, each
+    with a custody key; an invite's are read by a claimant on no grant, and a party with no key
+    could not read them, so those stay for the node's seal. With no name or notes in hand, the
+    boxes read but not opened (`kept`) are written back as they were."""
+    from mantle.search.mantle import principal_custody
+    held = principal_custody.store()
+    if held is None or doc.get("grantee_type") == "invite":
+        return
+    plain = {k: doc[k] for k in PRINCIPAL_SEALED_FIELDS if doc.get(k) not in (None, "")}
+    boxes = (held.seal_to(str(doc.get("id")), plain, (doc.get("granted_by"), doc.get("grantee_id")))
+             if plain else kept)
+    if boxes:
+        for k in plain:
+            doc.pop(k)
+        doc[PRINCIPAL_SEALED] = boxes
 
 
 # Lattice-internal columns that must never leak into an entity.
@@ -259,9 +282,17 @@ def from_lattice_doc(raw: Optional[Dict[str, Any]], cls: Type[T], *, strict: boo
         from mantle.db import node_seal
         node_seal.unseal_fields(doc)
         kept = doc.pop(node_seal.SEALED, None)        # present only when it would not open here
+        boxes = doc.pop(PRINCIPAL_SEALED, None)
+        if boxes:
+            from mantle.search.mantle import principal_custody
+            held = principal_custody.store()
+            opened = held.open_sealed(str(doc.get("id")), boxes) if held is not None else None
+            doc.update(opened or {})
         entity = cls.from_dict(doc)
         if kept:
             entity._node_sealed = kept
+        if boxes and not opened:
+            entity._principal_sealed = boxes          # written back as it was (`to_lattice_doc`)
         return entity
     return cls.from_dict(doc)
 
@@ -322,6 +353,21 @@ def _announce(db: LatticeDatabase, entity: Any, event_name: str, body: Callable[
     return cosigned_write(db, write)
 
 
+def _zoned(db: LatticeDatabase, entity: ArtifactEntity) -> None:
+    """The grants the sharing zones covering a new artifact owe it (`services.zones`)."""
+    from mantle.services import zones
+    if entity.content_type in (_GRANT_CT, zones.ZONE):
+        return
+    zones.apply_on_create(db, to_lattice_doc(entity), creator=str(entity.created_by or ""))
+
+
+def _zone_writer(db: LatticeDatabase, entity: ArtifactEntity) -> None:
+    """A sharing zone is written only by a caller who could make its grants (`zones.require_writer`)."""
+    from mantle.services import zones
+    if entity.content_type == zones.ZONE:
+        zones.require_writer(db, to_lattice_doc(entity))
+
+
 def create_artifact(db: LatticeDatabase, entity: ArtifactEntity, *,
                     own_key: bool = False) -> ArtifactEntity:
     """Write a new artifact. A type with `on_create` field rules takes its values from the
@@ -338,6 +384,7 @@ def create_artifact(db: LatticeDatabase, entity: ArtifactEntity, *,
         entity.generation = generation.stated()
     on_create.strip_stamps(db, entity)
     flow = workflow.check_create(entity, db)
+    _zone_writer(db, entity)
     rules = on_create.rules_for(entity)
     _stamp_origin_root(db, entity)
     # The content key follows the creation parent, fixed now: a later move does not re-key.
@@ -353,6 +400,7 @@ def create_artifact(db: LatticeDatabase, entity: ArtifactEntity, *,
             on_create.guard_types(db, entity)
             db.artifacts.put_artifact(to_lattice_doc(entity))
             workflow.after_create(db, entity, flow)
+            _zoned(db, entity)
             for step in after_put:
                 step()
         _announce(db, entity, _boundary.CREATED, put)
@@ -362,6 +410,7 @@ def create_artifact(db: LatticeDatabase, entity: ArtifactEntity, *,
         def put_plain() -> None:
             db.artifacts.put_artifact(to_lattice_doc(entity))
             workflow.after_create(db, entity, flow)
+            _zoned(db, entity)
         _announce(db, entity, _boundary.CREATED, put_plain)
     from mantle.services.content_crypto import mint_holder_key
     mint_holder_key(entity)        # a collection's own key and Add seal, from its creation
@@ -526,6 +575,7 @@ def update_artifact(db: LatticeDatabase, entity: ArtifactEntity) -> ArtifactEnti
     states one (`core.generation.writing`)."""
     from mantle.core import generation
     from mantle.services import on_create, workflow
+    _zone_writer(db, entity)
 
     def put() -> None:
         # The version this write replaces is read and opened once, here inside the write, and
@@ -541,6 +591,9 @@ def update_artifact(db: LatticeDatabase, entity: ArtifactEntity) -> ArtifactEnti
         db.artifacts.put_artifact(to_lattice_doc(entity), new_version=new_version)
         workflow.after_write(db, entity, flow, move)
     _announce(db, entity, _boundary.UPDATED, put)
+    from mantle.services import zones
+    if entity.content_type == zones.ZONE:           # a zone changed: what it owes now (section 60)
+        zones.reapply(db, to_lattice_doc(entity), by=str(entity.modified_by or entity.created_by or ""))
     return entity
 
 
@@ -1870,6 +1923,9 @@ def archive_artifact(db: LatticeDatabase, user_id: str, artifact_id: str) -> boo
     raw["state"] = "archived"
     _announce(db, _feed_doc(raw, modified_by=user_id), _boundary.DELETED,
               lambda: db.artifacts.put_artifact(raw))
+    from mantle.services import zones
+    if raw.get("content_type") == zones.ZONE:
+        zones.dropped(db, str(raw.get("root_id") or artifact_id), by=user_id)
     return True
 
 
@@ -1955,8 +2011,8 @@ _ALL_ROWS = 1 << 62
 def _grant_docs_by(db: LatticeDatabase, field: str, value: Any) -> list:
     """Grant docs whose `doc.<field>` equals `value` — an index seek, not a scan.
 
-    `field` is `grantee_id` or `resource_id`, each backed by a partial expression index
-    (`schema.ix_v_grantee` / `ix_v_resource`). This is what makes an authorization cost
+    `field` is `grantee_id`, `resource_id` or `via_zone`, each backed by a partial expression
+    index (`schema.ix_v_grantee` / `ix_v_resource` / `ix_v_via_zone`). This is what makes an authorization cost
     O(this principal's grants) instead of O(every active grant on the platform), which matters
     because the light-cone resolver runs it on nearly every authenticated request.
 
@@ -2242,6 +2298,13 @@ def get_grants_for_collection(db: LatticeDatabase, collection_id: str) -> list:
     return [from_lattice_doc(d, GrantEntity)
             for d in _grant_docs_by(db, "resource_id", collection_id)
             if state_of(d) != "archived"]
+
+
+def get_requested_grants(db: LatticeDatabase) -> list:
+    """Every grant still `requested`, oldest first: the requests waiting for an answer. Reach
+    decides nothing here; who may answer one is asked of each by its caller."""
+    docs = sorted(_grant_docs(db, state="requested"), key=lambda d: str(d.get("created_time") or ""))
+    return [from_lattice_doc(d, GrantEntity) for d in docs]
 
 
 def upsert_user_collection_grant(db: LatticeDatabase, *, user_id: str, collection_id: str,

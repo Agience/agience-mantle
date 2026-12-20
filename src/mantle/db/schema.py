@@ -164,6 +164,11 @@ VERTEX_DDL: List[str] = [
     "CREATE INDEX IF NOT EXISTS ix_v_resource ON vertex("
     "  json_extract(doc, '$.resource_id'), ct, id"
     ") WHERE json_extract(doc, '$.resource_id') IS NOT NULL",
+    # The grants a sharing zone wrote (`services.zones`): changing or deleting the zone reads
+    # them, so its cost is the zone's grants. Partial, so only zone grants are in it.
+    "CREATE INDEX IF NOT EXISTS ix_v_via_zone ON vertex("
+    "  json_extract(doc, '$.via_zone'), ct, id"
+    ") WHERE json_extract(doc, '$.via_zone') IS NOT NULL",
     #
     # `collection_id` is one of the most-queried `doc` fields in the system and had no index:
     # `data_integrity_check`'s `artifacts_naming_a_missing_collection` and `orphan_content_roots`

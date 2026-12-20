@@ -21,7 +21,7 @@ def test_collect_usage_metrics_returns_stable_metric_set(tmp_path, monkeypatch):
         lambda principal_id, collection_id=None, *, may_create=False, creator_id=None: b"" * 32)
     monkeypatch.setattr(
         "mantle.services.content_crypto._default_collection_key",
-        lambda principal_id, collection_id, *, may_create=False, creator_id=None: bytes([2]) * 32)
+        lambda *_a, **_k: (bytes([2]) * 32, 1))
 
     api.create_collection(db, Artifact(id="ws-1", collection_id="", content="",
                                        content_type=WORKSPACE_CONTENT_TYPE,

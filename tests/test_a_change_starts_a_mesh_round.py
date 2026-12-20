@@ -22,7 +22,7 @@ def _test_keys(monkeypatch):
     monkeypatch.setattr(content_crypto, "_default_master_key",
                         lambda p, c=None, *, may_create=False, creator_id=None: b"\x01" * 32)
     monkeypatch.setattr(content_crypto, "_default_collection_key",
-                        lambda p, c, *, may_create=False, creator_id=None: b"\x02" * 32)
+                        lambda *_a, **_k: (b"\x02" * 32, 1))
     rounds._signal.clear()
     yield
     rounds._signal.clear()

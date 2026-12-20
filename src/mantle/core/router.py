@@ -16,6 +16,7 @@ import threading
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from mantle.api.errors import ERROR_DESCRIPTIONS
@@ -91,6 +92,23 @@ node has no row in the current store, so the event is kept on the feed under `CO
     rounds.nudge()          # the mesh daemon's next round carries the write to the peers
 
 
+def before_erase(session, nodes) -> None:
+    """Before a delete erases a same-as link, the grants a share to a person made through it end
+    (`services.person_share.unjoin`). A revoke that fails raises, so the delete is refused and the
+    link stays until a delete revokes them."""
+    from mantle.services import person_share
+    links = [n for n, content_type in nodes if content_type == person_share.SAME_AS]
+    if links:
+        from mantle.services import authority_ledger
+        person_share.unjoin(authority_ledger._store_db(), session, links)
+
+
+def key_closed(request: Request, exc: Exception) -> JSONResponse:
+    """A write the person's key must seal, made while it is closed (`principal_custody.KeyClosed`):
+    409, as `/custody/open` answers, so the app asks the person to open it."""
+    return JSONResponse(status_code=409, content={"detail": {"error": "key_closed", "message": str(exc)}})
+
+
 def get_core() -> Core:
     global _core
     if _core is None:
@@ -99,7 +117,7 @@ def get_core() -> Core:
                 from mantle.config import keys_dir
                 kd, path = str(keys_dir()), core_path()
                 core = Core(_open(path, kd), lambda: read_secret(kd), keyring=_NodeKeyring(),
-                            on_change=to_bus)
+                            on_change=to_bus, before_erase=before_erase)
                 shard.ensure(core)
                 _core = core
     return _core
@@ -134,9 +152,8 @@ _PEOPLE = frozenset({"user", "mcp_client"})
 def with_inbox(core: Core, person: str) -> None:
     """Make ``person``'s Inbox on the core when they have none there, under the id the current
     store gives it (`inbox_workspace_id`), so making it twice makes one. Their Inbox is that node,
-    else their oldest own workspace while it is named Inbox: an account made before the Inbox has
-    workspaces of its own and no Inbox among them, and gets one here, as `inbox_of` reads it in the
-    current store. Sign-in provisions the Inbox in the current store, and the core holds only
+    else an own workspace named Inbox: an account made before the Inbox has workspaces of its own,
+    named otherwise or not at all, and gets one here, as `inbox_of` reads it in the current store. Sign-in provisions the Inbox in the current store, and the core holds only
     what was migrated into it, so a person who signed up since has none on the core until this
     makes it. Checked once per person per core in this process."""
     seen = core.inboxed
@@ -145,12 +162,12 @@ def with_inbox(core: Core, person: str) -> None:
     from mantle.entities.artifact import WORKSPACE_CONTENT_TYPE
     from mantle.services.seed_provisioning.user_provisioning import INBOX_NAME, inbox_workspace_id
     session = core.session(person)
-    own = [r for r in session.roots(content_type=WORKSPACE_CONTENT_TYPE)
-           if r.get("created_by") == person]
-    name = str(((own[0].get("context") or {}).get("title") if own else "") or "").strip()
+    named = any(r.get("created_by") == person
+                and str((r.get("context") or {}).get("title") or "").strip().casefold()
+                == INBOX_NAME.casefold()
+                for r in session.roots(content_type=WORKSPACE_CONTENT_TYPE))
     nid = inbox_workspace_id(person)
-    if (not own or (name and name.casefold() != INBOX_NAME.casefold())) \
-            and core.store.node(nid) is None:
+    if not named and core.store.node(nid) is None:
         try:
             session.create(content_type=WORKSPACE_CONTENT_TYPE, context={"title": INBOX_NAME},
                            node_id=nid)
@@ -674,6 +691,33 @@ def link(node_id: str, body: LinkIn, s: Session = Depends(_session)) -> Dict[str
 @router.delete("/nodes/{node_id}/links/{relationship}", responses=_ERRORS)
 def unlink(node_id: str, relationship: str, s: Session = Depends(_session)) -> Dict[str, Any]:
     return _found(s.unlink, node_id, relationship)
+
+
+class VouchIn(BaseModel):
+    parent: str = Field(..., description="The collection of the voucher's the vouch is kept in: it is "
+                                         "as visible as that collection.")
+    statement: Dict[str, Any] = Field(..., description="The vouch `{voucher, person, how, at}` signed by "
+                                                       "the voucher's passkey (`sig.webauthn`), as `mantle.vouch` reads it.")
+
+
+@router.post("/vouches", status_code=201, responses=_ERRORS)
+def record_vouch(body: VouchIn, s: Session = Depends(_session)) -> Dict[str, Any]:
+    """Record a vouch the caller's own passkey signed (architecture section 59). It is no grant."""
+    from mantle.services import vouches
+    from mantle.slip import SlipRefused
+    try:
+        return _found(vouches.record, s.principal, body.parent, body.statement)
+    except SlipRefused as refused:
+        raise HTTPException(422, str(refused)) from None
+
+
+@router.get("/vouches/distance", responses=_ERRORS)
+def trust_distance(of: str = Query(..., description="The sign-in principal to place in the caller's graph."),
+                   s: Session = Depends(_session)) -> Dict[str, Any]:
+    """How far ``of`` is from the caller, read from the vouches the caller can read: 1, 2 or null
+    (unknown)."""
+    from mantle.services import vouches
+    return {"of": of, "distance": vouches.distance(s.principal, of)}
 
 
 @router.post("/nodes/{node_id}/trash", responses=_ERRORS)

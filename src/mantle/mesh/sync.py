@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from prism.canonical import canonical_string as _jcs_string
 
@@ -413,8 +414,16 @@ def mesh_lag(store) -> Dict[str, Any]:
 
 
 def _fernet(store):
+    """The content cipher for `store`'s segments: the `content.key` beside the store, else the one
+    the node's content tier is opened with (`db.backend.content_keys_dir`: `KEYS_DIR` or
+    `<store>/keys`, whichever holds it). It never mints one (`shard.content._content_key`)."""
+    from mantle.db.backend import content_keys_dir
     from mantle.shard import content as C
-    return C._content_key(store.keys_dir)
+
+    kd = store.keys_dir
+    if not (Path(kd) / "content.key").exists():
+        kd = content_keys_dir() or kd
+    return C._content_key(kd)
 
 
 def _proj(a: Dict[str, Any]) -> Dict[str, Any]:
@@ -1949,7 +1958,8 @@ def reach_index(store, missing_id: str, *, max_publishers: int = 4) -> Dict[str,
     order, seen = [], {me} | set(skip)
     for nid in _reach_candidates(store):
         if nid and nid not in seen:
-            order.append(nid); seen.add(nid)
+            order.append(nid)
+            seen.add(nid)
     blind = None
     try:
         for key in _s3_keys_after(s3, _MESH_MERKLE_PREFIX):
@@ -1958,7 +1968,8 @@ def reach_index(store, missing_id: str, *, max_publishers: int = 4) -> Dict[str,
                 continue
             n = n[:-len(".json")]
             if n and n not in seen:
-                order.append(n); seen.add(n)
+                order.append(n)
+                seen.add(n)
     except MeshListingError as e:
         blind = str(e)[:120]
         if not order:

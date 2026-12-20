@@ -282,6 +282,8 @@ def create_invite(
     grant_id: Optional[str] = None,
     target_digest: Optional[str] = None,
     flags: Optional[Dict[str, bool]] = None,
+    via_person: Optional[str] = None,
+    via_link: Optional[str] = None,
 ) -> Tuple[GrantEntity, str]:
     """Create an invite grant using a named role preset, or exactly `flags` where no role grants
     the actions asked.
@@ -294,7 +296,7 @@ def create_invite(
     grant, raw_token = invite_grant(
         db, user_id=user_id, resource_id=resource_id, role=role, target_email=target_email,
         max_claims=max_claims, name=name, notes=notes, expires_at=expires_at, grant_id=grant_id,
-        target_digest=target_digest, flags=flags)
+        target_digest=target_digest, flags=flags, via_person=via_person, via_link=via_link)
     # On a node that does not sign grants the invite is a request, pending until the origin answers
     # it with an invite of its own under the same token hash (`mesh.home_lane.signed_requests`).
     from mantle.mesh.authority import signs_elsewhere
@@ -327,12 +329,16 @@ def invite_grant(
     grant_id: Optional[str] = None,
     target_digest: Optional[str] = None,
     flags: Optional[Dict[str, bool]] = None,
+    via_person: Optional[str] = None,
+    via_link: Optional[str] = None,
 ) -> Tuple[GrantEntity, str]:
     """The invite `create_invite` writes, and its raw claim token, with nothing written. A new id
     takes a random token; a prepared one (`grant_id`) its derived token. An invite for an address
     Origin mails names it by its digest alone (`target_digest`, as Origin digests the canonical
     address), so the address never reaches Mantle (review 19). `flags`, where given, are the
-    actions asked in place of a role's, clamped to the issuer's as a role's are."""
+    actions asked in place of a role's, clamped to the issuer's as a role's are. `via_person` and
+    `via_link` name the person a share to a person invites, and the sharer's join it went out
+    through: its claim joins the claimant's sign-in to that person (`claim_invite`)."""
     from mantle.services import role_presets
     preset = dict(flags) if flags is not None else role_presets.permissions_for_role(db, role)
 
@@ -371,6 +377,8 @@ def invite_grant(
         state=GrantEntity.STATE_ACTIVE,
         name=name,
         notes=notes,
+        via_person=via_person,
+        via_link=via_link,
         granted_at=now,
         expires_at=expires_at,
         created_time=now,
@@ -543,6 +551,8 @@ def claim_invite(db: Database, user_id: str, raw_token: str,
     # own verified identity, and counts the claims itself. It is not stored there.
     from mantle.db import reach_journal
 
+    if getattr(invite, "via_person", None):
+        new_grant.via_person, new_grant.via_link = invite.via_person, _joined_on_claim(invite, user_id)
     with reach_journal.proof(invite_id=invite.id, token=raw_token):
         # The claim is the new grant: the invite's own count moving is a plain update.
         with _seq.caused("grant.invite.claimed"):
@@ -563,6 +573,20 @@ def claim_invite(db: Database, user_id: str, raw_token: str,
         actor_id=user_id,
     )
     return created
+
+
+def _joined_on_claim(invite: GrantEntity, user_id: str) -> Optional[str]:
+    """The same-as link a claim of a share to a person writes for the claimant's sign-in
+    (`person_share.joined_on_claim`), or None. A failure is logged and the claim still grants."""
+    from mantle.services import person_share
+    try:
+        return person_share.joined_on_claim(sharer=invite.granted_by, person_id=invite.via_person,
+                                            via_link=invite.via_link or "", principal=user_id,
+                                            invite_id=invite.id)
+    except Exception:  # noqa: BLE001
+        logger.warning("invite %s: the claimant's sign-in was not joined to its person", invite.id,
+                       exc_info=True)
+        return None
 
 
 def list_invites_sent(db: Database, user_id: str, include_revoked: bool = False) -> list[GrantEntity]:

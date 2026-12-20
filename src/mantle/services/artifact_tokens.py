@@ -125,13 +125,27 @@ def auth_of(store_db: Any, token: str):
     # only as far as the person holds it at every check.
     actions = frozenset(ctx.get(rule["actions"]) or []) if rule.get("actions") else frozenset()
     actor = str(ctx.get(rule["acts"]) or "") if rule.get("acts") else ""
+    root_id = str(doc.get("root_id") or doc.get("id"))
+    _open_custody(root_id, token, person, actor, reach)
     return AuthContext(
         principal_id=person, principal_type="user", user_id=person,
         actor=actor or None,
         scope=AGENT_SCOPE, job_reach=reach, reach_actions=actions,
-        token_artifact=str(doc.get("root_id") or doc.get("id")),
+        token_artifact=root_id,
         token_ends=ctx.get(rule["ends"]) if rule.get("ends") else None,
     )
+
+
+def _open_custody(root_id: str, token: str, person: str, actor: str, reach: tuple) -> None:
+    """Under principal custody (architecture §61), a presented token opens its Key's own custody
+    key for a while: the collection keys of its reach open through it with no one else here."""
+    import time
+
+    from mantle.search.mantle import principal_custody
+    held = principal_custody.store()
+    if held is not None:
+        held.open_token(root_id, token, person=person, actor=actor, reach=reach,
+                        expires=time.time() + principal_custody.TOKEN_OPEN_S)
 
 
 def context_of(doc: Dict[str, Any]) -> Dict[str, Any]:

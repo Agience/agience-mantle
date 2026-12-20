@@ -310,7 +310,8 @@ Put Artifact Content.
 
 Proxied content upload — Mantle receives the bytes and **encrypts them on the
 byte path** before storing them (no presigned S3 PUT; storage never receives plaintext).
-Requires update access. This is the target of `upload-initiate`.
+Requires update access. This is the target of `upload-initiate`. A credential takes no bytes:
+its secret is sent as its `content` on PATCH, which seals it to its personas.
 
 **Local first, mirror second.** The bytes land in this node's own encrypted CAS — the same
 `TieredContentStore` the ingest path writes and `shard/content_tier.py` drains — and then, on a
@@ -1164,6 +1165,29 @@ Visible.
 
 Responses: `200` `object`, `401`, `403`, `404`, `422` `HTTPValidationError`.
 
+### POST /core/vouches
+
+Record Vouch.
+
+Record a vouch the caller's own passkey signed (architecture section 59). It is no grant.
+
+Body: application/json, `VouchIn`.
+
+Responses: `201` `object`, `401`, `403`, `404`, `422` `HTTPValidationError`.
+
+### GET /core/vouches/distance
+
+Trust Distance.
+
+How far ``of`` is from the caller, read from the vouches the caller can read: 1, 2 or null
+(unknown).
+
+| parameter | in | required | description |
+|---|---|---|---|
+| `of` | query | yes | The sign-in principal to place in the caller's graph. |
+
+Responses: `200` `object`, `401`, `403`, `404`, `422` `HTTPValidationError`.
+
 ## Credentials
 
 ### GET /credentials/self
@@ -1207,6 +1231,15 @@ Body: application/json, `Passphrase`.
 Responses: `200` `object`, `401`, `403`, `409`, `422` `HTTPValidationError`.
 
 ## Grant requests
+
+### GET /grants/requests
+
+List Waiting.
+
+The grant requests waiting for the caller's answer, oldest first: each on a resource they
+administer, with `entry`, the grant its approval writes, which their proof names.
+
+Responses: `200`, `401`.
 
 ### POST /grants/requests
 
@@ -1462,6 +1495,19 @@ admin of it may list them.
 
 Responses: `200` list of `ReadReceiptResponse`, `401`, `403`, `422` `HTTPValidationError`.
 
+### POST /grants/require-slip
+
+Require Slip Endpoint.
+
+Whether a write that leaves the person's store (a send) may go: always in their own session;
+for an agent acting for them, only on their permission slip for this request
+(`services.agent_slip`). Without one the request is put in their Inbox to sign and this answers
+403 `slip_required`, naming it. A service asks this before such a write, and writes only on 204.
+
+Body: application/json, `RequireSlipRequest`.
+
+Responses: `204`, `401`, `403`, `422` `HTTPValidationError`.
+
 ### GET /grants/roles
 
 List Roles.
@@ -1470,6 +1516,22 @@ The role presets a share or invite offers, each with the actions it grants. A cl
 names a grant by the role whose actions it holds exactly, and sends the role's actions.
 
 Responses: `200` `RolesResponse`, `401`.
+
+### GET /grants/to-person/{person_id}
+
+To Person Endpoint.
+
+Whom a share to this person reaches: each principal a verified sign-in handle names
+through the caller's own same-as links, with that link, and each unverified handle an invite
+can go to. The web makes one grant to each
+(`POST /grants` with `via_person` and `via_link`), on the person's proof as for any grant, and
+makes each owed grant the same way: a sign-in joined after a share extends it.
+
+| parameter | in | required | description |
+|---|---|---|---|
+| `person_id` | path | yes | The person artifact a share is made to. |
+
+Responses: `200` `ToPersonResponse`, `401`, `404`, `422` `HTTPValidationError`.
 
 ### GET /grants/{grant_id}
 
@@ -1601,6 +1663,69 @@ Drop a held widening; nothing is written.
 | `held_id` | path | yes |  |
 
 Responses: `200` `HeldReachRejected`, `401`, `404`, `422` `HTTPValidationError`.
+
+## Key custody
+
+### POST /custody/close
+
+Close Key.
+
+Close your key for this sign-in: its requests are not served it from now on.
+
+Responses: `200` `object`, `401`, `403`.
+
+### POST /custody/delegation
+
+Open For Delegation.
+
+Open your key, open for this sign-in, for an agent's delegation you issued, named by its
+`jti`, until `for_s` seconds from now and never past this sign-in's own open; closing this
+sign-in closes it too. The delegation's requests are served it while they act for you, so a
+delegation someone else issued is never served it, and a delegation whose token has ended is
+refused before it reaches the key.
+
+Body: application/json, `DelegationRequest`.
+
+Responses: `200` `object`, `401`, `403`, `409`, `422` `HTTPValidationError`.
+
+### POST /custody/job
+
+Approve Job.
+
+Approve a job on your job grant to run on this node: its own key is made here, sealed to
+this device, and the newest key of each collection the grant reaches is wrapped to it through
+your open key. Its firings open those keys with the job's key alone, until the grant ends. On
+the operator's hosted node it is refused unless `approve_hosted` says the operator's node may
+hold the job's key. Returns the job's principal and the collections wrapped to it.
+
+Body: application/json, `JobRequest`.
+
+Responses: `200` `object`, `401`, `403`, `409`, `422` `HTTPValidationError`.
+
+### POST /custody/open
+
+Open Key.
+
+Open your key for this sign-in until `for_s` seconds from now: every request of the same
+sign-in (the Origin session its token names), and no other, is served it. `existed` is false for a person
+with no key yet: their first write mints one, wrapped under this secret. With `add_secret`, the
+opened key is also wrapped under that secret, so a second device or a recovery secret opens it
+once this one is lost. `secrets` is how many secrets now open the key: with one alone, its loss
+loses the key, so the app asks the person for a recovery secret.
+
+Body: application/json, `OpenRequest`.
+
+Responses: `200` `object`, `401`, `403`, `409`, `422` `HTTPValidationError`.
+
+### GET /custody/remaining
+
+Still With Node.
+
+How many principals' keys the node still opens, for a platform admin: `node`, not yet
+opened by their principal, and `moving`, kept with the node until a second sign-in confirms
+the principal's secret. Counts only; no one is named.
+
+Responses: `200` `object`, `401`, `403`, `409`.
 
 ## Keys
 

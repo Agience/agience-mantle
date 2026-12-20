@@ -109,7 +109,7 @@ from typing import (
     Tuple,
 )
 
-from mantle.search.mantle.sse.keys import collection_sse_key
+from mantle.search.mantle.sse.keys import collection_sse_key, collection_sse_keys
 from mantle.search.ingest.collection_frame import (
     CollectionDigest,
     dumps_digest,
@@ -205,12 +205,16 @@ class DigestSlot:
         ``TokenNarrower._entries`` takes for an unreadable posting list.
         """
         try:
-            key = collection_sse_key(self._oracle, principal_id, request, collection_id)
+            keys = collection_sse_keys(self._oracle, principal_id, request, collection_id)
         except MasterKeyMissing:
             return None
-        token = digest_slot_token(key, collection_id)
-        blob = self._postings.get_posting(principal_id, token)
-        if blob is None:
+        # The newest version of the collection key the digest was put under.
+        for key in keys:
+            token = digest_slot_token(key, collection_id)
+            blob = self._postings.get_posting(principal_id, token)
+            if blob is not None:
+                break
+        else:
             return None
         try:
             return loads_digest(

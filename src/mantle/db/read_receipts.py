@@ -13,7 +13,8 @@ per hit, and none from work no request asked for (indexing, migration, a mesh me
 with no queue. A service principal's reads are the node's own and leave none.
 
 Local, never replicated: the node that served the read keeps its receipt. Listed by `list_for` for
-a collection's admins (`GET /grants/receipts`, the `list_read_receipts` tool).
+a collection's admins (`GET /grants/receipts`, the `list_read_receipts` tool). Kept for the Trash
+window and no longer (`expire`, run by `services.trash.expire_events`).
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ DDL = [
          at            REAL NOT NULL
        )""",
     "CREATE INDEX IF NOT EXISTS ix_read_receipt_collection ON read_receipt(collection_id, id)",
+    "CREATE INDEX IF NOT EXISTS ix_read_receipt_at ON read_receipt(at)",
 ]
 
 #: The principal types whose reads leave receipts: a person and a key acting for one. A `service`
@@ -88,6 +90,12 @@ def write(queue: dict, db=None) -> int:
         cur.executemany("INSERT INTO read_receipt(collection_id, artifact_id, reader_id, reader_type, "
                         "at) VALUES(?, ?, ?, ?, ?)", rows)
     return len(rows)
+
+
+def expire(db, before: float) -> int:
+    """Delete the receipts written before `before` (epoch seconds). The receipts deleted."""
+    with db.artifacts.db.write() as cur:
+        return int(cur.execute("DELETE FROM read_receipt WHERE at < ?", (float(before),)).rowcount or 0)
 
 
 def list_for(db, collection_id: str, *, limit: int = 100, before: Optional[int] = None) -> List[dict]:

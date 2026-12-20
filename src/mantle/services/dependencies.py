@@ -179,14 +179,17 @@ class AuthContext:
     grant_key_id: Optional[str] = None                  # id of the root grant, if auth was via grant key
     #: The machine acting FOR the subject, when one is: the acting server for a
     #: delegation (``act.sub``), the OAuth client id for an ``mcp_client`` (``aud``).
-    #: Provenance only — never an authorization input, which is why both principal types
-    #: can name their actor here without either of them gaining reach by doing so.
+    #: It gains no reach: naming an actor only narrows what the caller may do on its own, since a
+    #: write that widens access by an actor needs the person's permission slip (`agent_slip`).
     actor: Optional[str] = None
     #: Which service's signature asked Origin for this delegation (`act.iss`): the persona itself
     #: when it signed with its own enrolled key, `chorus` when the shared identity asked. The actor
     #: is PROVEN only when this names it (`agience-server-<signer>` == `actor`); the release of a
     #: secret (`POST /artifacts/{id}/use`) demands that, and nothing else reads it.
     actor_signer: Optional[str] = None
+    #: The person's permission slip an agent sent with this request (`agent_slip.HEADER`), for a
+    #: write below the route that asks one (`agent_slip.require`).
+    permission_slip: Optional[str] = None
     authority: Optional[str] = None                     # issuer / authority identity (external IdP = tenant)
     host_id: Optional[str] = None                       # host identity (platform instance)
     email: Optional[str] = None                         # profile email from token claims (external IdP login)
@@ -203,15 +206,15 @@ class AuthContext:
     bearer_grant: Optional[GrantEntity] = None           # convenience: grant resolved from Bearer grant key
     target_artifact_id: Optional[str] = None             # artifact scoping from prefixed Bearer token ({id}:agk_xxx)
     #: The ``scope`` claim, when the token carries one. Origin issues system delegations under a
-    #: named purpose and stamps the matching scope — ``platform.email.send``,
+    #: named purpose and stamps the matching scope — ``platform.credential.use``,
     #: ``platform.stripe.resolve`` — and its purpose table says why: "Scoped to one capability,
     #: like every entry here, so it cannot be widened into a general secret-reader."
     #:
     #: This field is half of making that true. Measured 2026-08-26: ``payload.get("scope")``
     #: appeared nowhere in ``agience-mantle/src``. The delegation branch below returns
     #: ``principal_type="user"``, so a scoped platform token became an ordinary user principal
-    #: carrying `platform-system`'s full grants — a `platform-mail` token authenticated identically
-    #: to a `platform-stripe` one, and both reached whatever that principal reached.
+    #: carrying `platform-system`'s full grants — a `platform-credential` token authenticated
+    #: identically to a `platform-stripe` one, and both reached whatever that principal reached.
     #:
     #: Recorded here; enforced by :func:`_enforce_token_scope`. Provenance alone would repeat the
     #: gap — the claim was always present, it was never consulted.
@@ -494,35 +497,27 @@ _PLATFORM_SCOPE_PREFIX = "platform."
 
 
 def _scope_allows(scope: str, method: str, path: str) -> bool:
-    """Is *scope* permitted to make this request?
+    """Is *scope* permitted to make this request? Each platform scope is pinned to the routes and
+    ids its one caller reaches; any other scope reaches nothing.
 
-    Both entries were derived from the only caller, `chorus/src/ophan/server.py`, measured
-    2026-08-26 — not from the scope names:
-
-        platform.email.send POST {MANTLE}/artifacts/{op_id}/op/invoke (server.py:269)
-        platform.stripe.resolve POST {MANTLE}/secrets/reveal (server.py:351)
-
-    Safe to make strict: `grep -c "system-delegation" origin.log` is 0 on 71/home, so this
-    exchange has never run and there is no live traffic to break.
-
-    `platform.stripe.resolve`'s target route does not exist — `/secrets/reveal` is one of the ten
-    dead in-house callers, deliberately left because it fails closed and loud. It is listed anyway:
-    this table says what a scope may reach, and a scope whose only destination 404s is a separate
-    problem from a scope that may reach everything.
+        platform.credential.use (Iris)   GET an authorizer, POST /artifacts/{credential}/use
+        platform.stripe.resolve (Ophan)  POST /secrets/reveal
     """
-    if scope == "platform.email.send":
-        # Iris's platform mail (2026-10-19): read the platform authorizer's settings, and have its
-        # two credentials released for use, sealed to Iris. Pinned to those three ids, so the token
-        # reaches nothing else in the store. It allowed only `POST .../op/invoke`, a route Mantle
-        # does not serve (operations are Crystal's), so it reached nothing at all.
+    if scope == "platform.credential.use":
+        # The platform's own credentials: its mail sender (`seed_provisioning/platform_email`) and
+        # its OAuth clients (`seed_provisioning/platform_oauth`). Read each authorizer, and have
+        # each of its credentials released for use, sealed to Iris, where the credential names.
+        # Pinned to those ids, so the token reaches nothing else in the store.
         from mantle.services.seed_provisioning.platform_email import platform_mail_ids
-        ids = platform_mail_ids()
-        if not ids:
-            return False
-        if method == "GET" and path.rstrip("/") == f"/artifacts/{ids['authorizer']}":
-            return True
-        return method == "POST" and path in (f"/artifacts/{ids['client_secret']}/use",
-                                             f"/artifacts/{ids['refresh_token']}/use")
+        from mantle.services.seed_provisioning.platform_oauth import platform_oauth_ids
+        for ids in [platform_mail_ids()] + platform_oauth_ids():
+            if not ids:
+                continue
+            if method == "GET" and path.rstrip("/") == f"/artifacts/{ids['authorizer']}":
+                return True
+            if method == "POST" and path in {f"/artifacts/{v}/use" for k, v in ids.items() if k != "authorizer"}:
+                return True
+        return False
     if scope == "platform.stripe.resolve":
         return method == "POST" and path.rstrip("/") == "/secrets/reveal"
     return False
@@ -599,9 +594,14 @@ NARROWED_SCOPE_ROUTES = {
     "persona:seraph": (_PLATFORM_OPERATORS,),
     "persona:crystal": (_PLATFORM_OPERATORS,),
     # A native client's sign-in Origin narrows to Mantle (`NARROW_CLIENTS` there, mantle-login's):
-    # the owner's home node, enrolled and dialled on their own sign-in, and nothing else.
+    # the owner's home node, enrolled, dialled and kept in step on their own sign-in (the upstream
+    # round lists the owner's roots and reads and applies rows under each, `mesh.core_plane`), and
+    # nothing else.
     "mantle:home": (("POST", re.compile(r"^/keys/home-enrol/?$")),
-                    *((m, re.compile(r"^/mesh/plane/.+$")) for m in ("GET", "HEAD", "PUT"))),
+                    *((m, re.compile(r"^/mesh/plane/.+$")) for m in ("GET", "HEAD", "PUT")),
+                    ("GET", re.compile(r"^/core/roots/?$")),
+                    ("GET", re.compile(r"^/core/peer/[^/]+/(digest|keys/\d+|wait)/?$")),
+                    ("POST", re.compile(r"^/core/peer/[^/]+/(rows|apply)/?$"))),
 }
 
 _GET_ID = ("GET", re.compile(rf"^/artifacts/{_ID}/?$"))
@@ -657,7 +657,10 @@ NARROWED_SERVER_ROUTES = {
                 _RECALL, _OP, ("GET", re.compile(r"^/type-definitions/[^/]+/?$")),
                 ("GET", re.compile(r"^/status/?$")),
                 _CORE_GET_ID, _CORE_GET_CHILDREN, _CORE_VISIBLE, _CORE_SEARCH, _CORE_CREATE,
-                _CORE_FILE),
+                _CORE_FILE,
+                # A type's operation that writes as the person (a notice's Done and Snooze, an
+                # update that keeps a blanked title): Mantle decides it by the person's Update.
+                _CORE_PUT_ID),
 }
 _SERVER_PREFIX = "agience-server-"
 #: The desktop relay a person connects (`relay`, scope `relay:host`) is served by Crystal: Origin
@@ -977,8 +980,8 @@ def reach_actions_of(auth: Any) -> Optional[frozenset]:
 #: What a persona's own delegation reaches beyond `NARROWED_SERVER_ROUTES` when it is a timer's
 #: (`job_reach`): Lumen writes the timer's state back and listens on the event stream for what a
 #: trigger watches, and Crystal closes the run record it opened inside the reach. No other
-#: delegation of either patches or listens.
-JOB_SERVER_ROUTES = {"lumen": (_PATCH_ID, _EVENTS), "crystal": (_PATCH_ID, _CORE_PUT_ID)}
+#: delegation of Lumen's patches or listens, and none of Crystal's patches.
+JOB_SERVER_ROUTES = {"lumen": (_PATCH_ID, _EVENTS), "crystal": (_PATCH_ID,)}
 
 #: What a timer's work calls, each addressed by id or creating inside one, so that every one is
 #: decided by `check_access` against the reach. The event stream is among them because it asks
@@ -1435,8 +1438,13 @@ async def get_auth(
         store_db=store_db,
         request=request,
     )
-    if request is not None and auth.user_id:
-        request.state.user_id = auth.user_id
+    if request is not None:
+        # The rate limit counts this request's credential in a window of its own from now on.
+        request.state.credential_accepted = True
+        if auth.user_id:
+            request.state.user_id = auth.user_id
+        from mantle.services.agent_slip import HEADER
+        auth.permission_slip = request.headers.get(HEADER)
 
     # Before the acting principal is published, deliberately. `set_acting_principal` is what lets
     # the key oracle issue material to this caller — so a token being refused for scope must not

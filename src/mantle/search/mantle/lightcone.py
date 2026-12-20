@@ -794,6 +794,25 @@ class LightConeResolver:
                 db_store.active_holders_on(_store_of(self._db), resource_id)
                 if g.effect == want and g.mask.carries(action)]
 
+    def readers(self, resource_id: str, action: str) -> List[str]:
+        """Every person a grant could admit to `action` on `resource_id`: the user grantees of the
+        allow grants on it and on each node above it by a `contains` edge
+        (`lattice_api.contains_ancestors`), and the members of a group grantee as their tokens
+        stated them (`group_claims.members`). Candidates: whether each is admitted is still the
+        grant check's. Only the resource's own grantees when the nodes above are more than
+        `NEAR_SEEDS_CAP` or cannot be read."""
+        from mantle.db.lattice_api import contains_ancestors
+        try:
+            above = contains_ancestors(_store_of(self._db), [resource_id], NEAR_SEEDS_CAP)
+        except Exception:  # noqa: BLE001 — no edge read here: the resource's own grantees
+            above = None
+        out: Dict[str, None] = {}
+        for node in sorted(above or {resource_id}):
+            for who, kind in self.holders(node, action):
+                out.update(dict.fromkeys((who,) if kind == "user" else
+                                         group_claims.members(who) if kind == "group" else ()))
+        return [p for p in out if p]
+
     def _holds_grants(self, principal_type: str) -> bool:
         from mantle.db.lattice_api import LatticeDatabase
         return (principal_type != "grant_key" and isinstance(_store_of(self._db), LatticeDatabase)

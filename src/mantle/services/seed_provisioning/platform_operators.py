@@ -277,25 +277,13 @@ def ensure_definitions_grant(db: Database, operator: str, collection_id: str) ->
 
 
 def _as_operator(operator: str):
-    """Act as the operator for the provisioning. When the operator is already acting, on their own
-    request through the admin seed route, keep that principal and the credential it carries: under
-    custody a bare principal of the same id is given no key, and the provisioning fails
-    (the home test node; the admin route is used rather than a job grant)."""
-    from contextlib import nullcontext
-
-    from mantle.services.acting_principal import acting_as, current_acting_principal
-
-    current = current_acting_principal()
-    if (current is not None and str(getattr(current, "principal_id", "")) == str(operator)
-            and getattr(current, "principal_type", "") == "user"):
-        return nullcontext()
-    return acting_as(operator, principal_type="user", scope="platform.operators-provisioning")
+    from mantle.services.seed_provisioning.platform_email import as_operator
+    return as_operator(operator)
 
 
 def _carries_credential() -> bool:
-    """The acting principal carries a credential of its own that Origin can verify."""
-    from mantle.services.acting_principal import current_acting_principal
-    return getattr(current_acting_principal(), "credential", None) is not None
+    from mantle.services.seed_provisioning.platform_email import carries_credential
+    return carries_credential()
 
 
 def ensure_platform_operators(db: Database) -> bool:

@@ -1,35 +1,36 @@
 import json
 import logging
 import logging.config
+import re
 import time
 from pathlib import Path
 
 
-class RedactAccessQueryFilter(logging.Filter):
-    """Remove query strings from uvicorn access logs.
+_ID = re.compile(r"[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}", re.I)
 
-    Uvicorn's access logger includes the raw request target, which can contain
-    sensitive query parameters (OAuth `code`, share tokens, etc.). Strip the
-    query string so these values never land in stdout logs.
+
+class RedactAccessFilter(logging.Filter):
+    """Keep who and what out of uvicorn's request lines.
+
+    Uvicorn's access and WebSocket lines start with the client's address and carry the raw request
+    target, whose query can hold secrets (OAuth `code`, share tokens) and whose path names
+    artifacts. A line keeps the method, the route's shape and the status: the address becomes
+    `-`, the query is dropped and each id in the path becomes `:id`. The host's journal then holds
+    nothing that names a person or what they opened, whatever its own retention.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:  # noqa: A003
         try:
             args = record.args
-            # Uvicorn access log args: (client_addr, method, path, http_version, status_code)
-            # Uvicorn error WebSocket args: (client_addr, path_with_query, status)
-            # Scan all tuple elements and strip query strings from any that look
-            # like URL paths (start with "/" and contain "?").
             if not isinstance(args, tuple):
                 return True
             new_args = list(args)
-            changed = False
+            if new_args and str(record.msg).startswith('%s - "'):
+                new_args[0] = "-"
             for i, arg in enumerate(new_args):
-                if isinstance(arg, str) and arg.startswith("/") and "?" in arg:
-                    new_args[i] = arg.split("?", 1)[0]
-                    changed = True
-            if changed:
-                record.args = tuple(new_args)
+                if isinstance(arg, str) and arg.startswith("/"):
+                    new_args[i] = _ID.sub(":id", arg.split("?", 1)[0])
+            record.args = tuple(new_args)
         except Exception:
             # Never break logging.
             pass

@@ -363,6 +363,10 @@ def resolve_type_definition(content_type: str, *, roots: Optional[List[Path]] = 
         if base is not None:
             merged = _deep_merge(base, own)
             sources = parent_sources + sources
+            # A type's name is its own: a parent's label would name every child the same.
+            own_label = (own.get("ui") or {}).get("label")
+            if isinstance(merged.get("ui"), dict) and own_label is None:
+                merged["ui"] = {k: v for k, v in merged["ui"].items() if k != "label"}
 
     validation_errors = _collect_type_validation_errors(merged)
     if validation_errors:

@@ -64,7 +64,7 @@ def content_key(monkeypatch):
     # Collection-scoped content is keyed under the collection's own key; stubbed the same way.
     monkeypatch.setattr(
         content_crypto, "_default_collection_key",
-        lambda principal_id, collection_id, *, may_create=False, creator_id=None: b"\x02" * 32,
+        lambda *_a, **_k: (b"\x02" * 32, 1),
     )
 
 

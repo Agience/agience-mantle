@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agience-mantle"
-version = "0.3.9"
+version = "0.3.10"
 description = "Agience Mantle — the standalone data store: SQLite + encrypted content-addressed filesystem, artifacts/collections with immutable version lineage, CRUDEASIO access grants, and a Merkle-synced mesh. Runs with zero external database processes."
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -262,6 +262,11 @@ mantle-follow = "mantle.scripts.follow:main"
 # `mantle-login` signs a person in through the OIDC issuer the node trusts, by the device grant
 # (no browser on this machine), and keeps the token for `mantle-import` and an HTTP MCP client.
 mantle-login = "mantle.scripts.login:main"
+
+# The release tool reads the data migrations a release runs from the installed build, so each step
+# ships with its module (`mantle.release`).
+[project.entry-points."agience.release"]
+migrations = "mantle.release"
 
 [tool.setuptools.packages.find]
 where = ["src"]

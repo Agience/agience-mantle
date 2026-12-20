@@ -41,6 +41,13 @@ ALLOWED = {
     # The collapse pass lists a person's own grants to revoke those containment covers; whether
     # each is covered is diamond's answer (`Visible`, `lightcone.held_up_chain`).
     "system/collapse_grants.py::_held",
+    # A share to a person finds the grants it wrote to that person's principals, to revoke those
+    # an unjoin ends and to extend it to a sign-in joined later: grant management, not a decision
+    # on access.
+    "services/person_share.py::_active_to",
+    # A sharing zone finds the grants it made (via_zone), to revoke those a change or a delete no
+    # longer owes and to add those it now owes: grant management, not a decision on access.
+    "services/zones.py::_made_by",
     # Provisioning makes a grant only where none is held, and revokes the seed grants.
     "services/seed_provisioning/platform_operators.py",
     "services/seed_provisioning/user_provisioning.py",

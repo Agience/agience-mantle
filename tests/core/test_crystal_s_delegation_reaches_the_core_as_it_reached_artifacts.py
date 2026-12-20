@@ -1,5 +1,6 @@
 """Crystal's server delegation reaches the core's routes that answer what its `/artifacts` routes
-answered, and no more.
+answered, and the core's update, which a type's operation writes through as the person (a notice's
+Done and Snooze): Mantle decides that write by the person's own Update. It erases nothing.
 
 Crystal's client reads and writes the core (`crystal/mantle.py`): a person's New workspace goes
 through Crystal's `/types/name`, and Crystal reads the core on the delegation Origin narrowed to it.
@@ -38,10 +39,10 @@ REACHED = [
     ("POST", "/core/nodes"),
     ("POST", f"/core/nodes/{NODE}/children"),
     ("POST", f"/core/nodes/{NODE}/links"),
+    ("PUT", f"/core/nodes/{NODE}"),
 ]
 
 REFUSED = [
-    ("PUT", f"/core/nodes/{NODE}"),
     ("DELETE", f"/core/nodes/{NODE}"),
     ("POST", f"/core/nodes/{NODE}/trash"),
     ("DELETE", f"/core/nodes/{NODE}/links/member"),
@@ -55,7 +56,7 @@ def test_crystal_reads_and_files_on_the_core(method, path):
 
 
 @pytest.mark.parametrize("method,path", REFUSED)
-def test_crystal_changes_and_erases_nothing_on_the_core(method, path):
+def test_crystal_erases_nothing_on_the_core(method, path):
     with pytest.raises(HTTPException) as e:
         D.enforce_narrowed_bounds(_crystal(), _req(method, path))
     assert e.value.status_code == 403

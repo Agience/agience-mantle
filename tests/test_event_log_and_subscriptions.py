@@ -8,7 +8,7 @@ missed. That is what these two pieces provide, and what this suite pins.
   §2  replay — a cursor resumes exactly, filters apply, and nothing is served twice
   §3  subscriptions as artifacts — the codec round-trips, and the cursor persists through the
       ordinary artifact path rather than a private one
-  §4  retention — trimming is an operator's decision and is never taken automatically
+  §4  retention — the log never trims itself; the Trash window does, past every cursor
 
 The load-bearing claim throughout is the at-least-once contract: read forward from a cursor, act,
 then advance. Redelivery is permitted; loss is not.
@@ -320,18 +320,9 @@ def test_a_delivery_class_typo_reads_as_durable_not_as_live():
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 
 def test_the_log_never_trims_itself(log):
-    """Retention is an operator's fact about their disk and their slowest consumer. Trimming past a
-    live cursor turns at-least-once into at-most-once for that subscriber, so it is a call someone
-    makes, never a default that makes it for them."""
+    """Appending trims nothing: expiry is the Trash window's, held to the slowest cursor
+    (`test_every_per_event_store_expires_past_its_window`)."""
     for i in range(200):
         log.append(_event("artifact.created", payload={"i": i}))
     assert len(log.read_since("", limit=1000)) == 200
 
-
-def test_pruning_keeps_the_most_recent_events(log):
-    for i in range(20):
-        log.append(_event("artifact.created", payload={"i": i}))
-    removed = log.prune(keep_last=5)
-    assert removed == 15
-    kept = log.read_since("", limit=1000)
-    assert [e.payload["i"] for e in kept] == [15, 16, 17, 18, 19]

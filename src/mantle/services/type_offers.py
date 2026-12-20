@@ -836,15 +836,17 @@ def known_types() -> List[str]:
 @functools.lru_cache(maxsize=1)
 def own_readable_types() -> frozenset:
     """The types Mantle itself reads before any person's key is issued: issuers at token
-    verification, anchors and crosswalks at recall routing, subscriptions on the delivery paths.
+    verification, anchors and crosswalks at recall routing, subscriptions on the delivery paths,
+    and sharing zones inside the create of every other artifact (`services.zones`).
     Their context is configuration on a shard that holds no published definition of them, as a
     shard that runs no Crystal holds none."""
     from mantle.entities.subscription import SUBSCRIPTION_CONTENT_TYPE
     from mantle.search.anchors.crosswalk_artifact import CROSSWALK_CONTENT_TYPE
     from mantle.services.bootstrap_types import ANCHOR_CONTENT_TYPE
     from mantle.services.issuers import ISSUER_CONTENT_TYPE
+    from mantle.services.zones import ZONE
     return frozenset({ISSUER_CONTENT_TYPE, ANCHOR_CONTENT_TYPE, CROSSWALK_CONTENT_TYPE,
-                      SUBSCRIPTION_CONTENT_TYPE})
+                      SUBSCRIPTION_CONTENT_TYPE, ZONE})
 
 
 def readable_context(content_type: Any) -> bool:

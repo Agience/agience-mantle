@@ -162,6 +162,8 @@ async def test_a_group_grant_is_made_from_the_group_s_name_and_tenant(tmp_path, 
     from .test_there_is_no_promotion_state import USER, real_node
     node = real_node(tmp_path, monkeypatch)
     monkeypatch.setattr(grants_router, "_require_admin", lambda *a, **k: None)   # admin is not under test
+    lattice_api.create_grant(node, Grant(id="g-own", resource_id="W", grantee_type=Grant.GRANTEE_USER,
+                                         grantee_id=USER, granted_by=USER, can_read=True))  # what it hands on
     auth = AuthContext(principal_id=USER, principal_type="user", user_id=USER)
     body = grants_router.CreateGrantRequest(resource_id="W", grantee_type="group", grantee_id="Engineering",
                                             group_authority=TENANT, can_read=True)

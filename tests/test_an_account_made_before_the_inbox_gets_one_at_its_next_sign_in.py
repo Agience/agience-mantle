@@ -1,9 +1,10 @@
 """An account made before the Inbox existed gets an Inbox at its next sign-in.
 
 Such an account has workspaces of its own, none of them its Inbox. Its oldest is named something
-else, so it has no Inbox (`inbox_of`), it is not made (`account_made`), and its next list makes its
-derived Inbox (`inbox_workspace_id`), leaving its own workspaces as they are. An account whose
-oldest workspace is named Inbox, under any id, already has one and gets no second.
+else or nothing at all, so it has no Inbox (`inbox_of`), it is not made (`account_made`), and its
+next list makes its derived Inbox (`inbox_workspace_id`), leaving its own workspaces as they are.
+An account with a workspace of its own named Inbox, under any id, already has one and gets no
+second.
 Runs on a real node: real store, real light cone, real sealing.
 """
 from __future__ import annotations
@@ -42,8 +43,9 @@ async def _listed(db):
     return [item["id"] for item in page["items"]]
 
 
-async def test_an_account_with_only_other_workspaces_gets_an_inbox_and_keeps_them(db):
-    projects = _make(db, "Projects")
+@pytest.mark.parametrize("first", ["Projects", ""])
+async def test_an_account_with_only_other_workspaces_gets_an_inbox_and_keeps_them(db, first):
+    projects = _make(db, first)
     notes = _make(db, "Notes")
     assert up.inbox_of(db, USER) is None
     assert not account_made(db, USER)
@@ -56,7 +58,7 @@ async def test_an_account_with_only_other_workspaces_gets_an_inbox_and_keeps_the
     assert listed[:2] == [projects, notes] and inbox in listed
     with acting_as(USER, principal_type="user"):
         assert up.db_get_collection_by_id(db, inbox).name == "Inbox"
-        assert up.db_get_collection_by_id(db, projects).name == "Projects"
+        assert (up.db_get_collection_by_id(db, projects).name or "") == first
     up._made.discard(USER)
     assert await _listed(db) == listed                        # a later sign-in makes no second
 
@@ -64,6 +66,14 @@ async def test_an_account_with_only_other_workspaces_gets_an_inbox_and_keeps_the
 async def test_an_account_whose_oldest_workspace_is_its_inbox_gets_no_second(db):
     inbox = _make(db, "Inbox")
     _make(db, "Projects")
+    assert up.inbox_of(db, USER) == inbox
+    assert account_made(db, USER)
+    assert up.inbox_workspace_id(USER) not in await _listed(db)
+
+
+async def test_an_account_whose_inbox_is_not_its_oldest_gets_no_second(db):
+    _make(db, "")
+    inbox = _make(db, "Inbox")
     assert up.inbox_of(db, USER) == inbox
     assert account_made(db, USER)
     assert up.inbox_workspace_id(USER) not in await _listed(db)

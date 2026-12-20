@@ -1,7 +1,8 @@
 """A person whose first workspace was made only in the current store (everyone who signed up after
 the core was migrated) has an Inbox on the core from their first request, under the id the
 current store gives it, so the web app opens a workspace for them. One with a workspace of their
-own already gets no second one, and making it twice makes one."""
+own named Inbox already gets no second one, one whose workspaces are named otherwise or not at
+all gets one, and making it twice makes one."""
 from __future__ import annotations
 
 import os
@@ -66,9 +67,10 @@ def test_one_whose_oldest_workspace_is_their_inbox_gets_no_second(world):
     assert [w["id"] for w in _workspaces(client)] == [made]
 
 
-def test_one_made_before_the_inbox_gets_one_and_keeps_their_own(world):
+@pytest.mark.parametrize("title", ["Desk", ""])
+def test_one_made_before_the_inbox_gets_one_and_keeps_their_own(world, title):
     client, core, who = world
-    made = _made_first(client, core, who, "Desk")
+    made = _made_first(client, core, who, title)
     assert [w["id"] for w in _workspaces(client)] == [made, inbox_workspace_id("bob")]
     core.inboxed.clear()
     assert [w["id"] for w in _workspaces(client)] == [made, inbox_workspace_id("bob")]

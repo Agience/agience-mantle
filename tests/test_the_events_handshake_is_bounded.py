@@ -114,7 +114,7 @@ def test_resolution_runs_off_the_event_loop(resolves_to):
 
 def test_a_platform_scoped_token_is_refused_on_the_socket(resolves_to):
     resolves_to(AuthContext(user_id="u-1", principal_id="u-1", principal_type="user",
-                            scope="platform.email.send"))
+                            scope="platform.credential.use"))
     ws = _FakeWs()
     _, session = _run(ws)
     assert session is None

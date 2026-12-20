@@ -118,7 +118,7 @@ def sign_service_jwt(audience: str = "mantle", ttl_seconds: int = _TTL,
     if additional_claims:
         for k, v in additional_claims.items():
             claims.setdefault(k, v)
-    return _jwt.encode(claims, _pem(), algorithm="RS256", headers={"kid": _kid()})
+    return _jwt.encode(claims, _private_key(), algorithm="RS256", headers={"kid": _kid()})
 
 
 #: `(pem, kid)`: the `kid` worked out once per key.

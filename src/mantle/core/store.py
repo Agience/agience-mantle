@@ -734,6 +734,26 @@ class Store:
             f"SELECT n.id FROM nodes n JOIN r ON n.id = r.id WHERE n.content_type IN ({types}) "
             "ORDER BY n.id", (json.dumps(list(roots)), *content_types))]
 
+    def changed_under(self, roots: Sequence[str], *, after: Optional[Tuple[float, str]] = None,
+                      limit: int = 50) -> List[Tuple[Node, str]]:
+        """The nodes at or below `roots`, newest change first (`updated_at`, then id), below
+        `after` (a node's `(updated_at, id)`) when given: at most `limit` of them, each with the
+        container it sits in (a root, itself). A node in two containers comes once."""
+        if not roots:
+            return []
+        t, last = after if after is not None else (float("inf"), "")
+        out: Dict[str, Tuple[Node, str]] = {}
+        for r in self.connect().execute(
+                "WITH RECURSIVE r(id, via) AS (SELECT value, value FROM json_each(?) UNION "
+                "SELECT e.dst, e.src FROM edges e JOIN r ON e.src = r.id) "
+                "SELECT n.id, n.root_id, n.content_type, n.created_at, n.updated_at, n.sealed, "
+                "n.content_ref, r.via FROM nodes n JOIN r ON n.id = r.id "
+                "WHERE n.updated_at < ? OR (n.updated_at = ? AND n.id < ?) "
+                "ORDER BY n.updated_at DESC, n.id DESC LIMIT ?",
+                (json.dumps(list(roots)), t, t, last, int(limit))):
+            out.setdefault(r[0], (Node(*r[:7]), r[7]))
+        return list(out.values())
+
     # -- grants -----------------------------------------------------------------------------
 
     def put_grant(self, grant: GrantRow) -> None:

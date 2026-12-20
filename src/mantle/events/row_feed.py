@@ -220,26 +220,21 @@ class KeptLog:
 
     # -- retention ---------------------------------------------------------------------
 
-    def prune(self, *, keep_last: int) -> int:
-        """Drop all but the most recent *keep_last* events per origin. Returns rows removed.
+    def expire(self, *, before: float, floor: Any) -> int:
+        """Drop the events older than `before` (epoch seconds) that every durable reader has read:
+        per origin, those at or below `floor`'s mark, the newest kept so the origin's next seq
+        follows on. An origin `floor` does not name keeps every event. Returns rows removed.
 
-        Uncalled by default, and deliberately so: retention is an operator's fact about their disk
-        and their slowest consumer, not a constant this module can know. Trimming past a live
-        subscriber's cursor turns at-least-once into at-most-once for that subscriber, which is why
-        this is a call an operator makes rather than a default that makes it for them.
+        `floor` is the slowest live cursor (`services.trash.expire_events`), so no subscriber
+        resuming from its cursor misses an event.
         """
         removed = 0
         with self.conn.write() as cur, self._lock:
-            for row in cur.execute("SELECT DISTINCT _origin FROM kept_event").fetchall():
-                origin = str(row[0])
-                keep = cur.execute(
-                    "SELECT _seq FROM kept_event WHERE _origin = ? "
-                    "ORDER BY _seq DESC LIMIT 1 OFFSET ?",
-                    (origin, max(0, int(keep_last)) - 1 if keep_last > 0 else 0)).fetchone()
-                if keep is None:
-                    continue
-                result = cur.execute("DELETE FROM kept_event WHERE _origin = ? AND _seq < ?",
-                                     (origin, int(keep[0])))
+            for origin, seq in Cursor.parse(floor).to_dict().items():
+                result = cur.execute(
+                    "DELETE FROM kept_event WHERE _origin = ? AND _seq <= ? AND ts < ? AND _seq < "
+                    "(SELECT MAX(_seq) FROM kept_event WHERE _origin = ?)",
+                    (origin, int(seq), float(before), origin))
                 removed += int(result.rowcount or 0)
         return removed
 
@@ -274,6 +269,11 @@ class RowFeed:
         out.rows += kept.rows
         out.extend(e for e in kept if e.origin == self.kept.origin)
         return out
+
+    def expire(self, *, before: float, floor: Any) -> int:
+        """Expire the kept log (`KeptLog.expire`). The rows are the store itself and are never
+        expired here."""
+        return self.kept.expire(before=before, floor=floor)
 
     def append(self, event: Event) -> Optional[Cursor]:
         """A core write's event (`origin=CORE_ORIGIN`, no seq) is kept, and takes its place in the

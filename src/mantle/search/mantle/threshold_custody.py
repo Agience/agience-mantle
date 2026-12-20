@@ -165,18 +165,20 @@ def _acting_kind():
     return acting, is_system
 
 
-def is_persons_own_credential(acting) -> bool:
+def is_persons_own_credential(acting, scope: str = "") -> bool:
     """Does `acting` carry a person's own credential: their access token, or a person delegation
     with no scope, not narrowed and not a persona's (review 26, L2)? Only such a credential splits
     a whole key on a call. A persona's server delegation, Ember's narrowed delegation, background
-    work and a seed never do."""
+    work and a seed never do. A call that names `scope` also takes the person's own sign-in
+    narrowed to exactly that scope (mantle-login's `mantle:home`, for enrolling their home node)."""
     from prism.trust.use_verdict import SERVER_PREFIX
 
     if acting is None or acting.credential is None:
         return False
     if getattr(acting, "source", "") == "seed" or acting.principal_type != "user":
         return False
-    if getattr(acting, "narrowed", None) or (getattr(acting, "scope", None) or "").strip():
+    held = (getattr(acting, "scope", None) or "").strip()
+    if not (scope and held == scope) and (getattr(acting, "narrowed", None) or held):
         return False
     return not str(getattr(acting, "actor", None) or "").startswith(SERVER_PREFIX)
 
@@ -1022,6 +1024,7 @@ def build_threshold_store(key_provider, db_factory: Callable[[], object], *,
 
 def custody_kind() -> str:
     kind = (os.getenv("MANTLE_MASTER_KEY_CUSTODY", "lattice") or "lattice").strip().lower()
-    if kind not in ("lattice", "threshold"):
-        raise ValueError(f"Unknown MANTLE_MASTER_KEY_CUSTODY: {kind!r} (expected lattice | threshold)")
+    if kind not in ("lattice", "threshold", "principal"):
+        raise ValueError(f"Unknown MANTLE_MASTER_KEY_CUSTODY: {kind!r} "
+                         "(expected lattice | threshold | principal)")
     return kind

@@ -65,12 +65,17 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from mantle.services import sealed_box
+
 logger = logging.getLogger(__name__)
 
 _MAGIC = b"MEC1"                                   # Mantle Encrypted Content, v1
 #: Content keyed under its collection's own key (`oracle.get_or_create_collection_key`), not the
 #: principal's master key. Same layout as MEC1 and the same scoped AAD.
 _MAGIC_COLLECTION = b"MEC3"
+#: Content keyed under a later version of its collection's key (one a grant that ended started,
+#: architecture §61): `MEC4 ‖ version (u32, big-endian) ‖ nonce ‖ ct`. MEC3 is version 1.
+_MAGIC_VERSIONED = b"MEC4"
 #: A drop: content written by a caller who holds Add (or Create) and not Read on the collection
 #: (architecture §51, CRUDEASIO: no action but Read releases a content key). Sealed to the
 #: collection's public drop key, `MED1 ‖ ephemeral X25519 public(32) ‖ nonce(12) ‖ ct`, with the
@@ -98,8 +103,9 @@ legacy_aad_reads: int = 0
 # principal_id -> 32-byte master key. Injectable so the crypto is unit-testable
 # without the oracle/DB, and so the content layer can pass a cached-oracle provider.
 MasterKeyProvider = Callable[[str], bytes]
-#: `(principal_id, collection_id) -> collection key`.
-CollectionKeyProvider = Callable[[str, str], bytes]
+#: `(principal_id, collection_id) -> collection key`, version 1; asked for a later version as
+#: `(principal_id, collection_id, version)`.
+CollectionKeyProvider = Callable[..., bytes]
 
 
 #: The right a content key is demanded under. `read` everywhere but one place: a credential released
@@ -293,10 +299,11 @@ def _provider_for(collection_id: Optional[str], *, may_create: bool = False,
 
 
 def _default_collection_key(principal_id: str, collection_id: str, *, may_create: bool = False,
-                            creator_id: Optional[str] = None) -> bytes:
-    """The collection's own content key, checked against the grant ledger as the master key is.
-    Each collection has one; under threshold custody Origin releases its share
-    only to a caller whose walk reaches that collection."""
+                            creator_id: Optional[str] = None, version: Optional[int] = None):
+    """A version of the collection's own content key, the newest unless `version` names one, and
+    which: `(key, version)`. Checked against the grant ledger as the master key is; under
+    threshold custody Origin releases its share only to a caller whose walk reaches that
+    collection."""
     from mantle.search.mantle.oracle import KeyPurpose, KeyRequest
     from mantle.search.mantle.wiring import _build_oracle
     from mantle.services.acting_principal import require_acting_principal
@@ -306,12 +313,19 @@ def _default_collection_key(principal_id: str, collection_id: str, *, may_create
         raise RuntimeError("key oracle unavailable — cannot encrypt/decrypt content")
     actor = require_acting_principal()
     _refuse_ember(actor, may_create=may_create)
-    return oracle.get_or_create_collection_key(
+    return oracle.collection_key(
         principal_id, collection_id,
         KeyRequest(requester_id=actor.principal_id, purpose=KeyPurpose.GRANT,
                    requester_type=actor.principal_type, action=_KEY_ACTION.get(),
                    may_create=may_create, creator_id=creator_id,
-                   artifact_id=None if may_create else _KEY_ARTIFACT.get()))
+                   artifact_id=None if may_create else _KEY_ARTIFACT.get()), version=version)
+
+
+def _versioned_key(principal_id: str, collection_id: str, version: int,
+                   provider: Optional[CollectionKeyProvider]) -> bytes:
+    if provider is None:
+        return _default_collection_key(principal_id, collection_id, version=version)[0]
+    return provider(principal_id, collection_id, *(() if version == 1 else (version,)))
 
 
 def _collection_content_key(collection_key: bytes) -> bytes:
@@ -344,10 +358,10 @@ def _scoped_aad(principal_id: str, collection_id: str) -> bytes:
 
 
 def is_encrypted(blob: bytes) -> bool:
-    """True if *blob* is Mantle-encrypted content (MEC1, MEC3 under a collection key, or a MED1
-    drop)."""
+    """True if *blob* is Mantle-encrypted content (MEC1, MEC3 or MEC4 under a collection key, or a
+    MED1 drop)."""
     return isinstance(blob, (bytes, bytearray)) and bytes(blob[:4]) in (
-        _MAGIC, _MAGIC_COLLECTION, _MAGIC_DROP)
+        _MAGIC, _MAGIC_COLLECTION, _MAGIC_VERSIONED, _MAGIC_DROP)
 
 
 def is_drop(blob: bytes) -> bool:
@@ -355,21 +369,18 @@ def is_drop(blob: bytes) -> bool:
     return isinstance(blob, (bytes, bytearray)) and bytes(blob[:4]) == _MAGIC_DROP
 
 
+_DROP_INFO = b"collection drop key"
+_DROP_LABEL = b"mantle drop content"
+
+
 def drop_private_key(collection_key: bytes):
     """The collection's drop key pair, derived from its collection key: only a holder of the
     collection key holds the private half."""
-    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-
-    raw = HKDF(algorithm=hashes.SHA256(), length=32, salt=_DROP_SALT,
-               info=b"collection drop key").derive(collection_key)
-    return X25519PrivateKey.from_private_bytes(raw)
+    return sealed_box.private_key(collection_key, salt=_DROP_SALT, info=_DROP_INFO)
 
 
 def drop_public_key(collection_key: bytes) -> bytes:
-    from cryptography.hazmat.primitives import serialization
-
-    return drop_private_key(collection_key).public_key().public_bytes(
-        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return sealed_box.public_key(collection_key, salt=_DROP_SALT, info=_DROP_INFO)
 
 
 def _drop_aad(principal_id: str, collection_id: str, artifact_id: str) -> bytes:
@@ -377,41 +388,22 @@ def _drop_aad(principal_id: str, collection_id: str, artifact_id: str) -> bytes:
     return b"mantle-drop-v1|" + "|".join(f"{len(p.encode())}:{p}" for p in parts).encode()
 
 
-def _drop_key(shared: bytes, eph_pub: bytes, recipient_pub: bytes) -> bytes:
-    return HKDF(algorithm=hashes.SHA256(), length=32, salt=eph_pub + recipient_pub,
-                info=b"mantle drop content").derive(shared)
-
-
 def encrypt_drop(principal_id: str, plaintext: bytes, *, collection_id: str, artifact_id: str,
                  public_key: bytes) -> bytes:
     """Seal *plaintext* to a collection's public drop key: no collection key is needed or
     obtained, so a writer holding Add (or Create) and not Read writes without one."""
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.x25519 import (
-        X25519PrivateKey, X25519PublicKey)
-
     if not (principal_id and collection_id and artifact_id):
         raise ValueError("a drop is bound to its principal, collection and artifact")
-    eph = X25519PrivateKey.generate()
-    eph_pub = eph.public_key().public_bytes(serialization.Encoding.Raw,
-                                            serialization.PublicFormat.Raw)
-    shared = eph.exchange(X25519PublicKey.from_public_bytes(public_key))
-    nonce = os.urandom(_NONCE_LEN)
-    ct = AESGCM(_drop_key(shared, eph_pub, public_key)).encrypt(
-        nonce, plaintext, _drop_aad(principal_id, collection_id, artifact_id))
-    return _MAGIC_DROP + eph_pub + nonce + ct
+    return _MAGIC_DROP + sealed_box.seal(
+        plaintext, to=public_key, aad=_drop_aad(principal_id, collection_id, artifact_id),
+        label=_DROP_LABEL)
 
 
 def _decrypt_drop(principal_id: str, blob: bytes, collection_id: str, artifact_id: str,
                   collection_key: bytes) -> bytes:
-    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
-
-    eph_pub = blob[4:36]
-    nonce, ct = blob[36:36 + _NONCE_LEN], blob[36 + _NONCE_LEN:]
-    priv = drop_private_key(collection_key)
-    shared = priv.exchange(X25519PublicKey.from_public_bytes(eph_pub))
-    return AESGCM(_drop_key(shared, eph_pub, drop_public_key(collection_key))).decrypt(
-        nonce, ct, _drop_aad(principal_id, collection_id, artifact_id))
+    return sealed_box.open_box(
+        blob[len(_MAGIC_DROP):], private=drop_private_key(collection_key),
+        aad=_drop_aad(principal_id, collection_id, artifact_id), label=_DROP_LABEL)
 
 
 def _drop_public_for(collection_id: str) -> Optional[bytes]:
@@ -423,8 +415,9 @@ def _drop_public_for(collection_id: str) -> Optional[bytes]:
 
 
 def is_collection_keyed(blob: bytes) -> bool:
-    """True if *blob* is keyed under its collection's own key (MEC3)."""
-    return isinstance(blob, (bytes, bytearray)) and bytes(blob[:4]) == _MAGIC_COLLECTION
+    """True if *blob* is keyed under a version of its collection's own key (MEC3, MEC4)."""
+    return isinstance(blob, (bytes, bytearray)) and bytes(blob[:4]) in (
+        _MAGIC_COLLECTION, _MAGIC_VERSIONED)
 
 
 def encrypt_content(
@@ -437,7 +430,8 @@ def encrypt_content(
     collection_key_provider: Optional[CollectionKeyProvider] = None,
 ) -> bytes:
     """Encrypt *plaintext* for *principal_id*. Returns ``MEC3‖nonce‖ct`` under the collection's
-    own key when ``collection_id`` is known, else ``MEC1‖nonce‖ct`` under the master key.
+    own key when ``collection_id`` is known (``MEC4‖version‖nonce‖ct`` under a later version of
+    it), else ``MEC1‖nonce‖ct`` under the master key.
 
     An injected ``master_key_provider`` alone keeps the master-keyed form (callers that hold a
     master key directly); ``collection_key_provider`` supplies the collection key.
@@ -461,13 +455,14 @@ def encrypt_content(
         # The collection's own key: every collection's content is keyed under its own. A writer
         # who may not read the collection (Add or Create alone) is given no key: their content
         # is sealed to the collection's public drop key instead.
+        version = 1
         if collection_key_provider is not None:
             ck = collection_key_provider(principal_id, collection_id)
         else:
             from mantle.services.acting_principal import KeyCustodyDenied
             try:
-                ck = _default_collection_key(principal_id, collection_id, may_create=True,
-                                             creator_id=creator_id)
+                ck, version = _default_collection_key(principal_id, collection_id,
+                                                      may_create=True, creator_id=creator_id)
             except KeyCustodyDenied:
                 public = _drop_public_for(collection_id)
                 artifact = _KEY_ARTIFACT.get()
@@ -483,7 +478,9 @@ def encrypt_content(
         nonce = os.urandom(_NONCE_LEN)
         ct = AESGCM(_collection_content_key(ck)).encrypt(
             nonce, plaintext, _scoped_aad(principal_id, collection_id))
-        return _MAGIC_COLLECTION + nonce + ct
+        if version == 1:
+            return _MAGIC_COLLECTION + nonce + ct
+        return _MAGIC_VERSIONED + version.to_bytes(4, "big") + nonce + ct
     key = _content_key(
         principal_id,
         master_key_provider or _provider_for(collection_id, may_create=True, creator_id=creator_id),
@@ -508,7 +505,9 @@ def decrypt_content(
 ) -> bytes:
     """Decrypt a Mantle-encrypted *blob* for *principal_id*.
 
-    A MEC3 blob opens under its collection's own key, for its own collection only. A MEC1 blob
+    A MEC3 blob opens under its collection's own key, for its own collection only, and a MEC4
+    blob under the version of it the blob names. A drop opens under whichever version of the key
+    sealed it, tried newest first. A MEC1 blob
     (written under the master key before collections had keys) opens as below.
 
     Legacy plaintext (no MEC1 magic) is returned unchanged (backward compatible) —
@@ -543,16 +542,28 @@ def decrypt_content(
         artifact = _KEY_ARTIFACT.get()
         if not collection_id or not artifact:
             raise ValueError("a drop opens only in its own collection, for its own artifact")
-        ck = (collection_key_provider(principal_id, collection_id) if collection_key_provider
-              else _default_collection_key(principal_id, collection_id))
-        return _decrypt_drop(principal_id, blob, collection_id, artifact, ck)
+        if collection_key_provider is not None:
+            ck, newest = collection_key_provider(principal_id, collection_id), 1
+        else:
+            ck, newest = _default_collection_key(principal_id, collection_id)
+        for version in range(newest, 0, -1):
+            try:
+                if version != newest:
+                    ck = _versioned_key(principal_id, collection_id, version,
+                                        collection_key_provider)
+                return _decrypt_drop(principal_id, blob, collection_id, artifact, ck)
+            except Exception:  # noqa: BLE001 — sealed under another version, or one not held
+                if version == 1:
+                    raise
     if is_collection_keyed(blob):
         if not collection_id:
             raise ValueError("a collection-keyed blob opens only in its own collection")
-        ck = (collection_key_provider(principal_id, collection_id) if collection_key_provider
-              else _default_collection_key(principal_id, collection_id))
+        version, at = ((1, 4) if bytes(blob[:4]) == _MAGIC_COLLECTION
+                       else (int.from_bytes(blob[4:8], "big"), 8))
+        ck = _versioned_key(principal_id, collection_id, version, collection_key_provider)
         return AESGCM(_collection_content_key(ck)).decrypt(
-            blob[4:4 + _NONCE_LEN], blob[4 + _NONCE_LEN:], _scoped_aad(principal_id, collection_id))
+            blob[at:at + _NONCE_LEN], blob[at + _NONCE_LEN:],
+            _scoped_aad(principal_id, collection_id))
     key = _content_key(
         principal_id, master_key_provider or _provider_for(collection_id)
     )

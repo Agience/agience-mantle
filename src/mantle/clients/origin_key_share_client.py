@@ -63,6 +63,11 @@ TOKEN_TTL = 30
 #: A minted background delegation is used until this many seconds before it expires.
 DELEGATION_MARGIN = 60
 
+#: Origin's refusal to mint a delegation for a principal and job is its answer for this long: a
+#: background pass that wants the same key again in that time is refused here, not asked
+#: again. A job grant made meanwhile is honoured once it passes.
+REFUSAL_TTL_S = 60
+
 
 class CustodianUnavailable(RuntimeError):
     """Origin could not answer for a share: unreachable, refused, or answered unexpectedly."""
@@ -168,7 +173,7 @@ class OriginShareCustodian:
                              f"({config.AUTHORITY_SERVICE_SETTING}): one of them holds a share of "
                              "each key under threshold custody")
         self._client = _Bounded(client or httpx.Client(timeout=CALL_TIMEOUT))
-        self._minted: dict[str, tuple[float, str]] = {}
+        self._minted: dict[str, tuple[float, object]] = {}
         self._minted_lock = threading.Lock()
 
     def _url(self, principal_id: str) -> str:
@@ -250,8 +255,9 @@ class OriginShareCustodian:
     def background_delegation(self, principal_id: str, job: str) -> str:
         """A delegation Origin minted for `principal_id` and the named background `job`, reused
         until a minute before it expires. Origin mints one only under a live job grant naming
-        that job and covering that principal; otherwise this raises
-        `AuthorityRefused` naming why. The job is bound in the service token."""
+        that job and covering that principal; otherwise this raises `AuthorityRefused` naming why,
+        and raises it again without asking for `REFUSAL_TTL_S`. The job is bound in the service
+        token."""
         if not job:
             raise AuthorityRefused(403, "background work names no job, and Origin mints for "
                                         "none without one")
@@ -260,6 +266,8 @@ class OriginShareCustodian:
         with self._minted_lock:
             hit = self._minted.get(key)
             if hit and hit[0] > now:
+                if isinstance(hit[1], AuthorityRefused):
+                    raise hit[1]
                 return hit[1]
         path = _DELEGATION_PATH + principal_id
         headers = {"Authorization": "Bearer " + self._token("POST", path,
@@ -272,7 +280,10 @@ class OriginShareCustodian:
         except httpx.HTTPError as exc:
             raise OriginUnreachable(f"Origin is unreachable ({type(exc).__name__})") from exc
         if resp.status_code in (401, 403):
-            raise AuthorityRefused(resp.status_code, _detail(resp))
+            refused = AuthorityRefused(resp.status_code, _detail(resp))
+            with self._minted_lock:
+                self._minted[key] = (now + REFUSAL_TTL_S, refused)
+            raise refused
         if resp.status_code != 200:
             raise CustodianUnavailable(f"Origin answered {resp.status_code} minting a delegation")
         token = resp.json()["token"]

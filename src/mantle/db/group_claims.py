@@ -77,6 +77,14 @@ def of(principal_id: Optional[str], now: Optional[float] = None) -> tuple:
         return groups
 
 
+
+def members(group: str, now: Optional[float] = None) -> tuple:
+    """The principals whose recorded groups, unexpired, include `group`, sorted: the members this
+    process knows of, as their tokens stated them."""
+    t = time.time() if now is None else now
+    with _lock:
+        return tuple(sorted(p for p, (groups, exp) in _held.items() if t < exp and group in groups))
+
 def clear() -> None:
     """Forget every principal's groups (tests)."""
     with _lock:

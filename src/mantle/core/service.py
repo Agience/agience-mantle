@@ -144,6 +144,10 @@ class Core:
     #: Told of each write once it is made, ``(event, node, container, actor)``, as
     #: `announce` gives it; None tells no one. The node's router hands it to the event bus.
     on_change: Optional[Callable[[str, Dict[str, Any], str, str], None]] = None
+    #: Told of each delete before it erases anything, ``(session, [(node, content type), ...])``
+    #: for every node the delete would erase; whatever it raises refuses the delete, so what the
+    #: node owes on a node's removal is settled before the node is gone. None tells no one.
+    before_erase: Optional[Callable[[Any, List[Tuple[str, Optional[str]]]], None]] = None
 
     def __post_init__(self) -> None:
         self.index = Index(self.store)
@@ -164,7 +168,7 @@ class Core:
         try:
             held = self.keyring.get(principal)
         except Exception as exc:  # unreadable is not absent: never make a key over one
-            logging.getLogger(__name__).warning("core: %s's key is unavailable, writing under core.key: %s", principal, exc)
+            logging.getLogger(__name__).warning("core: %s's key is unavailable: %s", principal, exc)
             return
         if held is None:
             self.keyring.put(principal, os.urandom(32))
@@ -521,8 +525,18 @@ class Session:
         self._unnamed: Set[str] = set()
 
     def _skey(self) -> bytes:
+        """The search key: derived from `core.key`, or under principal custody from this
+        principal's own open key, so the node makes no token of a person's words."""
         if self._search_key is None:
-            self._search_key = search_key(self.seal._secret_fn())
+            if self.seal.strict:
+                master = self.seal.master(self.principal)
+                if master is None:
+                    from mantle.search.mantle.principal_custody import KeyClosed
+                    raise KeyClosed("%r searches and is indexed only while their key is open"
+                                    % self.principal)
+                self._search_key = search_key(master)
+            else:
+                self._search_key = search_key(self.seal._secret_fn())
         return self._search_key
 
     def _view(self, node: Node, state: str = STATE_LIVE,
@@ -744,6 +758,28 @@ class Session:
         nodes = [n for n in self.core.store.nodes(ids)
                  if content_type is None or n.content_type == content_type]
         return [self._view(n) for n in sorted(nodes, key=lambda n: (n.created_at, n.id))]
+
+    def changed(self, *, after: Optional[Tuple[float, str]] = None, limit: int = 50,
+                scan: int = 2000) -> Dict[str, Any]:
+        """A page of what changed under what the principal holds, newest first: the live nodes it
+        reads, each with `why`, the container it sits in (or itself, for a root it holds). Reads
+        at most `scan` nodes; `next` is the `(updated_at, id)` to read on from, or None at the end."""
+        store, roots = self.core.store, self.core.store.held_by(self.principal)
+        items: List[Dict[str, Any]] = []
+        read = 0
+        while len(items) < limit and read < scan:
+            got = store.changed_under(roots, after=after, limit=min(200, scan - read))
+            if not got:
+                return {"items": items, "next": None}
+            read += len(got)
+            seen = set(self._live(self.reach.visible([n.id for n, _ in got])))
+            for node, via in got:
+                after = (node.updated_at, node.id)
+                if node.id in seen:
+                    items.append(dict(self._view(node), why=via))
+                    if len(items) == limit:
+                        break
+        return {"items": items, "next": after}
 
     def visible(self, content_types: List[str], *, action: str = "read",
                 named: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -1605,6 +1641,9 @@ class Session:
                 break
             doomed |= more
 
+        if self.core.before_erase is not None:
+            self.core.before_erase(self, [(n, getattr(store.node(n), "content_type", None))
+                                          for n in sorted(doomed)])
         refs: set = set()
 
         def erase() -> None:

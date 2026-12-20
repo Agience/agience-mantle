@@ -32,8 +32,8 @@ def test_an_ember_delegation_asks_for_no_key(db, monkeypatch):
     asked = []
     from mantle.search.mantle import wiring
     real = wiring._build_oracle()
-    monkeypatch.setattr(real, "get_or_create_collection_key",
-                        lambda *a, **k: asked.append("ck") or b"k" * 32)
+    monkeypatch.setattr(real, "collection_key",
+                        lambda *a, **k: asked.append("ck") or (b"k" * 32, 1))
     monkeypatch.setattr(real, "get_or_create_master_key",
                         lambda *a, **k: asked.append("mk") or b"k" * 32)
     with acting_as(USER, principal_type="user", actor=EMBER_ACTOR, narrowed=EMBER_ACTOR, source="request"):
@@ -60,8 +60,8 @@ def test_a_memory_ember_writes_is_a_drop_and_opens_nothing(db, monkeypatch):
                     "mantle.search.mantle.oracle", fromlist=["KeyPurpose"]).KeyPurpose.GRANT,
                 requester_type="user", action="read", may_create=True))
     opened = []
-    real_ck = oracle.get_or_create_collection_key
-    monkeypatch.setattr(oracle, "get_or_create_collection_key",
+    real_ck = oracle.collection_key
+    monkeypatch.setattr(oracle, "collection_key",
                         lambda *a, **k: opened.append(a) or real_ck(*a, **k))
     with acting_as(USER, principal_type="user", actor=EMBER_ACTOR, narrowed=EMBER_ACTOR, source="request"):
         made = ws.create_workspace_artifact(db, USER, mem_id, context=json.dumps({"via": "x"}),

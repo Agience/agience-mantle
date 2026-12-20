@@ -7,7 +7,7 @@ by a claimant who holds no grant yet, and grants are written by background paths
 platform's operators) that hold no person's key. These are sealed under the node's data key
 (`prism.trust.key_manager.get_encryption_key`, the key platform settings already seal secrets
 under). That protects them in the store's files and backups; it does not keep them from the node,
-which is the open item "keys are held by the principals, not the node" (GAPS.md). Who may read them
+which holds the key. Who may read them
 through the API is decided by authorization, as before.
 
 `keyed_token` is the equality form of the same key: a value that can be matched without being

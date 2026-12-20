@@ -26,7 +26,12 @@ BATCH = 500
 
 def index_core_bodies(core, *, dry_run: bool = False) -> dict:
     from mantle.core.search import body_text, search_key
+    from mantle.core.seal import principal_only
 
+    if principal_only():
+        # Under principal custody each person's words are indexed under their own key, which
+        # this pass, run with no one here, does not hold: a person's write indexes them.
+        raise SystemExit("index_core_bodies: not under MANTLE_MASTER_KEY_CUSTODY=principal")
     store, seal = core.store, core.seal()
     key = search_key(core.secret())
     counts = {"indexed": 0, "kept": 0, "words": 0}

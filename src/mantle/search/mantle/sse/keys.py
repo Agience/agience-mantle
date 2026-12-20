@@ -29,11 +29,13 @@ Stdlib only. No `cryptography`, no sibling package.
 """
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Iterator, List, Protocol, runtime_checkable
 
 __all__ = [
     "SseKeyProvider",
     "collection_sse_key",
+    "collection_sse_keys",
+    "each_version",
 ]
 
 
@@ -85,6 +87,35 @@ def _reads_collection(fn: Any) -> bool:
         return False
     return "collection_id" in params or any(
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def each_version(provider: Any, collection_id: str, derive) -> Iterator[bytes]:
+    """`derive(version=v)` for each version of the collection's key the request opens, newest
+    first: an index entry is under the version it was written with, and a reader holds the ones
+    written while it was reached. The newest is what writes use, and its refusal is raised. A
+    provider without versions (`key_versions`) gives `derive()` alone."""
+    versions = getattr(provider, "key_versions", None)
+    if versions is None:
+        yield derive()
+        return
+    newest, *older = versions(collection_id)
+    yield derive(version=newest)
+    for v in older:
+        try:
+            key = derive(version=v)
+        except Exception:  # noqa: BLE001 — a version this reader does not hold: nothing to search
+            continue
+        yield key
+
+
+def collection_sse_keys(provider: Any, principal_id: str, request: Any,
+                        collection_id: str) -> List[bytes]:
+    """`collection_sse_key` under each version of the collection's key the request opens,
+    newest first (`each_version`)."""
+    if not _accepts_collection(provider):
+        return [provider.derive_sse_key(principal_id, request)]
+    return list(each_version(provider, collection_id, lambda **v: provider.derive_sse_key(
+        principal_id, request, collection_id=collection_id, **v)))
 
 
 def collection_sse_key(provider: Any, principal_id: str, request: Any,

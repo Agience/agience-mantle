@@ -53,6 +53,8 @@ def wired(monkeypatch):
     update_artifact = MagicMock()
     add_edge = MagicMock()
     upsert_grant = MagicMock()
+    ask_for_read = MagicMock()
+    monkeypatch.setattr(pe, "ask_for_read", ask_for_read)
     monkeypatch.setattr(pe, "db_get_artifact", get_artifact)
     monkeypatch.setattr(pe, "db_create_artifact", create_artifact)
     monkeypatch.setattr(pe, "db_update_artifact", update_artifact)
@@ -67,7 +69,7 @@ def wired(monkeypatch):
     return SimpleNamespace(
         get_artifact=get_artifact, create_artifact=create_artifact,
         update_artifact=update_artifact, add_edge=add_edge,
-        upsert_grant=upsert_grant,
+        upsert_grant=upsert_grant, ask_for_read=ask_for_read,
     )
 
 
@@ -114,9 +116,14 @@ def test_happy_path_provisions_graph(gmail_env, wired):
     assert len(typed) == 1 and typed[0].kwargs["relationship"] == "authorizer"
     assert wired.add_edge.call_count == 3
 
-    # Grants: the operator (a person, the graph's administrator) reads and invokes all five.
+    # Grants: the operator (a person, the graph's administrator) reads and invokes all five, and
+    # the seed asks for Iris's own Read on the two credentials, which its release to Iris takes.
     assert wired.upsert_grant.call_count == 5
-    assert all(c.kwargs["can_read"] and c.kwargs["can_invoke"] for c in wired.upsert_grant.call_args_list)
+    ops = [c for c in wired.upsert_grant.call_args_list if c.kwargs["user_id"] == _OPERATOR]
+    assert len(ops) == 5 and all(c.kwargs["can_read"] and c.kwargs["can_invoke"] for c in ops)
+    assert {c.args[1:4] for c in wired.ask_for_read.call_args_list} == {
+        ("agience-server-iris", "id-platform-email-client-secret", _OPERATOR),
+        ("agience-server-iris", "id-platform-email-refresh-token", _OPERATOR)}
 
 
 def test_the_credential_value_is_the_artifact_content(gmail_env, wired):
@@ -197,7 +204,7 @@ def test_grants_system_principal_when_available(gmail_env, wired, monkeypatch):
     monkeypatch.setattr("mantle.services.peer_signing.get_system_principal_id", lambda: "sys-principal-1")
     pe.ensure_platform_email_sender(db=MagicMock())
 
-    # 10 grants: 5 (operator) + 5 (system principal).
+    # 10 grants: 5 (operator) + 5 (system principal); Iris's Read on the credentials is asked for.
     assert wired.upsert_grant.call_count == 10
     grantees = {c.kwargs["user_id"] for c in wired.upsert_grant.call_args_list}
     assert grantees == {_OPERATOR, "sys-principal-1"}
@@ -223,8 +230,8 @@ def test_grants_system_principal_when_available(gmail_env, wired, monkeypatch):
 class TestTheCredentialIsAnOrdinaryArtifact:
     """No stubbed crypto and no stubbed grant check: a real lattice, a real
     `OracleService` with the real `LightConeGrantVerifier`, and the ordinary
-    artifact read. What is asserted is that the value comes back through that
-    path — and that the bytes on disk are not the value."""
+    artifact read. A credential's value is stored nowhere and comes back to no reader,
+    the operator included: it exists only sealed to the personas that use it."""
 
     @pytest.fixture
     def stack(self, tmp_path, monkeypatch, gmail_env):
@@ -258,7 +265,7 @@ class TestTheCredentialIsAnOrdinaryArtifact:
         assert pe.ensure_platform_email_sender(db) is True
         return db
 
-    def test_the_value_reads_back_through_the_ordinary_artifact_path(self, stack):
+    def test_the_value_reads_back_to_no_one_the_operator_included(self, stack):
         from mantle.db.backend import get_artifact
         from mantle.services.acting_principal import acting_as
 
@@ -267,34 +274,33 @@ class TestTheCredentialIsAnOrdinaryArtifact:
             rt = get_artifact(stack, "id-platform-email-refresh-token")
 
         assert art.content_type == pe._CREDENTIAL_CT
-        assert json.loads(art.content)["value"] == "csecret"
-        assert json.loads(rt.content)["value"] == "rtoken"
+        assert not art.content and not rt.content
+        assert art.credential_endpoints == [pe._GMAIL_TOKEN_ENDPOINT]
 
-    def test_the_stored_bytes_are_ciphertext(self, stack):
+    def test_the_store_holds_no_value(self, stack):
         """Read UNDER the artifact API — what the store itself is holding."""
         doc = stack.artifacts.get_artifact("id-platform-email-client-secret")
 
-        assert doc.get("content_encrypted") is True
-        assert "csecret" not in (doc.get("content") or "")
+        assert not doc.get("content") and not doc.get("content_ref")
+        assert "csecret" not in json.dumps(doc, default=str)
 
     def test_a_principal_without_the_grant_does_not_get_the_value(self, stack):
-        """The light cone is the whole authorization story, so someone outside it
-        must fail — otherwise the round trip above proves only that decryption works."""
-        from mantle.db.backend import get_artifact
-        from mantle.services.acting_principal import KeyCustodyDenied, acting_as
-
-        with acting_as("stranger-1", principal_type="user"):
-            with pytest.raises(KeyCustodyDenied):
-                get_artifact(stack, "id-platform-email-client-secret")
-
-    def test_a_rerun_rewrites_the_value_and_it_still_reads_back(self, stack, monkeypatch):
-        """Rotation: the env changes, the provisioner re-runs, the artifact converges."""
+        """Someone outside the light cone gets no value: there is none to open."""
         from mantle.db.backend import get_artifact
         from mantle.services.acting_principal import acting_as
 
+        with acting_as("stranger-1", principal_type="user"):
+            art = get_artifact(stack, "id-platform-email-client-secret")
+        assert not art.content and "csecret" not in json.dumps(art.to_dict(), default=str)
+
+    def test_a_rerun_seals_the_new_value_and_stores_it_nowhere(self, stack, monkeypatch):
+        """Rotation: the env changes, the provisioner re-runs, the value is sealed again."""
+        sealed = []
+        monkeypatch.setattr("mantle.services.workspace_service._persona_sealed",
+                            lambda ct, aid, content, endpoints=None: sealed.append(content) or None)
         monkeypatch.setenv("GMAIL_OAUTH_CLIENT_SECRET", "csecret-rotated")
         assert pe.ensure_platform_email_sender(stack) is True
 
-        with acting_as(_OPERATOR, principal_type="user"):
-            art = get_artifact(stack, "id-platform-email-client-secret")
-        assert json.loads(art.content)["value"] == "csecret-rotated"
+        assert any("csecret-rotated" in s for s in sealed if s)
+        doc = stack.artifacts.get_artifact("id-platform-email-client-secret")
+        assert "csecret-rotated" not in json.dumps(doc, default=str)

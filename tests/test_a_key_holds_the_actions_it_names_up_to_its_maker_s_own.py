@@ -63,11 +63,39 @@ async def test_a_collaborator_key_passes_the_invite_check_and_not_the_direct_one
     assert "reach does not carry" not in str(invite.value.detail)
 
 
-async def test_an_admin_key_grants_a_person_on_its_collection(keyed):
+async def test_an_admin_key_grants_a_person_on_its_collection(keyed, monkeypatch):
+    """A Key's client is an agent acting for its maker: past its reach, its grant also needs the
+    maker's permission slip for it (`services.agent_slip`)."""
+    import json
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from mantle import slip
+    from mantle.routers.grants_router import CreateGrantRequest
+    from mantle.services import agent_slip
+    from .test_a_permission_slip_is_checked_offline_from_public_keys import RP, passkey_sign
+    passkey = ec.generate_private_key(ec.SECP256R1())
+    pem = passkey.public_key().public_bytes(serialization.Encoding.PEM,
+                                            serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+    monkeypatch.setattr(agent_slip, "published", lambda who: {
+        "rp_id": RP, "keys": [{"credential_id": "cred-1", "public_key_pem": pem}]})
+    from mantle.db import lattice_api as la
+    from mantle.services.seed_provisioning import user_provisioning
+    keyed.artifacts.put_artifact({"id": "inbox-maker", "content_type": "application/vnd.agience.collection+json",
+                                  "state": "live", "created_by": USER, "context": json.dumps({"title": "Inbox"})})
+    monkeypatch.setattr(user_provisioning, "inbox_of", lambda _db, who: "inbox-maker" if who == USER else None)
     _, runs, _, _, _ = await _space(keyed)
     auth = await _token(keyed, runs, ADMIN)
-    made = await _issue(keyed, auth, resource_id=runs, grantee_type="user",
-                        grantee_id=_card.OTHER, can_read=True)
+    asked = dict(resource_id=runs, grantee_type="user", grantee_id=_card.OTHER, can_read=True)
+    with pytest.raises(HTTPException) as unsigned:
+        await _issue(keyed, auth, **asked)
+    assert unsigned.value.detail["error"] == "slip_required"
+    does = slip.does("grant", agent_slip.arguments(CreateGrantRequest(**asked),
+                                                    ("grant_id", "proof", "permission_slip")))
+    request = json.loads(next(a["content"] for a in la.list_collection_artifacts(keyed, "inbox-maker")
+                              if a.get("content_type") == slip.SLIP_CONTENT_TYPE))
+    assert request["does"] == does and request["on"] == runs
+    signed = passkey_sign(request, passkey)
+    made = await _issue(keyed, auth, **asked, permission_slip=json.dumps(signed))
     assert made["state"] == "active" and made["granted_by"] == USER
 
 

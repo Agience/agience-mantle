@@ -145,8 +145,17 @@ def _build_oracle() -> Optional[OracleService]:
 
 
 def _master_key_store(kek, db_factory):
-    """The master key store ``MANTLE_MASTER_KEY_CUSTODY`` selects (``lattice`` | ``threshold``)."""
+    """The master key store ``MANTLE_MASTER_KEY_CUSTODY`` selects (``lattice`` | ``threshold`` |
+    ``principal``, each key opened only where its principal is, architecture §61)."""
     from .threshold_custody import build_threshold_store, custody_kind
+
+    if custody_kind() == "principal":
+        from . import principal_custody
+        from .oracle import LatticeMasterKeyStore
+        held = principal_custody.PrincipalHeldMasterKeyStore(
+            db_factory, node=LatticeMasterKeyStore(kek, db_factory))
+        principal_custody.set_store(held)
+        return held
 
     if custody_kind() == "threshold":
         # Only isolated production claims custody.

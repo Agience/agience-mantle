@@ -17,6 +17,8 @@ the product as that file does, and a test checks it.
 | [grants.md](grants.md) | grants and sharing: CRUDEASIO, propagation, deny, revoke |
 | [events.md](events.md) | events and subscriptions: live and durable, cursors, filters |
 | [deploy.md](deploy.md) | running a local shard: setup, keys, backup, restore |
+| [what-the-server-can-see.md](what-the-server-can-see.md) | what a node stores, and what it and its operator can read under each key custody |
+| [measuring-search.md](measuring-search.md) | how search is measured: the question sets, blind judging, rank and selection, and the comparisons with the baseline |
 
 ## Examples
 

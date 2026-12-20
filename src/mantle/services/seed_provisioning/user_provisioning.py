@@ -85,7 +85,7 @@ def person_artifact_id(user_id: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"agience://person/{user_id}"))
 
 
-#: The name of the workspace first login makes, and what marks an older account's oldest one.
+#: The name of the workspace first login makes, and what marks an older account's Inbox.
 INBOX_NAME = "Inbox"
 
 
@@ -558,15 +558,15 @@ def _ensure_observations_container(store_db: Database, user_id: str) -> Optional
 
 def inbox_of(store_db: Database, user_id: str) -> Optional[str]:
     """The user's Inbox: their derived Inbox (`inbox_workspace_id`) when they have it, else the
-    oldest workspace they made, or None before first login.
+    oldest workspace they made whose name reads Inbox, or None before first login.
 
     Their own, not merely one they can reach: a workspace someone shared with them is never
     their Inbox, however old. Provisioning fills it, so both read it here.
 
-    The oldest workspace is the Inbox only while its name reads Inbox: an account made before the
-    Inbox existed has its own workspaces and no Inbox among them, and gets one at its next sign-in
-    (`account_made` answers not made). A name that does not read is taken as the Inbox, so an
-    unreadable row never makes a second.
+    An account made before the Inbox existed has its own workspaces, named otherwise or not at
+    all, and no Inbox among them, and gets one at its next sign-in (`account_made` answers not
+    made). A row that does not read is taken as the Inbox, so an unreadable row never makes a
+    second. Crystal marks the same one (the workspace type's `kept`).
 
     Read from what the user made (`made_by`), oldest first, the first still in their reach:
     never by reading every workspace they reach, which for an owner of thousands is seconds of
@@ -584,23 +584,19 @@ def inbox_of(store_db: Database, user_id: str) -> Optional[str]:
         if any(wid == derived for wid, _ in rows) and access.may(store_db, derived, str(user_id),
                                                                   "read"):
             return derived
-        for wid, _ in rows:
-            if access.may(store_db, wid, str(user_id), "read"):
-                return None if _named_otherwise(store_db, user_id, wid) else wid
-        return None
+        return next((wid for wid, _ in rows if access.may(store_db, wid, str(user_id), "read")
+                     and not _named_otherwise(store_db, user_id, wid)), None)
     own = [w for w in workspace_service.list_workspaces(store_db, user_id)
            if str(getattr(w, "created_by", "") or "") == str(user_id)]
     if any(w.id == derived for w in own):
         return derived
-    if not own:
-        return None
-    oldest = min(own, key=lambda w: getattr(w, "created_time", "") or "").id
-    return None if _named_otherwise(store_db, user_id, oldest) else oldest
+    return next((w.id for w in sorted(own, key=lambda w: getattr(w, "created_time", "") or "")
+                 if not _named_otherwise(store_db, user_id, w.id)), None)
 
 
 def _named_otherwise(store_db: Database, user_id: str, workspace_id: str) -> bool:
-    """Whether the user's own workspace reads a name other than Inbox, read as them (its name is
-    sealed under their key). A name that does not read answers False."""
+    """Whether the user's own workspace reads as anything but Inbox, no name included, read as
+    them (its name is sealed under their key). A workspace that does not read answers False."""
     from mantle.services.acting_principal import acting_as
     try:
         with acting_as(str(user_id), principal_type="user"):
@@ -608,8 +604,9 @@ def _named_otherwise(store_db: Database, user_id: str, workspace_id: str) -> boo
     except Exception:  # noqa: BLE001 — unread is not another name
         logger.debug("inbox_of (%s): %s did not read", user_id, workspace_id, exc_info=True)
         return False
-    name = str(getattr(workspace, "name", "") or "").strip()
-    return bool(name) and name.casefold() != INBOX_NAME.casefold()
+    if workspace is None:
+        return False
+    return str(getattr(workspace, "name", "") or "").strip().casefold() != INBOX_NAME.casefold()
 
 
 #: The accounts this process has found made (`account_made`): once made, an account stays made.

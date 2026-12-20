@@ -25,8 +25,8 @@ Then check it:
 - `/health` answers 200 while the store answers, and 503 with `Retry-After` while it does not.
 - A second `mantle-serve` on the same store exits with status 3.
 
-To keep it running: on macOS, `mantle-service install --data-dir DIR` starts the shard at login, on 127.0.0.1
-only, and restarts it after a crash. A desktop MCP client can instead start the shard itself over stdio with
+To keep it running: `mantle-service install --data-dir DIR` starts the shard at login (a launchd agent on macOS, a
+logon supervisor on Windows) or at boot (a systemd user unit on Linux), on 127.0.0.1 only, and restarts it after a crash. A desktop MCP client can instead start the shard itself over stdio with
 `mantle-mcp --data-dir DIR`, which opens no network port.
 
 ## Keys

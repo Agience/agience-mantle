@@ -54,5 +54,5 @@ def test_it_creates_only_in_the_caller_s_memory_collection():
 def test_a_platform_delegation_to_mantle_is_not_ember_s():
     platform = deps.AuthContext(principal_id="sys", principal_type="user", user_id="sys",
                                 actor="ember", delegation_aud="mantle",
-                                scope="platform.email.send")
+                                scope="platform.credential.use")
     assert not deps.is_ember(platform)

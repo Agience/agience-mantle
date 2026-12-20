@@ -68,7 +68,7 @@ Stdlib + ``cryptography`` only, like the rest of the lexical core — see
 from __future__ import annotations
 
 
-from mantle.search.mantle.sse.keys import collection_sse_key
+from mantle.search.mantle.sse.keys import collection_sse_keys
 import logging
 import time
 from typing import (
@@ -409,14 +409,16 @@ class TokenNarrower:
             for group in groups:
                 collection_id = sorted(group)[0]
                 try:
-                    key = collection_sse_key(self._oracle, principal_id, request, collection_id)
+                    # Under each version of its key the reader holds: an entry is under the
+                    # version it was written with.
+                    keys = collection_sse_keys(self._oracle, principal_id, request, collection_id)
                 except (MasterKeyMissing, KeyCustodyDenied, ShareRefused):
                     # Not written, not granted, or refused by Origin: the same answer, this
                     # collection contributes nothing and the others are still searched.
                     logger.debug("SSE narrowing: collection %s of %s opens no key here; "
                                  "skipping", collection_id, principal_id)
                     continue
-                opened.append((group, key))
+                opened += [(group, key) for key in keys]
         return opened
 
     def _owner_match(self, principal_id: str, opened: list, stems: Sequence[str], *,

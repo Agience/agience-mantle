@@ -38,7 +38,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Protocol, Tuple
 
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
@@ -937,8 +937,10 @@ def _drop_public(collection_key: bytes) -> bytes:
     return got
 
 
-def collection_key_id(collection_id: str) -> str:
-    return COLLECTION_KEY_PREFIX + str(collection_id)
+def collection_key_id(collection_id: str, version: int = 1) -> str:
+    """The id a collection key is held under: `ck:<collection>`, and `#<version>` after the first."""
+    base = COLLECTION_KEY_PREFIX + str(collection_id)
+    return base if version == 1 else "%s#%d" % (base, version)
 
 
 #: The longest a combined key is held in the process cache before the store (under threshold
@@ -989,7 +991,10 @@ class OracleService:
         # (`MASTER_KEY_CACHE_TTL_MAX` at most) and then read from the store again: under threshold
         # custody that read asks Origin, which applies its replica's grants at that moment, so a
         # revoked grant stops opening a warm key within the TTL. `principal -> (deadline, key)`.
+        # A store that serves each key only to the request it was opened for (`per_caller`) is
+        # cached not at all: a cached key would be served to any request.
         ttl = master_key_cache_ttl() if cache_ttl_s is None else float(cache_ttl_s)
+        ttl = 0.0 if getattr(store, "per_caller", False) else ttl
         self._cache_ttl = max(0.0, min(ttl, MASTER_KEY_CACHE_TTL_MAX))
         self._clock = clock
         # Oldest first. Every entry has the same TTL, so the oldest is also the first to expire,
@@ -1107,7 +1112,9 @@ class OracleService:
         """The collection key this node holds without anyone's credential: in its key cache after
         a reader's open, or in a store that keeps keys locally. None under threshold custody when
         no reader has opened the collection since this process started."""
+        newest = getattr(self._store, "version", None)
         kid = collection_key_id(collection_id)
+        kid = collection_key_id(collection_id, newest(kid)) if newest is not None else kid
         ck = self._cached(kid)
         if ck is None and not hasattr(self._store, "verdict"):
             try:
@@ -1171,8 +1178,10 @@ class OracleService:
         try:
             return sign_bytes(self._seal_signed_bytes(collection_id, public))
         except Exception:  # noqa: BLE001 — no key here: the seal keeps its MAC binding only
-            logger.warning("the Add seal of %s is not signed: Mantle's key is unavailable",
-                           collection_id)
+            if not self.__dict__.get("_unsigned_said"):
+                self.__dict__["_unsigned_said"] = True
+                logger.warning("Add seals are not signed on this node: Mantle's signing key is "
+                               "unavailable, so each keeps its MAC binding only")
             return ""
 
     def _seal_signed(self, collection_id: str, public: bytes, row: dict) -> bool:
@@ -1191,20 +1200,30 @@ class OracleService:
         verified.add(seen)
         return True
 
-    def _check_drop_key(self, collection_id: str, collection_key: bytes) -> None:
-        """On every Read open of a collection key: this store's cached Add seal is the one the key
-        derives. Missing, it is cached now; a mismatch is an ALARM and is repaired, since a writer
-        would otherwise seal to someone else."""
+    def _check_drop_key(self, collection_id: str, collection_key: bytes, *,
+                        renewed: bool = False) -> None:
+        """On every Read open of the newest version of a collection key: this store's cached Add
+        seal is the one the key derives. Missing, it is cached now; a mismatch is an ALARM and is
+        repaired, since a writer would otherwise seal to someone else. A seal that matches with no
+        signature is signed now when this node can sign, and stands as it is when it cannot, since
+        a write would change nothing. A `renewed` key (its next version) replaces the seal of the
+        one before without one."""
         import base64 as _b64
 
 
         derived = _drop_public(collection_key)
         mac = self._seal_mac(collection_key, collection_id, derived)
         row = self._seal_row(collection_id) or {}
-        if (row.get("public") == _b64.b64encode(derived).decode("ascii") and row.get("mac") == mac
-                and self._seal_signed(collection_id, derived, row)):
-            return
-        if row:
+        sig = None
+        if row.get("public") == _b64.b64encode(derived).decode("ascii") and row.get("mac") == mac:
+            if self._seal_signed(collection_id, derived, row):
+                return
+            if not row.get("sig"):
+                sig = self._sign_seal(collection_id, derived)
+                if not sig:
+                    return                  # this node cannot sign: the matching seal stands
+                row = {}                    # signed now, as a seal first written is: no ALARM
+        if row and not renewed:
             logger.error("ALARM: the Add seal of collection %s is not the one its key derives, "
                          "bound to it; it is repaired here, and anything sealed to it since cannot "
                          "be opened by the collection's readers", collection_id)
@@ -1214,7 +1233,8 @@ class OracleService:
                 "id": f"add-seal:{collection_id}", "state": "live",
                 "content_type": self.ADD_SEAL_CONTENT_TYPE,
                 "context": {"public": _b64.b64encode(derived).decode("ascii"), "mac": mac,
-                            "sig": self._sign_seal(collection_id, derived),
+                            "sig": sig if sig is not None else self._sign_seal(collection_id,
+                                                                               derived),
                             "collection_id": collection_id}})
             if db.artifacts.get_artifact(self._LEGACY_SEAL_ROW + collection_id) is not None:
                 db.artifacts.delete_artifact(self._LEGACY_SEAL_ROW + collection_id)
@@ -1456,7 +1476,16 @@ class OracleService:
 
     def get_or_create_collection_key(self, principal_id: str, collection_id: str,
                                      request: KeyRequest, *, check_seal: bool = True) -> bytes:
-        """The collection's own random content key, minted on its first write.
+        """The newest version of the collection's key (`collection_key`)."""
+        return self.collection_key(principal_id, collection_id, request, check_seal=check_seal)[0]
+
+    def collection_key(self, principal_id: str, collection_id: str, request: KeyRequest, *,
+                       check_seal: bool = True, version: Optional[int] = None) -> Tuple[bytes, int]:
+        """A version of the collection's own random content key, and which: the newest unless
+        `version` names one. Minted on the collection's first write.
+
+        A store that keeps versions (`version`, principal custody) starts the next one when a
+        grant ends (`_held_collection_key`); any other store holds one, version 1.
 
         Checked exactly as a master key for that collection is (`_authorize`, collection-scoped),
         held in the same store under its own id (`collection_key_id`), split two-of-three under
@@ -1471,13 +1500,17 @@ class OracleService:
         check_caller = getattr(self._store, "check_caller", None)
         if check_caller is not None:
             check_caller()
-        key_id = collection_key_id(collection_id)
+        newest = getattr(self._store, "version", None)
+        current = newest(collection_key_id(collection_id)) if newest is not None else 1
+        version = version or current
+        check_seal = check_seal and version == current      # the Add seal is the newest key's
+        key_id = collection_key_id(collection_id, version)
         cached = self._cached(key_id)
         if cached is not None:
             self._requester_verdict(key_id, collection_id, request)
             if check_seal:
                 self._check_drop_key(collection_id, cached)
-            return cached
+            return cached, version
         get_scoped = getattr(self._store, "get_scoped", None)
 
         def stored() -> Optional[bytes]:
@@ -1490,35 +1523,154 @@ class OracleService:
         # Origin. Only minting holds the lock, so no two callers mint one collection's key.
         existing = stored()
         if existing is not None:
-            return self._held_collection_key(key_id, collection_id, existing, check_seal)
+            return self._held_collection_key(key_id, collection_id, existing, check_seal,
+                                             (principal_id, request.requester_id), version, current)
         with self._lock:
             cached = self._cached(key_id)
             if cached is not None:
                 self._requester_verdict(key_id, collection_id, request)       # review 12, M6
-                return cached
+                return cached, version
             existing = stored()
             if existing is not None:
-                return self._held_collection_key(key_id, collection_id, existing, check_seal)
-            if request.action not in _WRITE_ACTIONS and not request.may_create:
+                return self._held_collection_key(key_id, collection_id, existing, check_seal,
+                                                 (principal_id, request.requester_id), version,
+                                                 current)
+            if version != 1 or (request.action not in _WRITE_ACTIONS and not request.may_create):
                 raise MasterKeyMissing(
                     f"no key exists for collection {collection_id!r} and a read does not mint "
                     f"one")
             key = os.urandom(_MASTER_KEY_BYTES)
-            self._store.put(key_id, key)
+            wrap_to = getattr(self._store, "wrap_to", None)
+            if wrap_to is not None:     # principal custody: sealed to who mints it (§61)
+                self._mint_requesters_own(request)
+                wrap_to(key_id, key, (principal_id, request.requester_id, request.creator_id))
+            else:
+                self._store.put(key_id, key)
             self._remember(key_id, key)
             self._check_drop_key(collection_id, key)        # a new key's first seal, always
             logger.info("Generated a collection key for collection=%s (principal=%s)",
                         collection_id, principal_id)
-            return key
+            return key, 1
 
     def _held_collection_key(self, key_id: str, collection_id: str, key: bytes,
-                             check_seal: bool) -> bytes:
+                             check_seal: bool, readers: tuple = (), version: int = 1,
+                             current: int = 1) -> Tuple[bytes, int]:
         if len(key) != _MASTER_KEY_BYTES:
             raise RuntimeError(f"collection key {key_id} is {len(key)} bytes")
+        wrap_to = getattr(self._store, "wrap_to", None)
+        if wrap_to is not None and readers:
+            # Principal custody (§61): the owner, a reader the grant check admitted and the Key the
+            # reader's agent works under get their own wraps, so the key opens through theirs too,
+            # from now on; a principal the check no longer admits loses theirs.
+            from mantle.services.acting_principal import current_acting_principal
+            acting = current_acting_principal()
+            from mantle.services.content_crypto import _within_reach
+            keys = self._store.open_tokens_for(readers[1], acting.actor if acting else None)
+            readers = tuple(readers) + tuple(k for k in keys if _within_reach(
+                collection_id, tuple(self._store.token_bounds(k)["reach"] or ())))
+            readers += self._admitted_readers(readers[0], collection_id)
+            wrap_to(key_id, key, readers)
+            base = collection_key_id(collection_id)
+            gone = [p for p in self._store.wrapped_to(base)
+                    if p not in readers and not self._still_reaches(p, readers[0], collection_id)]
+            if gone:
+                # A grant ended: its wraps go from every version, and the next version, wrapped
+                # to those still reached, is the one written under from now on (§61). What was
+                # stored keeps its version.
+                self._store.unwrap_from(base, gone)
+                with self._lock:
+                    if self._store.version(base) == current:
+                        renewed = os.urandom(_MASTER_KEY_BYTES)
+                        newest = self._store.renew(base, renewed, self._store.wrapped_to(base))
+                        self._check_drop_key(collection_id, renewed, renewed=True)
+                        logger.info("collection=%s key version %d", collection_id, newest)
+                        if version == current:          # asked for the newest: this one now
+                            key, version = renewed, newest
+                            key_id = collection_key_id(collection_id, newest)
+                        check_seal = False
         self._remember(key_id, key)
         if check_seal:
             self._check_drop_key(collection_id, key)
-        return key
+        return key, version
+
+    def _mint_requesters_own(self, request: KeyRequest) -> None:
+        """Principal custody: a collection key is wrapped to its principals' custody keys, which
+        their master keys derive, so a person writing their first collection, here with a holder
+        open and no key yet, has their master key minted first (a key is minted only while its
+        principal is here, §61). A person whose key exists, or who is not here, is left as is."""
+        who = str(request.requester_id or "")
+        if not who or self._store.public_key(who) is not None:
+            return
+        try:
+            self.get_or_create_master_key(who, KeyRequest(
+                requester_id=who, purpose=KeyPurpose.GRANT, action="create", may_create=True))
+        except MasterKeyUnavailable:
+            pass        # not here: the wrap below is refused for want of any custody key
+
+    def _admitted_readers(self, owner: str, collection_id: str) -> Tuple[str, ...]:
+        """Every person a grant could admit to the collection (`LightConeResolver.readers`: by a
+        grant on it or above it, or through a group) who holds a custody key and whom the grant
+        check admits (`_still_reaches`, the rule a wrap is kept by on renew), so the key is wrapped
+        to a reader whenever a holder opens it, and they open it alone from then on."""
+        from mantle.db import backend
+
+        from .lightcone import LightConeResolver
+        try:
+            named = LightConeResolver(backend.store_handle()).readers(collection_id, "read")
+        except Exception:  # noqa: BLE001 — no readers read: only the owner and requester are wrapped
+            logger.debug("readers of %s unreadable for its key's wraps", collection_id, exc_info=True)
+            return ()
+        return tuple(p for p in named if self._store.public_key(p) is not None
+                     and self._still_reaches(p, owner, collection_id))
+
+    def wrap_readers(self, collection_id: str) -> None:
+        """Open the collection's key for the acting principal, under principal custody, so its
+        wraps follow its grants now (`_held_collection_key`): called once a grant changes, while
+        the grantor's key may be open. Best-effort; a key not open here is left for the next open."""
+        from mantle.services.acting_principal import current_acting_principal
+        acting = current_acting_principal()
+        if acting is None or getattr(self._store, "wrap_to", None) is None:
+            return
+        if not self._store.wrapped_to(collection_key_id(collection_id)):
+            return
+        try:
+            from mantle.db import backend
+            from mantle.db.doc_boundary import content_key_principal
+            doc = backend.store_handle().artifacts.get_artifact(collection_id) or {}
+            self.collection_key(content_key_principal(doc) if doc else collection_id, collection_id,
+                                KeyRequest(requester_id=str(acting.principal_id),
+                                           purpose=KeyPurpose.GRANT), check_seal=False)
+        except Exception:  # noqa: BLE001 — not open here, or not reached: the next open wraps
+            logger.debug("wraps of %s left for its next open", collection_id, exc_info=True)
+
+    def _still_reaches(self, principal_id: str, owner: str, collection_id: str) -> bool:
+        """Does the grant check still admit `principal_id` to the collection? A Key's principal
+        is admitted while its token is live, its person is, and the collection is in its reach; a
+        job's, while its job grant is live, its person is, and the collection is in its reach."""
+        from mantle.search.mantle.principal_custody import JOB_PREFIX
+        from mantle.services.content_crypto import _within_reach
+        if principal_id.startswith(JOB_PREFIX):
+            grant = self._store.job_grant(principal_id[len(JOB_PREFIX):])
+            return bool(grant and _within_reach(collection_id, tuple(grant.get("reach") or ()))
+                        and self._verifier.authorized(
+                            requester_id=grant["person"], requester_type="user",
+                            principal_id=owner, collection_id=collection_id, action="read"))
+        bounds = self._store.token_bounds(principal_id)
+        if bounds is None:
+            return self._verifier.authorized(requester_id=principal_id, requester_type="user",
+                                             principal_id=owner, collection_id=collection_id,
+                                             action="read")
+        from mantle.db import backend
+        from mantle.services import artifact_tokens
+        try:
+            live = artifact_tokens.current_document(
+                backend.store_handle(), principal_id.split(":", 1)[1]) is not None
+        except Exception:  # noqa: BLE001 — a Key that cannot be read is not admitted
+            live = False
+        return bool(live and self._verifier.authorized(
+            requester_id=bounds["person"], requester_type="user", principal_id=owner,
+            collection_id=collection_id, action="read")
+            and _within_reach(collection_id, tuple(bounds["reach"] or ())))
 
     def open_collection_keys(self, pairs, request: KeyRequest) -> int:
         """Open the keys of many `(principal_id, collection_id)` pairs side by side, at most
@@ -1557,8 +1709,15 @@ class OracleService:
     # Cell key derivation
     # ------------------------------------------------------------------
 
+    def key_versions(self, collection_id: str) -> List[int]:
+        """The versions of the collection's key, newest first: each index entry is under the one
+        it was written with, so a reader searches under every one it holds (`sse.keys.each_version`)."""
+        newest = getattr(self._store, "version", None)
+        return list(range(newest(collection_key_id(collection_id)) if newest else 1, 0, -1))
+
     def derive_cell_key(
-        self, principal_id: str, collection_id: str, cluster_id: str, request: KeyRequest
+        self, principal_id: str, collection_id: str, cluster_id: str, request: KeyRequest,
+        *, version: Optional[int] = None,
     ) -> bytes:
         """HKDF(collection_key, info=collection_id ‖ 0x00 ‖ cluster_id) → 256-bit AES key.
 
@@ -1568,11 +1727,12 @@ class OracleService:
         reach. ``request`` is checked against ``(principal_id, collection_id)``.
 
         ``cluster_id`` is the routing anchor of the cell (one cell per ``(principal, collection,
-        anchor)``). Deterministic; cell keys are never persisted.
+        anchor)``). Deterministic; cell keys are never persisted. Under the newest version of the
+        collection key unless ``version`` names one.
         """
         if not principal_id or not collection_id:
             raise ValueError("principal_id and collection_id are required")
-        ck = self.get_or_create_collection_key(principal_id, collection_id, request)
+        ck = self.collection_key(principal_id, collection_id, request, version=version)[0]
         # The owner is bound in too: one collection id under two principals (which ids make
         # impossible in practice) still derives two keys.
         return self._derive(ck, _owner_bound(principal_id, collection_id), cluster_id)
@@ -1632,13 +1792,15 @@ class OracleService:
     # ------------------------------------------------------------------
 
     def derive_sse_key(self, principal_id: str, request: KeyRequest, *,
-                       collection_id: Optional[str] = None) -> bytes:
+                       collection_id: Optional[str] = None,
+                       version: Optional[int] = None) -> bytes:
         """HKDF(collection_key, info='sse') → 256-bit SSE key for one collection.
 
         Postings are keyed per collection: an artifact's blind tokens, posting entries and
         manifest are all derived from its collection's SSE key, so a query opens only the
         collections whose keys the caller reaches and finds nothing in the others (their tokens
-        are different). ``request`` is checked against ``(principal_id, collection_id)``.
+        are different). ``request`` is checked against ``(principal_id, collection_id)``. Under the
+        newest version of the collection key unless ``version`` names one.
         """
         if not principal_id:
             raise ValueError("principal_id is required")
@@ -1646,8 +1808,8 @@ class OracleService:
             # The principal-wide key postings had before collections had keys. Every index path
             # names its collection; this form is for reading what predates that.
             return self.derive_legacy_sse_key(principal_id, request)
-        ck = self.get_or_create_collection_key(principal_id, collection_id, request,
-                                               check_seal=False)
+        ck = self.collection_key(principal_id, collection_id, request, check_seal=False,
+                                 version=version)[0]
         return HKDF(algorithm=hashes.SHA256(), length=_SSE_KEY_BYTES,
                     salt=_HKDF_SALT_COLLECTION_SSE,
                     info=_HKDF_SSE_INFO + b"\x00" + principal_id.encode("utf-8")).derive(ck)

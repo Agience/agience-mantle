@@ -11,16 +11,16 @@ The credential is the one a key release would show (`threshold_custody.acting_cr
 person's own bearer, or for background work and the platform system principal, a delegation Origin
 mints for the system principal. A grant key is not a credential Origin can verify.
 
-What happens when Origin refuses, or cannot be asked, depends on the custody mode:
+A change Origin refuses is not written, in any mode (`ReachChangeRefused`). What happens when
+Origin cannot be asked (no credential, unreachable, a 5xx) depends on the custody mode:
 
   enforce   `MANTLE_MASTER_KEY_CUSTODY=threshold`. Fail closed: the change is not written
             (`ReachChangeRefused`). Under threshold custody Origin releases keys by its replica,
             so a change it has not co-signed would be a grant that does not work, and a change made
             around it would be a grant Origin never checked.
-  record    lattice custody with an Origin configured (`ORIGIN_URI`), the default. The ledger is
-            written and not enforced: the change is written either way, and a refusal or an
-            unreachable Origin is logged (the row then carries no receipt). Origin's replica
-            converges at the cutover, when `mantle.system.cosign_authority` co-signs what is here.
+  record    lattice custody with an Origin configured (`ORIGIN_URI`), the default. The change is
+            written without a receipt and logged as an alarm. Origin's replica converges when
+            `mantle.system.cosign_authority` co-signs what is here.
   off       `MANTLE_AUTHORITY_LEDGER=off`, or no Origin: nothing is sent. Not accepted under
             threshold custody.
 """
@@ -428,7 +428,8 @@ def _apply_session(db, e: dict) -> int:
             la.create_grant(db, g)
         else:
             if g.name is None:           # a member named before the ledger keeps its name
-                g.name = prior.name
+                g.name = prior.name      # and what it holds sealed, opened here or not
+                g._principal_sealed = getattr(prior, "_principal_sealed", None)
             la.update_grant(db, g)
         return 1
     if kind == "key":
@@ -480,6 +481,19 @@ def _retire_add_seal(db, principal_id: str) -> int:
     return gone
 
 
+def _apply_job_grant(db, b: dict) -> int:
+    """A job grant as Origin recorded it: whom it acts for, what it reaches and whether it is live,
+    which a job's own key opens within (`principal_custody`). One that ends takes the job's key."""
+    from mantle.search.mantle import principal_custody as pc
+    db.artifacts.put_artifact({
+        "id": pc.JOB_GRANT_ID + b["grant_id"], "content_type": pc.JOB_GRANT_CONTENT_TYPE,
+        "person": b.get("principal"), "reach": list(b.get("reach") or b.get("collections") or []),
+        "state": b.get("state"), "expires_at": b.get("expires_at")})
+    if b.get("state") != "active":
+        db.artifacts.delete_artifact("master-key:" + pc.JOB_PREFIX + b["grant_id"])
+    return 1
+
+
 def _apply_one(db, e: dict) -> int:
     """Apply one feed entry; returns 1 when it changed this store. Only the kinds
     `MANTLE_APPLIES` names: a person's own change at Origin (session or page) and the
@@ -487,6 +501,8 @@ def _apply_one(db, e: dict) -> int:
     kind = e.get("credential_kind")
     if kind not in MANTLE_APPLIES:
         return 0
+    if (e.get("body") or {}).get("kind") == "job_grant":
+        return _apply_job_grant(db, e["body"])
     if kind != "operator":
         with reach_journal.suspended():
             return _apply_session(db, e)

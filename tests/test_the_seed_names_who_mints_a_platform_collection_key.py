@@ -12,7 +12,7 @@ def test_the_named_creator_reaches_the_key_request_for_that_collection_only(monk
 
     def key(principal_id, collection_id, *, may_create=False, creator_id=None):
         asked.append((collection_id, creator_id))
-        return b"k" * 32
+        return b"k" * 32, 1
     monkeypatch.setattr(cc, "_default_collection_key", key)
 
     with cc.collection_key_minted_by("admin-1", "plat-1"):

@@ -118,6 +118,19 @@ class DeviceSeal:
     def _open_sealed(key: bytes, blob: bytes, aad: bytes) -> bytes:
         return AESGCM(key).decrypt(blob[:12], blob[12:], aad)
 
+    def _alone_key(self, aad: bytes) -> bytes:
+        return HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                    info=b"device-seal alone:" + aad).derive(self._device_secret())
+
+    def seal_alone(self, data: bytes, aad: bytes) -> bytes:
+        """`data` sealed under this device's own secret alone, with no passphrase: the node opens
+        it unattended, and only here (a job's key, `principal_custody`)."""
+        return self._seal(self._alone_key(aad), data, aad)
+
+    def open_alone(self, blob: bytes, aad: bytes) -> bytes:
+        """What `seal_alone` sealed, opened on this device."""
+        return self._open_sealed(self._alone_key(aad), blob, aad)
+
     # -- arming and unsealing -----------------------------------------------------------------
 
     def arm(self, owner: str, passphrase: str) -> None:

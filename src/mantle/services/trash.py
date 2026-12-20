@@ -12,6 +12,10 @@ Old versions "are deleted only by policy, and the policy itself is the audit tra
 in Trash longer than :data:`RETENTION_DAYS`, through the same delete a person runs, as the person
 who trashed it. If their right to delete it is gone, it stays, and the refusal is logged.
 
+Each per-event store is held to the same window (:func:`expire_events`): read receipts, and the
+change feed's kept events once every durable subscription has read past them. What is not kept
+cannot be handed over.
+
 A person's Trash is listed from the ``listkey`` index on ``trashed_by``, so it costs what the
 Trash holds rather than a scan of every archived version. A store whose index predates
 ``listkey`` is scanned instead, and says so.
@@ -181,6 +185,29 @@ def purge_expired(db: Any, now: Optional[datetime] = None) -> Dict[str, int]:
     return counts
 
 
+def expire_events(db: Any, now: Optional[datetime] = None) -> Dict[str, int]:
+    """Delete what each per-event store holds from before :data:`RETENTION_DAYS` ago: read
+    receipts, and the change feed's kept events up to the slowest live subscription's cursor
+    (all of an origin's events when no subscription reads it). Returns the rows removed per
+    store."""
+    from mantle.db import read_receipts
+    from mantle.entities.subscription import list_subscriptions
+    from mantle.events import event_bus
+
+    before = ((now or _now()) - timedelta(days=RETENTION_DAYS)).timestamp()
+    counts = {"read_receipts": read_receipts.expire(db, before), "change_feed": 0}
+    log = event_bus.event_log()
+    if log is not None and hasattr(log, "expire"):
+        floor = log.head().to_dict()
+        for sub in list_subscriptions(db):
+            marks = sub.cursor.to_dict()
+            floor = {o: min(seq, marks.get(o, 0)) for o, seq in floor.items()}
+        counts["change_feed"] = log.expire(before=before, floor=event_bus.Cursor.of(floor))
+    if any(counts.values()):
+        logger.info("retention: %s", counts)
+    return counts
+
+
 #: How often the purge runs. Retention is counted in days, so an hour late is immaterial.
 PURGE_INTERVAL_S = 3600
 
@@ -196,6 +223,7 @@ async def run_purge_loop(interval_s: float = PURGE_INTERVAL_S) -> None:
         db = next(gen)
         try:
             purge_expired(db)
+            expire_events(db)
         finally:
             gen.close()
         core = open_core()
@@ -212,5 +240,6 @@ async def run_purge_loop(interval_s: float = PURGE_INTERVAL_S) -> None:
         await asyncio.sleep(interval_s)
 
 
-__all__ = ["LIST_LIMIT", "PURGE_INTERVAL_S", "RETENTION_DAYS", "expired", "is_trashed",
+__all__ = ["LIST_LIMIT", "PURGE_INTERVAL_S", "RETENTION_DAYS", "expire_events", "expired",
+           "is_trashed",
            "list_for", "mark", "purge_after", "purge_expired", "run_purge_loop"]

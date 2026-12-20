@@ -220,7 +220,7 @@ async def test_an_invoke_caller_gets_the_result_and_never_the_key(db, monkeypatc
     key, conn, _, _ = await _shared(db)
     oracle = wiring._build_oracle()
     asked = []
-    for name in ("get_or_create_master_key", "get_or_create_collection_key"):
+    for name in ("get_or_create_master_key", "collection_key"):
         real = getattr(oracle, name)
 
         def spy(*a, _real=real, **k):
@@ -281,7 +281,7 @@ async def test_use_acts_as_no_persona_mints_nothing_and_opens_no_key(db, monkeyp
             calls.append(name)
             raise AssertionError(f"{name} was called on the use path")
         return _f
-    for name in ("get_or_create_master_key", "get_or_create_collection_key"):
+    for name in ("get_or_create_master_key", "collection_key"):
         monkeypatch.setattr(oracle, name, refuse(name))
     monkeypatch.setattr(content_crypto, "decrypt_content", refuse("decrypt_content"))
     monkeypatch.setattr(threshold_custody, "acting_credential", refuse("acting_credential"))

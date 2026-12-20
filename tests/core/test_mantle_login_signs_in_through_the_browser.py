@@ -190,3 +190,36 @@ def test_a_node_that_names_no_issuer_is_said_in_one_line(tmp_path, monkeypatch):
 
 def test_no_kept_sign_in_reads_as_none(tmp_path):
     assert login.current_token(NODE, home=tmp_path) is None
+
+
+def test_a_refresh_refused_because_another_process_refreshed_first_takes_its_token(tmp_path):
+    """Two processes share one kept sign-in: the one whose refresh the issuer refuses (its refresh
+    token already spent) takes the token the other kept, and a refusal with nothing newer kept
+    still says to sign in again."""
+    path = login.kept_path(NODE, tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    kept = {"access_token": "old", "refresh_token": "r0", "expires_at": 100, "client_id": "c",
+            "token_endpoint": "https://issuer/token", "issuer": "https://issuer"}
+    path.write_text(json.dumps(kept), encoding="utf-8")
+
+    class Refused:
+        status_code = 400
+
+        def json(self):
+            return {"error": "invalid_grant"}
+
+    class Other:
+        def post(self, url, data):  # the other process refreshes first, then the issuer refuses r0
+            path.write_text(json.dumps(dict(kept, access_token="theirs", refresh_token="r1",
+                                            expires_at=10_000)), encoding="utf-8")
+            return Refused()
+
+    assert login.current_token(NODE, Other(), now=lambda: 99, home=tmp_path) == "theirs"
+
+    class Alone:
+        def post(self, url, data):
+            return Refused()
+
+    path.write_text(json.dumps(kept), encoding="utf-8")
+    with pytest.raises(login.LoginError):
+        login.current_token(NODE, Alone(), now=lambda: 99, home=tmp_path)

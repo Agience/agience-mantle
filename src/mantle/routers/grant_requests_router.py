@@ -7,6 +7,8 @@ authority ledger like any grant, so the ledger holds the request itself, then wh
   actions (a role or the flags); a revoke request names the grant to revoke (`revokes`), and
   copies its grantee, resource and actions. Whoever holds something on the resource may ask, as
   may the grantee of the grant a revoke request names.
+* `GET /grants/requests` lists the grant requests waiting for the caller's answer: those on a
+  resource they administer, each with the entry its approval writes, for their proof.
 * `POST /grants/requests/{id}/approve`, by an admin of the resource, applies it: a grant request
   becomes the grant, `active`, narrowed to what the approver holds; a revoke request revokes its
   grant and is itself `applied`. Like any grant change, it carries the approver's proof
@@ -27,7 +29,7 @@ from pydantic import Field
 from mantle.api.unknown_fields import CountsUnknownFields
 from mantle.attenuation import Mask
 from mantle.db import reach_journal
-from mantle.db.backend import create_grant, get_grant_by_id, update_grant
+from mantle.db.backend import create_grant, get_grant_by_id, get_requested_grants, update_grant
 from mantle.db.store import Database
 from mantle.entities.grant import Grant as GrantEntity
 from mantle.services.dependencies import AuthContext, get_auth, get_store_db, offload_sync
@@ -187,6 +189,32 @@ async def file_request(body: GrantRequestBody, auth: AuthContext = Depends(get_a
                        store_db: Database = Depends(get_store_db)):
     """File a grant or revoke request; it waits, `requested`, for an admin of the resource."""
     return _response(await offload_sync(_file, body, auth, store_db))
+
+
+def _waiting_for(db: Database, auth: AuthContext) -> list:
+    from mantle.services import grant_service
+
+    if not auth.user_id:
+        raise HTTPException(status_code=401, detail="User identification required")
+    out = []
+    for request in get_requested_grants(db):
+        if request.target_entity_type == REVOKES:
+            continue
+        if not grant_service.can_admin(db, auth.user_id, request.resource_id):
+            continue
+        # The approval narrows the grant to what the approver holds: the entry is that grant.
+        approved = grant_service.clamp_grant_to_issuer(db, GrantEntity.from_dict(request.to_dict()),
+                                                       auth.user_id)
+        out.append({**_response(request),
+                    "entry": reach_journal.grant_entry(approved, state=GrantEntity.STATE_ACTIVE)})
+    return out
+
+
+@router.get("", responses=_errors(401))
+async def list_waiting(auth: AuthContext = Depends(get_auth), store_db: Database = Depends(get_store_db)):
+    """The grant requests waiting for the caller's answer, oldest first: each on a resource they
+    administer, with `entry`, the grant its approval writes, which their proof names."""
+    return {"items": await offload_sync(_waiting_for, store_db, auth)}
 
 
 @router.post("/{request_id}/approve", responses=_errors(401, 403, 404, 409))

@@ -342,6 +342,13 @@ MANTLE_URI: str = os.getenv("MANTLE_URI", "http://localhost:8081")
 
 OPERATOR_ID: str = os.getenv("AGIENCE_OPERATOR_ID", "")
 
+
+def hosted_node() -> bool:
+    """`MANTLE_HOSTED_NODE`: this node is the operator's hosted node, which holds a job's key only
+    with the person's approval that the operator's node holds it (`/custody/job`). Off by default."""
+    return (os.getenv("MANTLE_HOSTED_NODE") or "").strip().lower() in ("1", "true", "yes")
+
+
 # -- identity ---------------------------------------------------------------
 AUTHORITY_ISSUER: str = _origin_only(os.getenv("AUTHORITY_ISSUER") or ORIGIN_URI)
 

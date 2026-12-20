@@ -556,6 +556,17 @@ async def _apply_seed(store_db: Database, base: str, root: Path):
                     "on this store it can't be repaired from here)")
         errors.append(f"platform operators: {type(exc).__name__}: {exc}{hint}")
         summary += " | operators: not provisioned"
+    # The platform's own secrets (its mail sender's, its OAuth clients'), sealed to Iris, with their
+    # seals recorded at Origin on the caller's credential, which startup does not hold: a secret is
+    # released only on Origin's verdict, which needs them.
+    from mantle.services.seed_provisioning import operator_seeds
+    try:
+        left = await offload_sync(operator_seeds.on_request, store_db)
+        summary += " | platform secrets: " + ("sealed and recorded" if not left else "not all recorded")
+        errors.extend(f"platform secrets: {item} not done" for item in left)
+    except Exception as exc:  # noqa: BLE001 — reported in the response, as the seed's own errors are
+        logger.exception("the platform secrets could not be provisioned from the seed route")
+        errors.append(f"platform secrets: {type(exc).__name__}: {exc}")
     # Accounts that signed in before this seed found nothing to be granted then.
     try:
         from mantle.services.seed_provisioning.user_provisioning import provision_existing_accounts

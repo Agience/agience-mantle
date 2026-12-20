@@ -97,6 +97,29 @@ PLATFORM_ROLE_TYPE = "application/vnd.agience.role+json"
 _PLATFORM_DEFINITION_TYPES = frozenset({PLATFORM_OPERATOR_TYPE, PLATFORM_SEARCH_TYPE, PLATFORM_ROLE_TYPE})
 
 
+def is_credential_type(content_type: "str | None") -> bool:
+    """Whether ``content_type`` is a credential's, whose secret exists only sealed to the personas
+    that use it (``persona_sealed``): its body is stored nowhere and read by no one, its owner
+    included."""
+    from mantle.services.bootstrap_types import CREDENTIAL_CONTENT_TYPE
+    return str(content_type or "").split(";", 1)[0].strip().lower() == CREDENTIAL_CONTENT_TYPE
+
+
+def is_credential(doc: dict) -> bool:
+    """Whether ``doc`` is a credential (:func:`is_credential_type`)."""
+    ctx, _ = _context_dict(doc)
+    return is_credential_type(_content_type_of(doc, ctx or {}))
+
+
+def content_address(doc: dict, ctx: dict) -> tuple:
+    """Where ``doc``'s stored bytes are: ``(content_key, content_cas_ref)`` from its context ``ctx``.
+    A credential has none, whatever an earlier write left in its context, so no byte path serves
+    or overwrites its secret."""
+    if is_credential(doc):
+        return None, None
+    return ctx.get("content_key"), ctx.get("content_cas_ref")
+
+
 def _is_platform_operator(doc: dict, ctx: dict) -> bool:
     return _content_type_of(doc, ctx) in _PLATFORM_DEFINITION_TYPES and ctx.get("platform") is True
 
@@ -126,14 +149,14 @@ def _readable(doc: dict, ctx: dict) -> bool:
 
 
 def sealable_keys(doc: dict, ctx: dict) -> list:
-    """The context keys of `doc` that are sealed: every one but the structural and the state field
-    of a type queued by its workflow, which the store reads on every write
-    (`services.workflow.queue_of`); on a readable type the title alone."""
+    """The context keys of `doc` that are sealed: every one but the structural and, on a type queued
+    by its workflow, the fields the store reads on every write: its state field and the fields its
+    queue orders and filters by (`services.workflow.open_fields`); on a readable type the title
+    alone."""
     if _readable(doc, ctx):
         return [k for k in CONTENT_FIELDS if k in ctx]
-    from mantle.services.workflow import queue_of
-    queue = queue_of(_content_type_of(doc, ctx))
-    kept = {queue["field"]} if queue else set()
+    from mantle.services.workflow import open_fields
+    kept = open_fields(_content_type_of(doc, ctx))
     return [k for k in ctx if k not in STRUCTURAL_CONTEXT_KEYS and k != SEALED and k not in kept]
 
 
@@ -414,6 +437,9 @@ def encrypt_artifact_content(doc: dict) -> None:
     this codebase does not accept.
     """
     seal_content_fields(doc)
+    if is_credential(doc):
+        doc["content"], doc["content_encrypted"] = "", False
+        return
     content = doc.get("content")
 
     # Addressed content never enters the document. The bytes are already in the CAS at
@@ -478,6 +504,9 @@ def decrypt_artifact_content(raw: dict, *, strict: bool = True) -> None:
     from mantle.services.content_crypto import content_key_artifact
     with content_key_artifact(raw.get("root_id") or raw.get("id")):
         unseal_content_fields(raw)
+        if is_credential(raw):
+            raw["content"], raw["content_encrypted"] = "", False
+            return
         _decrypt_body(raw, strict=strict)
     if raw.get("content") and not raw.get("content_encrypted"):
         # A body opened for this request's reader: a receipt when that is someone else's

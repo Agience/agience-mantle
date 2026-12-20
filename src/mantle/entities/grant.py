@@ -212,6 +212,13 @@ class Grant(BaseEntity):
         #: The pending grant, made on a node that does not sign grants, that this grant answers
         #: (`mesh.home_lane.signed_requests`).
         answers: Optional[str] = None,
+        #: A share to a person (`services.person_share`): the person it was made to, and the
+        #: same-as link that named this grantee, so removing the link revokes it.
+        via_person: Optional[str] = None,
+        via_link: Optional[str] = None,
+        #: A grant a sharing zone wrote at create (`services.zones`): the zone, so changing or
+        #: deleting it revokes what it no longer owes and nothing else.
+        via_zone: Optional[str] = None,
         id: Optional[str] = None,
         name: Optional[str] = None,
         notes: Optional[str] = None,
@@ -264,6 +271,9 @@ class Grant(BaseEntity):
         # Lifecycle
         self.state = state
         self.answers = answers
+        self.via_person = via_person
+        self.via_zone = via_zone
+        self.via_link = via_link
         self.name = name
         self.notes = notes
         self.granted_at = granted_at or self.created_time
@@ -319,6 +329,9 @@ class Grant(BaseEntity):
             # Lifecycle
             "state": self.state,
             "answers": self.answers,
+            "via_person": self.via_person,
+            "via_zone": self.via_zone,
+            "via_link": self.via_link,
             "name": self.name,
             "notes": self.notes,
             "granted_at": self.granted_at,
@@ -368,6 +381,9 @@ class Grant(BaseEntity):
             # Lifecycle
             state=data.get("state", "active"),
             answers=data.get("answers"),
+            via_person=data.get("via_person"),
+            via_zone=data.get("via_zone"),
+            via_link=data.get("via_link"),
             name=data.get("name"),
             notes=data.get("notes"),
             granted_at=data.get("granted_at"),
